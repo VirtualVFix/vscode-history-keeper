@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { COMMANDS, CONTEXT_KEYS, HOOK_COMMANDS, TREE_COMMANDS, TREE_ITEM_CONTEXT, VIEW_CONTAINER_ID, VIEW_IDS } from '../../src/constants';
 import { parseSettings, SETTING_KEYS } from '../../src/core/settings';
-import { DEFAULT_SETTINGS, type Settings } from '../../src/model';
+import { DEFAULT_SETTINGS, type Settings, type TreeFilterKind } from '../../src/model';
 
 interface MenuItem {
   command?: string;
@@ -20,8 +20,8 @@ interface Manifest {
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
     viewsContainers: { activitybar: { id: string }[] };
-    views: Record<string, { id: string }[]>;
-    viewsWelcome: { view: string; when?: string }[];
+    views: Record<string, { id: string; showCollapseAll?: boolean }[]>;
+    viewsWelcome: { view: string; contents: string; when?: string }[];
     configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; scope?: string }> };
   };
 }
@@ -100,11 +100,39 @@ describe('package.json', () => {
     }
   });
 
-  it('contributes both views, one per tree location, and a welcome text for each', () => {
+  it('contributes both views, one per tree location', () => {
     assert.deepEqual(contributes.viewsContainers.activitybar.map((entry) => entry.id), [VIEW_CONTAINER_ID]);
     assert.deepEqual(contributes.views['explorer']?.map((entry) => entry.id), [VIEW_IDS.explorer]);
     assert.deepEqual(contributes.views[VIEW_CONTAINER_ID]?.map((entry) => entry.id), [VIEW_IDS.container]);
-    assert.deepEqual(contributes.viewsWelcome.map((entry) => entry.view).sort(), Object.values(VIEW_IDS).sort());
+  });
+
+  it('gives each view the same welcome texts, each shown only while the view is empty', () => {
+    const textsOf = (view: string): string[] =>
+      contributes.viewsWelcome.filter((entry) => entry.view === view).map((entry) => `${entry.when ?? ''} => ${entry.contents}`);
+    const explorer = textsOf(VIEW_IDS.explorer);
+    assert.ok(explorer.length > 0, 'no welcome text for the Explorer view');
+    assert.deepEqual(textsOf(VIEW_IDS.container), explorer);
+    for (const entry of contributes.viewsWelcome) {
+      assert.match(entry.when ?? '', new RegExp(`^${CONTEXT_KEYS.treeEmpty.replace('.', '\\.')} && `), entry.contents);
+    }
+  });
+
+  it('has a welcome text for every filter, and exactly one for each Current File and workspace state', () => {
+    const whens = contributes.viewsWelcome.filter((entry) => entry.view === VIEW_IDS.explorer).map((entry) => entry.when ?? '');
+    const filters: TreeFilterKind[] = ['currentFile', 'all', 'specificFile', 'deletedFiles'];
+    for (const filter of filters) {
+      assert.ok(whens.some((when) => when.includes(`${CONTEXT_KEYS.filter} == ${filter}`)), `no welcome text for ${filter}`);
+    }
+    const currentFile = whens.filter((when) => when.includes(`${CONTEXT_KEYS.filter} == currentFile`));
+    assert.equal(currentFile.filter((when) => when.includes(`!${CONTEXT_KEYS.hasCurrentFile}`)).length, 1, 'Current File without a file');
+    assert.equal(currentFile.filter((when) => when.includes(`&& ${CONTEXT_KEYS.hasCurrentFile}`)).length, 1, 'Current File with a file');
+    const all = whens.filter((when) => when.includes(`${CONTEXT_KEYS.filter} == all`));
+    assert.deepEqual(all.map((when) => /workbenchState (==|!=) empty/.exec(when)?.[1]).sort(), ['!=', '==']);
+  });
+
+  it('shows the views with Collapse All', () => {
+    assert.equal(contributes.views['explorer']?.[0]?.showCollapseAll, true);
+    assert.equal(contributes.views[VIEW_CONTAINER_ID]?.[0]?.showCollapseAll, true);
   });
 
   it('contributes every setting with the default from DEFAULT_SETTINGS', () => {
