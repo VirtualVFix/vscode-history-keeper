@@ -1,0 +1,197 @@
+// The `HistoryStore` of the extension: `HistoryCore` over `workspace.fs`, plus the change event and the file watchers.
+import { homedir } from 'node:os';
+import * as path from 'node:path';
+import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
+import type { HistoryChange, HistoryStore, Log, SaveOutcome, SaveRequest, StorageTarget } from '../contracts';
+import { ChangeBatcher } from '../core/storage/changeBatcher';
+import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
+import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
+import { DEFAULT_STORAGE_SUBFOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
+import { readSettings } from '../shared/settings';
+import { createVscodeFileSystem } from './vscodeFileSystem';
+
+/** How long watcher events collect before one change fires. */
+const WATCH_DEBOUNCE_MS = 200;
+
+/** A storage root and the real path of where it sits, for events that report the real path of a symbolic link. */
+interface RootAlias {
+  readonly root: string;
+  readonly real: string;
+}
+
+/** The workspace folders that live on disk, as projects. */
+function currentProjects(): ProjectInfo[] {
+  return (workspace.workspaceFolders ?? [])
+    .filter((folder) => folder.uri.scheme === 'file')
+    .map((folder) => ({ name: folder.name, root: withoutTrailingSeparator(folder.uri.fsPath, path) }));
+}
+
+/** The history store: every operation goes to `HistoryCore`; this class adds events and watchers. */
+export class VscodeHistoryStore implements HistoryStore {
+  private readonly emitter = new EventEmitter<HistoryChange>();
+  private readonly batcher = new ChangeBatcher(WATCH_DEBOUNCE_MS, (change) => this.emitter.fire(change));
+  private readonly fs = createVscodeFileSystem();
+  private readonly core: HistoryCore;
+  private readonly listeners: Disposable[] = [];
+  private watchers: Disposable[] = [];
+  private aliases: RootAlias[] = [];
+  private generation = 0;
+  private disposed = false;
+
+  readonly onDidChange: Event<HistoryChange> = this.emitter.event;
+
+  constructor(context: ExtensionContext, log: Log) {
+    this.core = new HistoryCore({
+      fs: this.fs,
+      projects: currentProjects,
+      settings: readSettings,
+      home: homedir(),
+      fallbackFolder: path.join(context.globalStorageUri.fsPath, DEFAULT_STORAGE_SUBFOLDER),
+      log,
+      notify: (change) => this.emitter.fire(change),
+    });
+    this.listeners.push(
+      workspace.onDidChangeWorkspaceFolders(() => {
+        void this.rebuildWatchers().then(() => this.emitter.fire({}));
+      }),
+    );
+    void this.rebuildWatchers();
+  }
+
+  get target(): StorageTarget {
+    return this.core.target;
+  }
+
+  projects(): readonly ProjectInfo[] {
+    return this.core.projects();
+  }
+
+  projectFor(filePath: string): ProjectInfo | undefined {
+    return this.core.projectFor(filePath);
+  }
+
+  locate(sourcePath: string): FileLocation {
+    return this.core.locate(sourcePath);
+  }
+
+  isHistoryPath(filePath: string): boolean {
+    return this.core.isHistoryPath(filePath);
+  }
+
+  versionAt(versionPath: string): Promise<Version | undefined> {
+    return this.core.versionAt(versionPath);
+  }
+
+  listVersions(sourcePath: string): Promise<readonly Version[]> {
+    return this.core.listVersions(sourcePath);
+  }
+
+  saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
+    return this.core.saveVersion(sourcePath, request);
+  }
+
+  readVersion(version: Version): Promise<Uint8Array> {
+    return this.core.readVersion(version);
+  }
+
+  deleteVersions(versions: readonly Version[]): Promise<void> {
+    return this.core.deleteVersions(versions);
+  }
+
+  deleteFileHistory(sourcePath: string): Promise<number> {
+    return this.core.deleteFileHistory(sourcePath);
+  }
+
+  listFiles(project: ProjectInfo): Promise<readonly FileHistory[]> {
+    return this.core.listFiles(project);
+  }
+
+  purge(): Promise<number> {
+    return this.core.purge();
+  }
+
+  moveHistory(oldPath: string, newPath: string): Promise<void> {
+    return this.core.moveHistory(oldPath, newPath);
+  }
+
+  storageSettingsChanged(): boolean {
+    return this.core.storageSettingsChanged();
+  }
+
+  async applyStorageSettings(move: boolean): Promise<void> {
+    await this.core.applyStorageSettings(move);
+    await this.rebuildWatchers();
+  }
+
+  orphanRoots(): Promise<readonly OrphanRoot[]> {
+    return this.core.orphanRoots();
+  }
+
+  relocate(oldRoot: string, project: ProjectInfo): Promise<void> {
+    return this.core.relocate(oldRoot, project);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.generation += 1;
+    this.listeners.splice(0).forEach((listener) => listener.dispose());
+    this.disposeWatchers();
+    this.batcher.dispose();
+    this.emitter.dispose();
+  }
+
+  private disposeWatchers(): void {
+    this.watchers.splice(0).forEach((watcher) => watcher.dispose());
+  }
+
+  /** Watches every storage root in use, replacing the watchers of the roots in use before. */
+  private async rebuildWatchers(): Promise<void> {
+    this.generation += 1;
+    const generation = this.generation;
+    const roots = this.core.storageRoots();
+    const aliases = await this.resolveAliases(roots);
+    // A watcher needs an existing base folder to start on, so the storage folder comes first.
+    await this.fs.createDirectory(this.core.target.folder).catch(() => undefined);
+    if (generation !== this.generation || this.disposed) {
+      return;
+    }
+    this.disposeWatchers();
+    this.aliases = aliases;
+    for (const root of roots) {
+      const pattern = new RelativePattern(Uri.file(path.dirname(root)), `${path.basename(root)}/**`);
+      const watcher = workspace.createFileSystemWatcher(pattern);
+      this.watchers.push(
+        watcher,
+        watcher.onDidCreate((uri) => this.handleFileEvent(uri)),
+        watcher.onDidChange((uri) => this.handleFileEvent(uri)),
+        watcher.onDidDelete((uri) => this.handleFileEvent(uri)),
+      );
+    }
+  }
+
+  /** The roots that sit behind a symbolic link, with their real paths. */
+  private async resolveAliases(roots: readonly string[]): Promise<RootAlias[]> {
+    const resolved = await Promise.all(roots.map(async (root) => ({ root, real: await this.fs.realPath(root) })));
+    return resolved.filter(({ root, real }) => real !== root);
+  }
+
+  private handleFileEvent(uri: UriType): void {
+    if (uri.scheme !== 'file') {
+      return;
+    }
+    const change = this.core.changeFor(uri.fsPath) ?? this.changeForRealPath(uri.fsPath);
+    if (change !== undefined) {
+      this.batcher.add(change);
+    }
+  }
+
+  /** Maps a path under the real path of a storage root back to the root's own path, for events from behind a symbolic link. */
+  private changeForRealPath(changedPath: string): HistoryChange | undefined {
+    for (const { root, real } of this.aliases) {
+      if (isInside(changedPath, real, path)) {
+        return this.core.changeFor(path.join(root, path.relative(real, changedPath)));
+      }
+    }
+    return undefined;
+  }
+}

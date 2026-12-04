@@ -1,0 +1,133 @@
+// Shared builders for the storage unit tests: projects, local times, versions, and a `HistoryCore` over the fake disk.
+import * as assert from 'node:assert/strict';
+import * as path from 'node:path';
+import type { HistoryChange } from '../../../src/contracts';
+import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
+import { DEFAULT_SETTINGS, type ProjectInfo, type Version, type VersionKind } from '../../../src/model';
+import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
+
+export { utf8 } from './fakeFileSystem';
+
+export const ALPHA: ProjectInfo = { name: 'alpha', root: '/w/alpha' };
+export const BETA: ProjectInfo = { name: 'beta', root: '/w/beta' };
+
+// Computed once with
+// node -e "console.log(require('crypto').createHash('sha1').update(INPUT, 'utf8').digest('hex').slice(0, 8))"
+/** `rootHash('/w/alpha')`. */
+export const ALPHA_HASH = 'afcf74e2';
+/** `rootHash('/w/beta')`. */
+export const BETA_HASH = '64277688';
+
+export const HOME = '/home/u';
+/** What `<globalStorageUri>/history` stands for in the tests. */
+export const FALLBACK = '/gs/history';
+/** A storage folder set by the user. */
+export const DATA = '/data';
+
+export const SECOND = 1000;
+export const DAY = 24 * 60 * 60 * SECOND;
+
+/** Milliseconds of a local date and time. Month is 1-12. Built from local parts, so tests don't depend on the time zone. */
+export function localTime(year: number, month: number, day: number, hour = 0, minute = 0, second = 0): number {
+  return new Date(year, month - 1, day, hour, minute, second).getTime();
+}
+
+/** The 14-digit timestamp of these local parts, written out without going through the code under test. */
+export function stamp(year: number, month: number, day: number, hour = 0, minute = 0, second = 0): string {
+  const two = (n: number): string => String(n).padStart(2, '0');
+  return `${String(year).padStart(4, '0')}${two(month)}${two(day)}${two(hour)}${two(minute)}${two(second)}`;
+}
+
+/** The fixed "now" of the core tests: 2026-12-04 12:00:00 local time. */
+export const NOW = localTime(2026, 12, 4, 12, 0, 0);
+export const NOW_STAMP = '20261204120000';
+
+/** A version for the pure rule tests. */
+export function version(versionPath: string, time: number, kind: VersionKind = 'save', note?: string): Version {
+  return {
+    sourcePath: '/w/alpha/src/main.ts',
+    versionPath,
+    timestamp: '00000000000000',
+    time,
+    kind,
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
+/** The settings `HistoryCore` reads, from the defaults. */
+export function defaultStoreSettings(): StoreSettings {
+  const { storageMode, storageFolder, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged } = DEFAULT_SETTINGS;
+  return { storageMode, storageFolder, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged };
+}
+
+/** A `HistoryCore` over the fake disk, with everything it reads kept in fields a test can change between calls. */
+export interface Harness {
+  readonly core: HistoryCore;
+  readonly fs: FakeFileSystem;
+  readonly log: RecordingLog;
+  /** Every change the core reported, in order. */
+  readonly changes: HistoryChange[];
+  /** Read by the core on every call. */
+  settings: StoreSettings;
+  /** Read by the core on every call. */
+  projects: ProjectInfo[];
+  /** What the core's clock returns. */
+  now: number;
+}
+
+/** What `harness` starts with. */
+export interface HarnessOptions {
+  readonly settings?: Partial<StoreSettings>;
+  readonly projects?: readonly ProjectInfo[];
+  readonly now?: number;
+  /** A disk seeded before the core is built. */
+  readonly fs?: FakeFileSystem;
+}
+
+/**
+ * Builds a `HistoryCore` with posix paths, home `/home/u`, fallback folder `/gs/history`, projects alpha and beta,
+ * the default settings and the clock at `NOW`. Call it inside a test, not in a hook, so each test fails on its own.
+ */
+export function harness(options: HarnessOptions = {}): Harness {
+  const fs = options.fs ?? new FakeFileSystem();
+  const log = new RecordingLog();
+  const changes: HistoryChange[] = [];
+  const state = {
+    settings: { ...defaultStoreSettings(), ...options.settings },
+    projects: [...(options.projects ?? [ALPHA, BETA])],
+    now: options.now ?? NOW,
+  };
+  const core = new HistoryCore({
+    fs,
+    path: path.posix,
+    projects: () => state.projects,
+    settings: () => state.settings,
+    home: HOME,
+    fallbackFolder: FALLBACK,
+    now: () => state.now,
+    log,
+    notify: (change) => changes.push(change),
+  });
+  return Object.assign(state, { core, fs, log, changes });
+}
+
+/** The successful outcome of a save, or a failed assertion. */
+export function savedVersion(outcome: Awaited<ReturnType<HistoryCore['saveVersion']>>): Extract<typeof outcome, { saved: true }> {
+  assert.ok(outcome.saved, `expected a saved version, got ${outcome.saved ? '' : outcome.reason}`);
+  return outcome;
+}
+
+/** A value without its undefined fields, for deep comparisons that shouldn't care whether a field is absent or undefined. */
+export function plain<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+/** The sidecar text for these fields. */
+export function sidecarText(meta: Record<string, unknown>): string {
+  return JSON.stringify(meta, null, 2) + '\n';
+}
+
+/** The paths of these versions, in order. */
+export function pathsOf(versions: readonly Version[]): string[] {
+  return versions.map((v) => v.versionPath);
+}
