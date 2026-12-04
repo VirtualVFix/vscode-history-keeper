@@ -1,0 +1,230 @@
+// Save hooks: keep the original before the first save and a version after each save, for text files and notebooks.
+import { workspace, type Disposable, type TextEdit, type Uri } from 'vscode';
+import type { HistoryStore, Log } from '../contracts';
+import type { ExpectedWrites } from '../core/rules/expectedWrites';
+import type { Settings } from '../model';
+import { readSettings } from '../shared/settings';
+import { errorText } from './errorText';
+import { isFileStat, readBytes, statPath } from './fsAccess';
+import { historyAllowed } from './historyAllowed';
+
+/** How long a restore's own save stays unrecorded after `save()` returns: its save event can arrive a moment later. */
+const UNRECORDED_GRACE_MS = 300;
+
+const BYTES_PER_MB = 1024 * 1024;
+
+/** What the save hooks need from the rest of section B. */
+export interface SaveHooksDeps {
+  readonly store: HistoryStore;
+  readonly log: Log;
+  readonly expectedWrites: ExpectedWrites;
+  /** Makes `idle()` wait for `work`. */
+  track<T>(work: Promise<T>): Promise<T>;
+}
+
+/** What is on disk just before VS Code writes a file: the bytes and the file's modification time (ms). */
+interface DiskSnapshot {
+  readonly content: Uint8Array;
+  readonly mtime: number;
+}
+
+/** Listens to saves of `file:` documents and keeps their history. Never rejects a save. */
+export class SaveHooks implements Disposable {
+  /** The save work of each path, so saves of one path run one after another. */
+  private readonly queues = new Map<string, Promise<void>>();
+  /** Paths known to have a version, so their saves skip the look at the disk. Emptied when the store reports a change. */
+  private readonly hasVersions = new Set<string>();
+  /** Paths whose saves aren't recorded, counted in case a restore overlaps another. */
+  private readonly unrecorded = new Map<string, number>();
+  private readonly subscriptions: Disposable[];
+
+  constructor(private readonly deps: SaveHooksDeps) {
+    this.subscriptions = [
+      // A delete or a purge can empty the history of a file, so a changed path is looked at again.
+      deps.store.onDidChange((change) => {
+        if (change.sourcePaths === undefined) {
+          this.hasVersions.clear();
+        } else {
+          void deps.track(this.recheck(change.sourcePaths));
+        }
+      }),
+      workspace.onWillSaveTextDocument((event) => {
+        const work = this.willSave(event.document.uri);
+        if (work) {
+          event.waitUntil(work.then((): TextEdit[] => []));
+        }
+      }),
+      workspace.onDidSaveTextDocument((document) => {
+        this.didSave(document.uri);
+      }),
+      workspace.onWillSaveNotebookDocument((event) => {
+        const work = this.willSave(event.notebook.uri);
+        if (work) {
+          event.waitUntil(work);
+        }
+      }),
+      workspace.onDidSaveNotebookDocument((notebook) => {
+        this.didSave(notebook.uri);
+      }),
+    ];
+  }
+
+  /**
+   * Runs `save` while saves of `path` keep no version, and a moment after. A restore saves the document it just
+   * replaced, and that save must not replace the safety version written a second earlier.
+   */
+  async saveUnrecorded(path: string, save: () => Thenable<boolean>): Promise<boolean> {
+    this.unrecorded.set(path, (this.unrecorded.get(path) ?? 0) + 1);
+    this.deps.expectedWrites.expect(path, Date.now());
+    try {
+      return await save();
+    } finally {
+      void this.deps.track(
+        new Promise<void>((resolve) => {
+          setTimeout(() => {
+            const left = (this.unrecorded.get(path) ?? 1) - 1;
+            if (left > 0) {
+              this.unrecorded.set(path, left);
+            } else {
+              this.unrecorded.delete(path);
+            }
+            resolve();
+          }, UNRECORDED_GRACE_MS);
+        }),
+      );
+    }
+  }
+
+  /**
+   * Marks the write, reads what is on disk, and queues the original. The returned promise covers only the read: VS Code
+   * gives a will-save listener 1.5 s and drops it after a few timeouts, so it must not wait for the queue.
+   * Undefined for a document the hooks don't handle.
+   */
+  private willSave(uri: Uri): Promise<void> | undefined {
+    const path = filePath(uri);
+    if (path === undefined) {
+      return undefined;
+    }
+    this.deps.expectedWrites.expect(path, Date.now());
+    const snapshot = this.deps.track(this.snapshotBeforeSave(path));
+    void this.deps.track(
+      this.enqueue(path, 'keep the original', async () => {
+        await this.keepOriginal(path, await snapshot);
+      }),
+    );
+    return snapshot.then(() => undefined);
+  }
+
+  /** Marks the write and queues the version. */
+  private didSave(uri: Uri): void {
+    const path = filePath(uri);
+    if (path === undefined) {
+      return;
+    }
+    this.deps.expectedWrites.expect(path, Date.now());
+    void this.deps.track(this.enqueue(path, 'keep a version', () => this.keepVersion(path)));
+  }
+
+  /** Chains `job` after the earlier work of `path`. The returned promise never rejects: a failure is logged. */
+  private enqueue(path: string, action: string, job: () => Promise<void>): Promise<void> {
+    const previous = this.queues.get(path) ?? Promise.resolve();
+    const next = previous.then(job).catch((error: unknown) => {
+      this.deps.log.error(`Couldn't ${action} of ${path}: ${errorText(error)}`);
+    });
+    this.queues.set(path, next);
+    void next.then(() => {
+      if (this.queues.get(path) === next) {
+        this.queues.delete(path);
+      }
+    });
+    return next;
+  }
+
+  /** Whether a save of `path` should be recorded: not a restore's own save, and the rules allow history. */
+  private wants(path: string, settings: Settings): boolean {
+    return !this.unrecorded.has(path) && historyAllowed(this.deps.store, path, settings);
+  }
+
+  /**
+   * Forgets that `paths` have versions, then asks the store and remembers the ones that still do. The store may report a
+   * change late (debounced), after a save has added its path, and the look makes up for that. Never rejects.
+   */
+  private async recheck(paths: readonly string[]): Promise<void> {
+    for (const sourcePath of paths) {
+      this.hasVersions.delete(sourcePath);
+    }
+    for (const sourcePath of paths) {
+      try {
+        if ((await this.deps.store.listVersions(sourcePath)).length > 0) {
+          this.hasVersions.add(sourcePath);
+        }
+      } catch (error) {
+        this.deps.log.error(`Couldn't look at the versions of ${sourcePath}: ${errorText(error)}`);
+      }
+    }
+  }
+
+  /**
+   * The part of keeping the original that can't wait until VS Code has written: what is on disk now. Undefined when
+   * no original is wanted or possible: the file is known to have versions, is missing, or is over the size limit.
+   * Never rejects.
+   */
+  private async snapshotBeforeSave(path: string): Promise<DiskSnapshot | undefined> {
+    const settings = readSettings();
+    if (!settings.saveOriginal || this.hasVersions.has(path) || !this.wants(path, settings)) {
+      return undefined;
+    }
+    try {
+      const stat = await statPath(path);
+      if (!isFileStat(stat) || stat.size > settings.maxFileSizeMB * BYTES_PER_MB) {
+        return undefined;
+      }
+      return { content: await readBytes(path), mtime: stat.mtime };
+    } catch (error) {
+      this.deps.log.error(`Couldn't read ${path} before the save: ${errorText(error)}`);
+      return undefined;
+    }
+  }
+
+  /** Keeps `snapshot` as the original unless the file got a version meanwhile. Runs on the path's queue. */
+  private async keepOriginal(path: string, snapshot: DiskSnapshot | undefined): Promise<void> {
+    const { store } = this.deps;
+    if (snapshot === undefined || !this.wants(path, readSettings())) {
+      return;
+    }
+    if ((await store.listVersions(path)).length > 0) {
+      this.hasVersions.add(path);
+      return;
+    }
+    // One second older than the file's own time, so the original always sorts before the save that follows.
+    const outcome = await store.saveVersion(path, { kind: 'original', content: snapshot.content, time: snapshot.mtime - 1000 });
+    if (outcome.saved) {
+      this.hasVersions.add(path);
+    }
+  }
+
+  /** After VS Code wrote: keeps the saved file as a version. */
+  private async keepVersion(path: string): Promise<void> {
+    const { store, log } = this.deps;
+    if (!this.wants(path, readSettings())) {
+      return;
+    }
+    const outcome = await store.saveVersion(path, { kind: 'save' });
+    if (outcome.saved || outcome.reason === 'unchanged') {
+      this.hasVersions.add(path);
+    } else if (outcome.reason === 'tooLarge') {
+      log.info(`${path} is bigger than the size limit, so no version was kept.`);
+    }
+  }
+
+  dispose(): void {
+    for (const subscription of this.subscriptions) {
+      subscription.dispose();
+    }
+  }
+}
+
+/** The path of a `file:` URI, or undefined for any other scheme. */
+function filePath(uri: Uri): string | undefined {
+  return uri.scheme === 'file' ? uri.fsPath : undefined;
+}

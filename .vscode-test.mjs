@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Tests write settings, history and editor state, so every config gets its own fresh copy
-// of the fixture under out/ and its own user-data dir. The tracked fixture never changes.
+// of the fixture and its own user-data dir. The tracked fixture never changes. The copies live in
+// .vscode-test/fixtures, not under out/: the default `exclude` has `**/out/**`, and a save inside out/ gets no history.
 function freshFixture(name) {
-  const copy = `out/fixtures/${name}`;
+  const copy = `.vscode-test/fixtures/${name}`;
   rmSync(copy, { recursive: true, force: true });
   cpSync('test/fixtures/workspace', copy, { recursive: true });
   return copy;
@@ -34,7 +35,7 @@ freshFixture('empty');
 
 export default defineConfig([
   {
-    // Two project folders, alpha (with a `.history` made by the reference) and beta, plus files outside both in `outside/`.
+    // Two project folders, alpha (with a `.history` folder in the classic format) and beta, plus files outside both in `outside/`.
     ...common('multi'),
     label: 'multi',
     files: 'out/test/integration/{smoke,storage,hooks,commands,tree,e2e}/**/*.test.js',
