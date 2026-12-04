@@ -64,8 +64,10 @@ export const TREE_COMMANDS = [
 export const CONTEXT_KEYS = {
   /** C: the active filter's kind, a `TreeFilterKind`. */
   filter: 'historyKeeper.filter',
-  /** C: the Current File filter shows a file that has versions. */
+  /** C: the Current File filter shows a file that has versions and the active editor stands for it. */
   currentFileHasHistory: 'historyKeeper.currentFileHasHistory',
+  /** C: the Current File filter shows a file, with or without versions, so the welcome text can tell the two apart. */
+  hasCurrentFile: 'historyKeeper.hasCurrentFile',
   /** C: the view has nothing to show, so its welcome text shows. */
   treeEmpty: 'historyKeeper.treeEmpty',
   /** B: a version was picked with Select for Compare. */

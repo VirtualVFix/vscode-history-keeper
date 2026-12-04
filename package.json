@@ -82,7 +82,8 @@
       {
         "command": "historyKeeper.restoreDeleted",
         "title": "Restore Deleted File...",
-        "category": "History"
+        "category": "History",
+        "icon": "$(discard)"
       },
       {
         "command": "historyKeeper.purge",
@@ -140,7 +141,7 @@
       },
       {
         "command": "historyKeeper.filterAll",
-        "title": "All",
+        "title": "All Files",
         "category": "History"
       },
       {
@@ -346,6 +347,11 @@
         {
           "command": "historyKeeper.restoreDeleted",
           "when": "viewItem == deletedFile",
+          "group": "inline@1"
+        },
+        {
+          "command": "historyKeeper.restoreDeleted",
+          "when": "viewItem == deletedFile",
           "group": "4_restore@1"
         },
         {
@@ -370,7 +376,8 @@
           "id": "historyKeeper.explorer",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location != historyKeeper"
+          "when": "config.historyKeeper.tree.location != historyKeeper",
+          "showCollapseAll": true
         }
       ],
       "historyKeeper": [
@@ -378,20 +385,71 @@
           "id": "historyKeeper.view",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location == historyKeeper"
+          "when": "config.historyKeeper.tree.location == historyKeeper",
+          "showCollapseAll": true
         }
       ]
     },
     "viewsWelcome": [
       {
         "view": "historyKeeper.explorer",
-        "contents": "No versions to show. Save a file to keep its first version.",
-        "when": "historyKeeper.treeEmpty"
+        "contents": "Open a file to see its versions.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == currentFile && !historyKeeper.hasCurrentFile"
+      },
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "This file has no versions yet. Saving it keeps the first one.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == currentFile && historyKeeper.hasCurrentFile"
+      },
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "No versions in this workspace yet. Save a file to keep its first version.",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == all && workbenchState != empty"
+      },
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "All lists the files of open folders. Open a folder, or show the active file's versions.\n[Show Current File](command:historyKeeper.filterCurrentFile)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == all && workbenchState == empty"
+      },
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "No files with versions match this pattern.\n[Change Pattern](command:historyKeeper.filterSpecificFile)\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == specificFile"
+      },
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "No deleted files have versions.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == deletedFiles"
       },
       {
         "view": "historyKeeper.view",
-        "contents": "No versions to show. Save a file to keep its first version.",
-        "when": "historyKeeper.treeEmpty"
+        "contents": "Open a file to see its versions.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == currentFile && !historyKeeper.hasCurrentFile"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "This file has no versions yet. Saving it keeps the first one.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == currentFile && historyKeeper.hasCurrentFile"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "No versions in this workspace yet. Save a file to keep its first version.",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == all && workbenchState != empty"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "All lists the files of open folders. Open a folder, or show the active file's versions.\n[Show Current File](command:historyKeeper.filterCurrentFile)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == all && workbenchState == empty"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "No files with versions match this pattern.\n[Change Pattern](command:historyKeeper.filterSpecificFile)\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == specificFile"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "No deleted files have versions.\n[Show All Files](command:historyKeeper.filterAll)",
+        "when": "historyKeeper.treeEmpty && historyKeeper.filter == deletedFiles"
       }
     ],
     "configuration": {

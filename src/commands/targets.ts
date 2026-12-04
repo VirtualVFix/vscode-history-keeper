@@ -2,7 +2,7 @@
 import { Uri, window } from 'vscode';
 import { isFileTarget, isVersionTarget, type FileTarget, type HistoryStore, type VersionTarget } from '../contracts';
 import type { Version } from '../model';
-import { versionPathOf } from '../shared/historyUri';
+import { versionPathOfResource } from '../core/tree/resourceVersion';
 
 /** What a command works on: a version, or a file. */
 export type Target = VersionTarget | FileTarget;
@@ -24,9 +24,12 @@ export function activeResource(): Uri | undefined {
   return window.activeNotebookEditor?.notebook.uri;
 }
 
-/** What a resource stands for: a history document is its version, a file is itself, anything else is nothing. */
+/**
+ * What a resource stands for: a history document, or a file inside a storage root, is its version (nothing when the
+ * name isn't a version's); another file is itself; anything else is nothing.
+ */
 async function targetOfUri(store: HistoryStore, uri: Uri): Promise<Target | undefined> {
-  const versionPath = versionPathOf(uri);
+  const versionPath = versionPathOfResource(uri, (path) => store.isHistoryPath(path));
   if (versionPath !== undefined) {
     const version = await store.versionAt(versionPath);
     return version === undefined ? undefined : { kind: 'version', version };
