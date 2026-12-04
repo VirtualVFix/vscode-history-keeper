@@ -20,11 +20,11 @@ export class Renames implements Disposable {
 
   constructor(private readonly deps: RenamesDeps) {
     this.subscriptions = [
-      // The new path is written by the rename, not by another program, so the disk watcher must not take it for a change.
+      // The new path (and everything under a renamed folder) is written by the rename, not by another program, so the disk watcher must not take it for a change.
       workspace.onWillRenameFiles((event) => {
         for (const file of event.files) {
           if (file.newUri.scheme === 'file') {
-            this.deps.expectedWrites.expect(file.newUri.fsPath, Date.now());
+            this.deps.expectedWrites.expectUnder(file.newUri.fsPath, Date.now());
           }
         }
       }),
@@ -35,7 +35,7 @@ export class Renames implements Disposable {
         }
         const trackRenames = readSettings().trackRenames;
         for (const file of moves) {
-          this.deps.expectedWrites.expect(file.newUri.fsPath, Date.now());
+          this.deps.expectedWrites.expectUnder(file.newUri.fsPath, Date.now());
         }
         if (trackRenames) {
           void this.deps.track(this.moveAll(moves.map((file) => [file.oldUri.fsPath, file.newUri.fsPath] as const)));

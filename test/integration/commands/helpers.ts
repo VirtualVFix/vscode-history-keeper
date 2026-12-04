@@ -2,11 +2,23 @@
 // command arguments as tree rows pass them, recording UI stubs and diff checks.
 import * as assert from 'node:assert/strict';
 import * as nodePath from 'node:path';
-import { Uri, window, type InputBoxOptions, type QuickPickItem, type QuickPickOptions } from 'vscode';
-import type { FileTarget, HistoryChange, HistoryStore, VersionTarget } from '../../../src/contracts';
+import {
+  NotebookCellData,
+  NotebookCellKind,
+  NotebookEdit,
+  Uri,
+  window,
+  workspace,
+  WorkspaceEdit,
+  type InputBoxOptions,
+  type NotebookDocument,
+  type QuickPickItem,
+  type QuickPickOptions,
+} from 'vscode';
+import type { FileTarget, HistoryChange, HistoryStore, SaveOutcome, SaveRequest, VersionTarget } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { HooksUi } from '../../../src/hooks/ui';
-import type { Version } from '../../../src/model';
+import type { Version, VersionKind } from '../../../src/model';
 import { activeDiff, Cleanup, projectPath, waitFor } from '../hooks/helpers';
 
 /** The locale every command test sets, so expected titles and labels match what the commands show. */
@@ -113,6 +125,29 @@ export function stubInput(cleanup: Cleanup, hooks: HooksTestHooks, answer: strin
     return Promise.resolve(answer);
   });
   return calls;
+}
+
+/** Makes `store.saveVersion` answer `tooLarge` for versions of `kind` and pass every other request on, until clean-up. */
+export function stubTooLarge(cleanup: Cleanup, store: HistoryStore, kind: VersionKind): void {
+  const saveVersion = store.saveVersion.bind(store);
+  cleanup.store(store, 'saveVersion', (sourcePath: string, request: SaveRequest): Promise<SaveOutcome> =>
+    request.kind === kind ? Promise.resolve({ saved: false, reason: 'tooLarge' }) : saveVersion(sourcePath, request),
+  );
+}
+
+/** Opens the notebook at `path` in the active editor. */
+export async function showNotebook(path: string): Promise<NotebookDocument> {
+  const notebook = await workspace.openNotebookDocument(Uri.file(path));
+  await window.showNotebookDocument(notebook);
+  return notebook;
+}
+
+/** Adds a cell, so `notebook` has changes that are not on disk. */
+export async function makeNotebookDirty(notebook: NotebookDocument): Promise<void> {
+  const edit = new WorkspaceEdit();
+  edit.set(notebook.uri, [NotebookEdit.insertCells(notebook.cellCount, [new NotebookCellData(NotebookCellKind.Code, 'print("unsaved")', 'python')])]);
+  assert.ok(await workspace.applyEdit(edit), 'setup: notebook edit failed');
+  assert.ok(notebook.isDirty, 'setup: the notebook is not dirty');
 }
 
 /** Records every `store.onDidChange` until clean-up. */

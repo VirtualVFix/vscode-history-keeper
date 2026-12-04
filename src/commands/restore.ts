@@ -1,14 +1,13 @@
 // Restore Version and Restore Deleted File.
-import * as nodePath from 'node:path';
 import { commands, Range, Uri, workspace, WorkspaceEdit, type QuickPickItem, type TextDocument } from 'vscode';
 import { COMMANDS } from '../constants';
 import { formatVersionTime } from '../core/rules/timeFormat';
 import type { FileHistory, Version } from '../model';
-import { fileExists, fileNameOf, openDocument, relativeFolder, unsavedBytes, writeFileWithFolder } from './files';
-import { pickVersion } from './pickers';
+import { fileExists, fileNameOf, openDocument, openNotebook, placeOf, unsavedBytes, writeFileWithFolder } from './files';
+import { pickVersionOf } from './pickers';
 import type { CommandDeps } from './index';
 import type { CommandSpec } from './spec';
-import { notSavedText, noVersionsText, NO_ACTIVE_FILE } from './texts';
+import { notSavedText, NO_ACTIVE_FILE, unsavedNotebookText } from './texts';
 import { resolveTarget, sourcePathOf, targetFromArg } from './targets';
 
 /** Replaces the whole text of `document` in one edit, so one undo brings the old text back, then saves it. */
@@ -30,6 +29,11 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
   const path = version.sourcePath;
   const fileName = fileNameOf(path);
   const time = formatVersionTime(version.time, deps.locale());
+  // A dirty notebook's edits can't be read back as bytes, and writing over the file would drop them: stop before asking.
+  if (openNotebook(path)?.isDirty) {
+    deps.ui.warn(unsavedNotebookText(fileName, 'restore'));
+    return;
+  }
   const confirmed = await deps.ui.confirm(
     `Restore ${fileName} to the version from ${time}?`,
     'The current content is kept as a version first, so you can go back.',
@@ -42,13 +46,20 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
   const bytes = await deps.store.readVersion(version);
   const document = openDocument(path);
   const content = unsavedBytes(document);
+  // A save in the same second is replaced by this safety version (the store's same-timestamp rule); the dirty text is what is kept.
   const safety = await deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, ...(content === undefined ? {} : { content }) });
   // A file that is already gone has nothing to keep. Anything else would lose the current content.
   if (!safety.saved && safety.reason !== 'missing') {
     deps.ui.warn(`${notSavedText(safety.reason, fileName)} Nothing was restored.`);
     return;
   }
+  // The user may have edited the notebook while the question and the safety version were under way.
+  if (document === undefined && openNotebook(path)?.isDirty) {
+    deps.ui.warn(unsavedNotebookText(fileName, 'restore'));
+    return;
+  }
   if (document === undefined) {
+    // Also a clean open notebook: its bytes are on disk, and VS Code reloads it after the write.
     deps.expectedWrites.expect(path, Date.now());
     await writeFileWithFolder(path, bytes);
   } else {
@@ -67,12 +78,7 @@ async function restore(deps: CommandDeps, arg: unknown): Promise<void> {
     return;
   }
   // A plain file has no version to start from, so ask which one.
-  const versions = await deps.store.listVersions(target.sourcePath);
-  if (versions.length === 0) {
-    deps.ui.info(noVersionsText(fileNameOf(target.sourcePath)));
-    return;
-  }
-  const picked = await pickVersion(deps, versions, 'Pick a version to restore');
+  const picked = await pickVersionOf(deps, target.sourcePath, 'Pick a version to restore');
   if (picked !== undefined) {
     await restoreVersion(deps, picked);
   }
@@ -97,14 +103,11 @@ async function pickDeletedFile(deps: CommandDeps): Promise<string | undefined> {
     return undefined;
   }
   const several = deps.store.projects().length > 1;
-  const items: DeletedFileItem[] = files.map((file) => {
-    const folder = relativeFolder(file.project.root, nodePath.dirname(file.sourcePath));
-    return {
-      label: fileNameOf(file.sourcePath),
-      description: several ? [file.project.name, folder].filter((part) => part !== '').join('/') : folder,
-      sourcePath: file.sourcePath,
-    };
-  });
+  const items: DeletedFileItem[] = files.map((file) => ({
+    label: fileNameOf(file.sourcePath),
+    description: placeOf(file, several),
+    sourcePath: file.sourcePath,
+  }));
   const picked = await deps.ui.pick(items, { placeHolder: 'Pick a deleted file to bring back', matchOnDescription: true });
   return picked?.sourcePath;
 }
@@ -116,17 +119,11 @@ async function restoreDeleted(deps: CommandDeps, arg: unknown): Promise<void> {
   if (path === undefined) {
     return;
   }
-  const fileName = fileNameOf(path);
   if (await fileExists(path)) {
-    deps.ui.warn(`${fileName} exists again. Use Restore Version to replace its content.`);
+    deps.ui.warn(`${fileNameOf(path)} exists again. Use Restore Version to replace its content.`);
     return;
   }
-  const versions = await deps.store.listVersions(path);
-  if (versions.length === 0) {
-    deps.ui.info(noVersionsText(fileName));
-    return;
-  }
-  const version = await pickVersion(deps, versions, 'Pick the version to bring back');
+  const version = await pickVersionOf(deps, path, 'Pick the version to bring back');
   if (version === undefined) {
     return;
   }

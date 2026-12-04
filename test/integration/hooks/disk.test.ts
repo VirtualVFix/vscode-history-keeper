@@ -1,5 +1,5 @@
 // Changes on disk (`captureExternalChanges`): files changed by another program get a `disk` version, depending on the
-// mode, and a burst of many files at once is skipped with one log line.
+// mode, and a burst of many files at once is skipped with one log line, counting files without history too.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { Uri, window, workspace } from 'vscode';
@@ -116,5 +116,57 @@ describe('changes on disk', () => {
     }
     const burstLines = hooks.logged.slice(loggedBefore).filter((line) => /more than 20 files/.test(line));
     assert.equal(burstLines.length, 1, `expected one burst log line, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`);
+  });
+
+  describe('a burst in tracked mode where only some files have history', () => {
+    /** 25 files in a fresh folder, 5 of them with one `save` version, made while capture is off. Then tracked mode is on. */
+    async function burstSetup(): Promise<{ files: string[]; tracked: string[]; loggedBefore: number }> {
+      const { store, hooks } = fixture;
+      // Runs last: lets the burst end (3 s without events) so the next test starts outside it.
+      cleanup.defer(() => settle(hooks, 3500));
+      await cleanup.setting('captureExternalChanges', 'off');
+      const folder = `burst-tracked-${Date.now().toString(36)}`;
+      const files = Array.from({ length: 25 }, (_, index) => hooksFile('alpha', `burst-tracked-${index}`, '.txt', folder));
+      for (const file of files) {
+        cleanup.writeFile(store, file, `before the burst ${file}\n`);
+      }
+      // Spread over the burst, so files with history come before and after the change that starts it.
+      const tracked = files.filter((_, index) => index % 6 === 0);
+      for (const file of tracked) {
+        assert.ok((await store.saveVersion(file, { kind: 'save' })).saved, `setup: no version of ${file}`);
+      }
+      // The setup's own events must be over before tracked mode starts.
+      await settle(hooks, 1500);
+      await cleanup.setting('captureExternalChanges', 'tracked');
+      return { files, tracked, loggedBefore: hooks.logged.length };
+    }
+
+    it('keeps no disk version of any file, the ones with history included', async () => {
+      const { store, hooks } = fixture;
+      const { files, tracked } = await burstSetup();
+
+      for (const file of files) {
+        fs.writeFileSync(file, `changed in the burst ${file}\n`);
+      }
+      await settle(hooks, 4000);
+
+      for (const file of files) {
+        const kinds = (await versionsOf(store, file)).map((version) => version.kind);
+        assert.deepEqual(kinds, tracked.includes(file) ? ['save'] : [], `${file} got a version during the burst`);
+      }
+    });
+
+    it('logs the burst once', async () => {
+      const { hooks } = fixture;
+      const { files, loggedBefore } = await burstSetup();
+
+      for (const file of files) {
+        fs.writeFileSync(file, `changed in the burst ${file}\n`);
+      }
+      await settle(hooks, 4000);
+
+      const burstLines = hooks.logged.slice(loggedBefore).filter((line) => /more than 20 files/.test(line));
+      assert.equal(burstLines.length, 1, `expected one burst log line, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`);
+    });
   });
 });

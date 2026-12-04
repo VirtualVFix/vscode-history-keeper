@@ -1,7 +1,7 @@
 // Section B's entry point: save hooks, changes on disk, renames, the two questions, the history documents and the commands.
 import { env, ExtensionMode } from 'vscode';
 import { registerCommands } from '../commands';
-import type { ActivateHooks, Log } from '../contracts';
+import type { ActivateHooks, Log, VersionSelection } from '../contracts';
 import { ExpectedWrites } from '../core/rules/expectedWrites';
 import { resolveLocale } from '../core/rules/timeFormat';
 import { HistoryDocuments } from '../documents/historyDocuments';
@@ -29,10 +29,16 @@ export interface HooksTestHooks {
   idle(): Promise<void>;
   /** Forgets every ignore question answer and the "asked this session" marks, so a test can ask again. */
   resetIgnoreQuestion(): Promise<void>;
+  /** Notes the projects without a storage root, keeping answers and session marks, so their next first version asks again. */
+  watchIgnoreQuestion(): void;
+  /** Forgets the noted projects, so no ignore question comes until `resetIgnoreQuestion` or `watchIgnoreQuestion`. */
+  stopIgnoreQuestion(): void;
   /** The version picked with Select for Compare, if any. */
   selectedForCompare(): Version | undefined;
   /** Forgets the version picked with Select for Compare, as deleting that version does. */
   clearSelectedForCompare(): void;
+  /** Replaces the History view's selection for Compare Selected from the palette; undefined puts the real one back. */
+  overrideSelection(versions: readonly Version[] | undefined): void;
 }
 
 /** Sets up the save hooks, the `historykeeper:` documents and every version and file command. */
@@ -40,18 +46,24 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
   const inTest = context.extensionMode === ExtensionMode.Test;
   const ui = createDefaultUi();
   const logged: string[] = [];
+  // Only test mode keeps the lines, so the list can't grow in real use.
+  const record = (message: string): void => {
+    if (inTest) {
+      logged.push(message);
+    }
+  };
   const recordingLog: Log = {
     info: (message) => {
       log.info(message);
-      recordIf(inTest, logged, message);
+      record(message);
     },
     warn: (message) => {
       log.warn(message);
-      recordIf(inTest, logged, message);
+      record(message);
     },
     error: (message) => {
       log.error(message);
-      recordIf(inTest, logged, message);
+      record(message);
     },
   };
 
@@ -59,23 +71,35 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
   const track = <T>(work: Promise<T>): Promise<T> => inflight.track(work);
   const expectedWrites = new ExpectedWrites();
   const compareSelection = new CompareSelectionState(store, recordingLog);
-  const ignoreQuestion = new IgnoreQuestion({ store, ui, log: recordingLog, state: context.workspaceState, expectedWrites });
-  const saveHooks = new SaveHooks({ store, log: recordingLog, expectedWrites, ignoreQuestion, track });
+  const ignoreQuestion = new IgnoreQuestion({ store, ui, log: recordingLog, state: context.workspaceState, expectedWrites, track, inTest });
+  const saveHooks = new SaveHooks({ store, log: recordingLog, expectedWrites, track });
+  // Test mode only: replaces the History view's selection for Compare Selected from the palette.
+  let selectionOverride: readonly Version[] | undefined;
+  const hooksSelection: VersionSelection = {
+    selected: () => (inTest && selectionOverride !== undefined ? selectionOverride : selection.selected()),
+  };
   const diskCapture = new DiskCapture({ store, log: recordingLog, expectedWrites, track });
-  const storageSwitch = new StorageSwitch({ store, ui, log: recordingLog, track });
+  const storageSwitch = new StorageSwitch({
+    store,
+    ui,
+    log: recordingLog,
+    noteProjectsWithoutHistory: () => (inTest ? Promise.resolve() : ignoreQuestion.noteProjectsWithoutStorage()),
+    track,
+  });
   inflight.addBusyCheck(() => diskCapture.isPending());
   inflight.addBusyCheck(() => storageSwitch.isBusy());
 
   context.subscriptions.push(
     compareSelection,
     new HistoryDocuments(store, recordingLog),
+    ignoreQuestion,
     saveHooks,
     diskCapture,
     new Renames({ store, log: recordingLog, expectedWrites, track }),
     storageSwitch,
     ...registerCommands({
       store,
-      selection,
+      selection: hooksSelection,
       ui,
       log: recordingLog,
       compareSelection,
@@ -94,15 +118,15 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
     logged,
     idle: () => inflight.idle(),
     resetIgnoreQuestion: () => ignoreQuestion.reset(),
+    watchIgnoreQuestion: () => {
+      void track(ignoreQuestion.noteProjectsWithoutStorage());
+    },
+    stopIgnoreQuestion: () => ignoreQuestion.stop(),
     selectedForCompare: () => compareSelection.get(),
     clearSelectedForCompare: () => compareSelection.set(undefined),
+    overrideSelection: (versions) => {
+      selectionOverride = versions;
+    },
   };
   return { testHooks };
 };
-
-/** Adds `message` to `lines` when `record` is true. Only test mode keeps the lines, so the list can't grow in real use. */
-function recordIf(record: boolean, lines: string[], message: string): void {
-  if (record) {
-    lines.push(message);
-  }
-}

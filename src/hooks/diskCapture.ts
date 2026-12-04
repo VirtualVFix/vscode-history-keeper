@@ -1,5 +1,4 @@
 // Changes on disk: files that another program wrote get a `disk` version, once they have been quiet for a second.
-import * as fs from 'node:fs/promises';
 import {
   RelativePattern,
   TabInputNotebook,
@@ -14,11 +13,12 @@ import {
 import type { HistoryStore, Log } from '../contracts';
 import { BurstDetector } from '../core/rules/burst';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
-import { historyVerdict } from '../core/rules/historyRules';
 import { QuietTimer } from '../core/rules/quietTimer';
 import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
+import { isFileStat, readBytes, statPath } from './fsAccess';
+import { historyAllowed } from './historyAllowed';
 
 /** How long a file must stay unchanged before its change is captured. */
 const QUIET_MS = 1000;
@@ -87,17 +87,18 @@ export class DiskCapture implements Disposable {
       if (!this.passesRules(path, settings, now)) {
         return;
       }
-      if (this.burst.inBurst(now)) {
-        // A change during a burst keeps it going and keeps nothing.
-        this.burst.record(path, now);
+      // Every changed file counts toward a burst, tracked or not: an install touches mostly files without history.
+      const duringBurst = this.burst.inBurst(now);
+      if (this.burst.record(path, now)) {
+        this.quiet.clear();
+        this.deps.log.warn(BURST_LOG_LINE);
+        return;
+      }
+      // A change during a burst keeps it going and keeps nothing.
+      if (duringBurst) {
         return;
       }
       if (settings.captureExternalChanges === 'tracked' && !(await this.isTracked(path))) {
-        return;
-      }
-      if (this.burst.record(path, Date.now())) {
-        this.quiet.clear();
-        this.deps.log.warn(BURST_LOG_LINE);
         return;
       }
       // Another event may have started a burst while this one waited for the version list.
@@ -111,17 +112,10 @@ export class DiskCapture implements Disposable {
 
   /** Capture is on, no save of ours explains the change, and the rules allow history for the file. */
   private passesRules(path: string, settings: Settings, now: number): boolean {
-    const { store, expectedWrites } = this.deps;
     return (
       settings.captureExternalChanges !== 'off' &&
-      !expectedWrites.explains(path, now) &&
-      historyVerdict({
-        path,
-        enabled: settings.enabled,
-        exclude: settings.exclude,
-        projectRoot: store.projectFor(path)?.root,
-        isHistoryPath: store.isHistoryPath(path),
-      }) === 'keep'
+      !this.deps.expectedWrites.explains(path, now) &&
+      historyAllowed(this.deps.store, path, settings)
     );
   }
 
@@ -139,12 +133,12 @@ export class DiskCapture implements Disposable {
       if (this.burst.inBurst(now) || !this.passesRules(path, settings, now)) {
         return;
       }
-      const stat = await fs.stat(path).catch(() => undefined);
+      const stat = await statPath(path);
       // A created folder fires the same event as a created file.
-      if (!stat?.isFile()) {
+      if (!isFileStat(stat)) {
         return;
       }
-      const content = await fs.readFile(path);
+      const content = await readBytes(path);
       const [newest] = await store.listVersions(path);
       if (newest && Buffer.from(content).equals(Buffer.from(await store.readVersion(newest)))) {
         return;

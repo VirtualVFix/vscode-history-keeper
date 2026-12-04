@@ -109,24 +109,72 @@ describe('formatRelativeTime', () => {
 describe('diffTitle', () => {
   const older = nov29(11, 40, 12);
   const newer = nov29(12, 5, 1);
+  const main = '/p/src/main.ts';
 
-  it('names the file once when both sides are versions of it', () => {
-    const title = diffTitle({ fileName: 'main.ts', time: older }, { fileName: 'main.ts', time: newer }, 'en-GB');
+  it('names the file once when both sides are versions of the same path', () => {
+    const title = diffTitle({ fileName: 'main.ts', sourcePath: main, time: older }, { fileName: 'main.ts', sourcePath: main, time: newer }, 'en-GB');
     assert.equal(title, 'main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)');
   });
 
-  it('calls the current file Current', () => {
-    const title = diffTitle({ fileName: 'main.ts', time: older }, { fileName: 'main.ts', current: true }, 'en-GB');
+  it('calls the current file Current when it is the same path as the version', () => {
+    const title = diffTitle({ fileName: 'main.ts', sourcePath: main, time: older }, { fileName: 'main.ts', sourcePath: main, current: true }, 'en-GB');
     assert.equal(title, 'main.ts (29 Nov 11:40:12) ↔ Current');
   });
 
-  it('names both files when the sides are different files', () => {
-    const title = diffTitle({ fileName: 'a.ts', time: older }, { fileName: 'b.ts', time: newer }, 'en-GB');
+  it('names both files when the sides are versions of different paths', () => {
+    const title = diffTitle({ fileName: 'a.ts', sourcePath: '/p/a.ts', time: older }, { fileName: 'b.ts', sourcePath: '/p/b.ts', time: newer }, 'en-GB');
     assert.equal(title, 'a.ts (29 Nov 11:40:12) ↔ b.ts (29 Nov 12:05:01)');
   });
 
+  it('names both files when two different paths share a base name', () => {
+    const title = diffTitle(
+      { fileName: 'index.ts', sourcePath: '/p/src/index.ts', time: older },
+      { fileName: 'index.ts', sourcePath: '/p/test/index.ts', time: newer },
+      'en-GB',
+    );
+    assert.equal(title, 'index.ts (29 Nov 11:40:12) ↔ index.ts (29 Nov 12:05:01)');
+  });
+
+  it('names both files when two Windows paths share a base name', () => {
+    const title = diffTitle(
+      { fileName: 'index.ts', sourcePath: 'C:\\p\\src\\index.ts', time: older },
+      { fileName: 'index.ts', sourcePath: 'C:\\p\\test\\index.ts', time: newer },
+      'en-GB',
+    );
+    assert.equal(title, 'index.ts (29 Nov 11:40:12) ↔ index.ts (29 Nov 12:05:01)');
+  });
+
+  it('shows only the file name of a current right side that is another path', () => {
+    const title = diffTitle({ fileName: 'a.ts', sourcePath: '/p/a.ts', time: older }, { fileName: 'b.ts', sourcePath: '/p/b.ts', current: true }, 'en-GB');
+    assert.equal(title, 'a.ts (29 Nov 11:40:12) ↔ b.ts');
+  });
+
+  it('shows only the file name of a current left side that is another path', () => {
+    const title = diffTitle({ fileName: 'a.ts', sourcePath: '/p/a.ts', current: true }, { fileName: 'b.ts', sourcePath: '/p/b.ts', time: newer }, 'en-GB');
+    assert.equal(title, 'a.ts ↔ b.ts (29 Nov 12:05:01)');
+  });
+
+  it('shows only the file name of a current side that is another path with the same base name', () => {
+    const title = diffTitle(
+      { fileName: 'index.ts', sourcePath: '/p/src/index.ts', time: older },
+      { fileName: 'index.ts', sourcePath: '/p/test/index.ts', current: true },
+      'en-GB',
+    );
+    assert.equal(title, 'index.ts (29 Nov 11:40:12) ↔ index.ts');
+  });
+
   it('keeps a non-ASCII file name as it is', () => {
-    const title = diffTitle({ fileName: 'заметки.md', time: older }, { fileName: 'заметки.md', current: true }, 'en-GB');
+    const path = '/p/заметки.md';
+    const title = diffTitle({ fileName: 'заметки.md', sourcePath: path, time: older }, { fileName: 'заметки.md', sourcePath: path, current: true }, 'en-GB');
     assert.equal(title, 'заметки.md (29 Nov 11:40:12) ↔ Current');
+  });
+
+  it('keeps non-ASCII names of two different paths as they are', () => {
+    const title = diffTitle(
+      { fileName: 'café.ts', sourcePath: '/p/café.ts', time: older },
+      { fileName: 'ünï.ts', sourcePath: '/p/ünï.ts', time: newer },
+      'en-GB',
+    );
+    assert.equal(title, 'café.ts (29 Nov 11:40:12) ↔ ünï.ts (29 Nov 12:05:01)');
   });
 });

@@ -1,13 +1,14 @@
 // The ignore question: the first time a project gets its `.history`, offer to keep it out of git and search.
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { ConfigurationTarget, workspace, type Memento } from 'vscode';
+import { ConfigurationTarget, Uri, workspace, type Disposable, type Memento } from 'vscode';
 import { STATE_KEYS } from '../constants';
-import type { HistoryStore, Log } from '../contracts';
+import type { HistoryChange, HistoryStore, Log } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { HISTORY_EXCLUDE_GLOB, withHistoryIgnored } from '../core/rules/gitignore';
-import type { ProjectInfo, Settings } from '../model';
+import { PROJECT_HISTORY_FOLDER, type ProjectInfo, type Settings } from '../model';
+import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
+import { isFileNotFound, statPath } from './fsAccess';
 import type { HooksUi } from './ui';
 
 const YES = 'Yes';
@@ -21,17 +22,107 @@ export interface IgnoreQuestionDeps {
   readonly log: Log;
   readonly state: Memento;
   readonly expectedWrites: ExpectedWrites;
+  /** Makes `idle()` wait for `work`. */
+  track<T>(work: Promise<T>): Promise<T>;
+  /** Test mode: nothing notes projects by itself (at activation, on folder changes), so only the test hooks decide who is asked. */
+  readonly inTest: boolean;
 }
 
-/** Asks once per project, remembers "Never" and "Yes" in workspace state, and applies "Yes". */
-export class IgnoreQuestion {
+/**
+ * Asks once per project, remembers "Never" and "Yes" in workspace state, and applies "Yes". It watches the store: the
+ * first time a project's storage root appears, whatever made it, the question comes.
+ */
+export class IgnoreQuestion implements Disposable {
   /** Projects asked since the window opened: "Not Now" and a dismissed question only silence the rest of the session. */
   private readonly askedThisSession = new Set<string>();
+  /** Roots of projects that had no storage root when last looked at. Their question waits for the root to appear. */
+  private readonly withoutStorage = new Set<string>();
+  /** Counts `stop()` calls, so a look at the disk that started before one doesn't note anything after it. */
+  private generation = 0;
+  private readonly subscriptions: Disposable[];
 
-  constructor(private readonly deps: IgnoreQuestionDeps) {}
+  constructor(private readonly deps: IgnoreQuestionDeps) {
+    this.subscriptions = [
+      deps.store.onDidChange((change) => {
+        // Most changes find nothing noted, so this costs nothing then.
+        if (this.withoutStorage.size > 0) {
+          void deps.track(this.askForNewStorage(change));
+        }
+      }),
+      workspace.onDidChangeWorkspaceFolders(() => {
+        if (!deps.inTest) {
+          void deps.track(this.noteProjectsWithoutStorage());
+        }
+      }),
+    ];
+    if (!deps.inTest) {
+      void deps.track(this.noteProjectsWithoutStorage());
+    }
+  }
 
-  /** Whether the question could still be asked for `project`. Cheap, so a save can check before it looks at the disk. */
-  canAsk(project: ProjectInfo, settings: Settings): boolean {
+  /** Notes the open projects whose storage root doesn't exist yet. Never throws. */
+  async noteProjectsWithoutStorage(): Promise<void> {
+    const generation = this.generation;
+    try {
+      for (const project of this.deps.store.projects()) {
+        // `stop()` may have run while the disk was looked at: its forgetting wins.
+        if (!(await this.hasStorage(project)) && generation === this.generation) {
+          this.withoutStorage.add(project.root);
+        }
+      }
+    } catch (error) {
+      this.deps.log.error(`Couldn't look for the history folders of the projects: ${errorText(error)}`);
+    }
+  }
+
+  /** Forgets the noted projects, so no question comes until they are noted again. For tests. */
+  stop(): void {
+    this.generation += 1;
+    this.withoutStorage.clear();
+  }
+
+  /**
+   * Asks about each noted project that `change` touches and that now has history: its storage root exists on disk, or
+   * the store lists files for it (a store that keeps versions elsewhere, like the stand-in). Never throws.
+   */
+  private async askForNewStorage(change: HistoryChange): Promise<void> {
+    try {
+      const { store } = this.deps;
+      const settings = readSettings();
+      const touched = change.sourcePaths?.map((sourcePath) => store.projectFor(sourcePath)?.root);
+      for (const root of [...this.withoutStorage]) {
+        const project = store.projects().find((candidate) => candidate.root === root);
+        if (project === undefined) {
+          this.withoutStorage.delete(root);
+          continue;
+        }
+        if ((touched !== undefined && !touched.includes(root)) || !(await this.hasHistory(project))) {
+          continue;
+        }
+        // Dropped before the question shows. False when a parallel change got here first, which asked already.
+        if (this.withoutStorage.delete(root)) {
+          // Not awaited: the question can stay open for a long time.
+          void this.deps.track(this.ask(project, settings));
+        }
+      }
+    } catch (error) {
+      this.deps.log.error(`Couldn't check the history folders of the projects: ${errorText(error)}`);
+    }
+  }
+
+  /** Whether `project` has a storage root on disk or any file with versions. */
+  private async hasHistory(project: ProjectInfo): Promise<boolean> {
+    return (await this.hasStorage(project)) || (await this.deps.store.listFiles(project)).length > 0;
+  }
+
+  /** Whether the storage root of `project` exists. A folder that can't be looked at counts as missing. */
+  private async hasStorage(project: ProjectInfo): Promise<boolean> {
+    // The `project` mode root, not `store.locate`: a switch to that mode notes projects before the store writes there.
+    return (await statPath(path.join(project.root, PROJECT_HISTORY_FOLDER)).catch(() => undefined)) !== undefined;
+  }
+
+  /** Whether the question could still be asked for `project`. */
+  private canAsk(project: ProjectInfo, settings: Settings): boolean {
     return (
       settings.suggestIgnore &&
       this.deps.store.target.mode === 'project' &&
@@ -46,7 +137,7 @@ export class IgnoreQuestion {
     if (!this.canAsk(project, settings)) {
       return;
     }
-    // Marked before the question shows, so a second save in the meantime doesn't ask again.
+    // Marked before the question shows, so a second change in the meantime doesn't ask again.
     this.askedThisSession.add(project.root);
     try {
       const answer = await this.deps.ui.ask(`Keep .history out of git and search in ${project.name}?`, false, undefined, [YES, NOT_NOW, NEVER] as const);
@@ -61,9 +152,16 @@ export class IgnoreQuestion {
     }
   }
 
-  /** Forgets every answer and the session marks. For tests. */
+  dispose(): void {
+    for (const subscription of this.subscriptions) {
+      subscription.dispose();
+    }
+  }
+
+  /** Forgets every answer and the session marks, and notes the projects without a storage root again. For tests. */
   async reset(): Promise<void> {
     this.askedThisSession.clear();
+    await this.noteProjectsWithoutStorage();
     await this.deps.state.update(STATE_KEYS.ignoreQuestionNever, undefined);
     await this.deps.state.update(STATE_KEYS.ignoreQuestionAsked, undefined);
   }
@@ -104,17 +202,21 @@ export class IgnoreQuestion {
 
   private async addToGitignore(project: ProjectInfo): Promise<void> {
     const file = path.join(project.root, '.gitignore');
-    const existing = await fs.readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') {
-        return undefined;
-      }
-      throw error;
-    });
+    const uri = Uri.file(file);
+    const existing = await workspace.fs.readFile(uri).then(
+      (bytes) => new TextDecoder().decode(bytes),
+      (error: unknown) => {
+        if (isFileNotFound(error)) {
+          return undefined;
+        }
+        throw error;
+      },
+    );
     const updated = withHistoryIgnored(existing);
     if (updated === undefined) {
       return;
     }
     this.deps.expectedWrites.expect(file, Date.now());
-    await fs.writeFile(file, updated);
+    await workspace.fs.writeFile(uri, new TextEncoder().encode(updated));
   }
 }

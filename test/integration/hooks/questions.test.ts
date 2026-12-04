@@ -4,8 +4,10 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
-import { ConfigurationTarget, Uri, workspace } from 'vscode';
-import { Cleanup, closeAllEditors, editAndSave, folderRoot, hooksFixture, waitFor, type HooksFixture } from './helpers';
+import { commands, ConfigurationTarget, Uri, window, workspace } from 'vscode';
+import { COMMANDS, CONFIG_SECTION } from '../../../src/constants';
+import type { HooksUi } from '../../../src/hooks/ui';
+import { Cleanup, closeAllEditors, editAndSave, folderRoot, hooksFixture, sleep, versionsOf, waitFor, type HooksFixture } from './helpers';
 import { type AskCall, hooksFile, recordAsk, settle, uniqueName } from './scenario';
 
 describe('storage switch question', () => {
@@ -98,6 +100,109 @@ describe('storage switch question', () => {
     assert.equal(asked.length, 0, 'asked the storage switch question');
     assert.equal(applied.length, 0, 'applied the storage settings');
   });
+
+  /** A `ui.ask` stub whose questions stay open until the test answers them. */
+  interface HeldQuestions {
+    /** Every question asked, oldest first. */
+    readonly asked: AskCall[];
+    /** The most questions open at the same time. */
+    mostOpen(): number;
+    /** Answers the oldest open question. */
+    answer(action: string | undefined): void;
+    /** Answers every open question with a dismissal and lets later ones through at once. */
+    release(): void;
+  }
+
+  /**
+   * Replaces `ui.ask` with questions that stay open until answered. `idle()` waits for open questions, so clean-up
+   * releases them first; the test should release them in a `finally` too.
+   */
+  function holdQuestions(): HeldQuestions {
+    const asked: AskCall[] = [];
+    const open: ((action: string | undefined) => void)[] = [];
+    let most = 0;
+    let holding = true;
+    const ask: HooksUi['ask'] = <T extends string>(message: string, modal: boolean, detail: string | undefined, actions: readonly T[]) => {
+      asked.push({ message, modal, detail, actions: [...actions] });
+      if (!holding) {
+        return Promise.resolve(undefined);
+      }
+      return new Promise<T | undefined>((resolve) => {
+        open.push((action) => resolve(actions.find((candidate) => candidate === action)));
+        most = Math.max(most, open.length);
+      });
+    };
+    cleanup.ui(fixture.hooks, 'ask', ask);
+    const release = (): void => {
+      holding = false;
+      for (const answer of open.splice(0)) {
+        answer(undefined);
+      }
+    };
+    cleanup.defer(release);
+    return {
+      asked,
+      mostOpen: () => most,
+      answer: (action) => open.shift()?.(action),
+      release,
+    };
+  }
+
+  /** The user-level `historyKeeper.storage.folder`. */
+  function storageFolderSetting(): unknown {
+    return workspace.getConfiguration(CONFIG_SECTION).inspect('storage.folder')?.globalValue;
+  }
+
+  it('asks one storage switch question at a time when the setting changes again while the first is open', async () => {
+    const { store, hooks } = fixture;
+    cleanup.store(store, 'storageSettingsChanged', () => true);
+    cleanup.store(store, 'applyStorageSettings', async () => undefined);
+    const held = holdQuestions();
+    cleanup.defer(() => settle(hooks, 1500));
+    await cleanup.setting('storage.folder', nodePath.join(os.tmpdir(), uniqueName('history-keeper-switch', '')), ConfigurationTarget.Global);
+
+    try {
+      await waitFor(() => held.asked.length === 1, 'the first storage switch question', 5000);
+      await workspace
+        .getConfiguration(CONFIG_SECTION)
+        .update('storage.folder', nodePath.join(os.tmpdir(), uniqueName('history-keeper-switch', '')), ConfigurationTarget.Global);
+      // Past the second change's quiet time: its question must wait for the first answer.
+      await sleep(2000);
+      assert.equal(held.asked.length, 1, 'a second question came while the first was open');
+
+      held.answer('Keep Both');
+      await waitFor(() => held.asked.length === 2, 'the second storage switch question', 5000);
+
+      assert.equal(held.mostOpen(), 1);
+    } finally {
+      held.release();
+    }
+  });
+
+  it('moves nothing when the storage setting is put back before the question is answered', async () => {
+    const { store, hooks } = fixture;
+    const original = storageFolderSetting();
+    cleanup.store(store, 'storageSettingsChanged', () => storageFolderSetting() !== original);
+    const applied: boolean[] = [];
+    cleanup.store(store, 'applyStorageSettings', async (move: boolean) => {
+      applied.push(move);
+    });
+    const held = holdQuestions();
+    cleanup.defer(() => settle(hooks, 1500));
+    await cleanup.setting('storage.folder', nodePath.join(os.tmpdir(), uniqueName('history-keeper-switch', '')), ConfigurationTarget.Global);
+
+    try {
+      await waitFor(() => held.asked.length === 1, 'the storage switch question', 5000);
+      await workspace.getConfiguration(CONFIG_SECTION).update('storage.folder', original, ConfigurationTarget.Global);
+
+      held.answer('Move');
+      await settle(hooks, 1500);
+
+      assert.deepEqual(applied, []);
+    } finally {
+      held.release();
+    }
+  });
 });
 
 describe('ignore question', () => {
@@ -111,10 +216,11 @@ describe('ignore question', () => {
   });
 
   beforeEach(async () => {
-    await fixture.hooks.resetIgnoreQuestion();
-    // beta has no `.history` in the fixture. The real store may have made one in an earlier test.
+    // beta has no `.history` in the fixture. The real store may have made one in an earlier test. It must be gone
+    // before the reset, which notes the projects without one: only those get the question.
     fs.rmSync(betaHistory(), { recursive: true, force: true });
-    // Only saves ask the question here, so changes on disk stay out.
+    await fixture.hooks.resetIgnoreQuestion();
+    // Only saves ask the question here unless a test turns changes on disk on, so they stay out.
     await cleanup.setting('captureExternalChanges', 'off');
   });
 
@@ -123,7 +229,8 @@ describe('ignore question', () => {
     await closeAllEditors();
     await cleanup.run();
     fs.rmSync(betaHistory(), { recursive: true, force: true });
-    await fixture.hooks.resetIgnoreQuestion();
+    // Stop watching beta, so a later test that gives it a version doesn't raise the real question and hang `idle()`.
+    fixture.hooks.stopIgnoreQuestion();
   });
 
   /** Writes a new file in `<folder>/hooks` with Node and saves an edit of it in VS Code. */
@@ -200,6 +307,8 @@ describe('ignore question', () => {
     await saveNewFile('beta');
     await waitFor(() => asked.length > 0, 'the first ignore question', 5000);
     fs.rmSync(betaHistory(), { recursive: true, force: true });
+    // Watch beta again with the answer kept, so only the answer can keep the second question away.
+    fixture.hooks.watchIgnoreQuestion();
 
     await saveNewFile('beta');
     await settle(fixture.hooks, 500);
@@ -212,6 +321,8 @@ describe('ignore question', () => {
     await saveNewFile('beta');
     await waitFor(() => asked.length > 0, 'the first ignore question', 5000);
     fs.rmSync(betaHistory(), { recursive: true, force: true });
+    // Watch beta again with the answer kept, so only the answer can keep the second question away.
+    fixture.hooks.watchIgnoreQuestion();
 
     await saveNewFile('beta');
     await settle(fixture.hooks, 500);
@@ -236,5 +347,39 @@ describe('ignore question', () => {
     await settle(fixture.hooks, 500);
 
     assert.equal(asked.length, 0);
+  });
+
+  it('asks once when a file written on disk gives beta its first version', async () => {
+    const { store, hooks } = fixture;
+    await cleanup.setting('captureExternalChanges', 'all');
+    const asked = recordAsk(cleanup, hooks, undefined);
+    const file = hooksFile('beta', 'ignore-disk', '.txt');
+
+    cleanup.writeFile(store, file, 'written by another program\n');
+    await waitFor(async () => (await versionsOf(store, file)).some((version) => version.kind === 'disk'), 'a disk version of the new file');
+    await waitFor(() => asked.length > 0, 'the ignore question', 5000);
+    await settle(hooks, 500);
+
+    assert.equal(asked.length, 1);
+    assert.match(asked[0]?.message ?? '', /Keep \.history out of git and search in beta/);
+  });
+
+  it('asks once when Save Checkpoint gives beta its first version', async () => {
+    const { store, hooks } = fixture;
+    const asked = recordAsk(cleanup, hooks, undefined);
+    cleanup.ui(hooks, 'input', () => Promise.resolve(''));
+    // The checkpoint's "Saved a checkpoint" message stays out of the window.
+    cleanup.ui(hooks, 'info', () => undefined);
+    const file = hooksFile('beta', 'ignore-checkpoint', '.txt');
+    cleanup.writeFile(store, file, 'checkpoint text\n');
+    await window.showTextDocument(Uri.file(file));
+
+    await commands.executeCommand(COMMANDS.saveCheckpoint);
+    await hooks.idle();
+    await waitFor(() => asked.length > 0, 'the ignore question', 5000);
+    await settle(hooks, 500);
+
+    assert.equal(asked.length, 1);
+    assert.match(asked[0]?.message ?? '', /Keep \.history out of git and search in beta/);
   });
 });

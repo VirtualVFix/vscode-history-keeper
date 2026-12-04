@@ -14,6 +14,11 @@ export function sourceGoneText(file: string): string {
   return `${file} no longer exists. Use Restore Deleted File to bring it back.`;
 }
 
+/** An open notebook has edits that are not on disk, and its bytes can't be taken from the editor. `next` is what to do after saving. */
+export function unsavedNotebookText(file: string, next: 'restore' | 'save a checkpoint'): string {
+  return `${file} has unsaved changes. Save it, then ${next}.`;
+}
+
 /** Why `saveVersion` kept nothing, for the commands that asked for a version on purpose. */
 export function notSavedText(reason: SkipReason, file: string): string {
   switch (reason) {

@@ -2,7 +2,9 @@
 import type { QuickPickItem } from 'vscode';
 import { versionItemText } from '../core/rules/versionItems';
 import type { Version } from '../model';
+import { fileNameOf } from './files';
 import type { CommandDeps } from './index';
+import { noVersionsText } from './texts';
 
 /** A QuickPick row that carries the version it stands for. */
 export interface VersionItem extends QuickPickItem {
@@ -19,4 +21,14 @@ export function versionItems(versions: readonly Version[], locale: string | unde
 export async function pickVersion(deps: CommandDeps, versions: readonly Version[], placeHolder: string): Promise<Version | undefined> {
   const picked = await deps.ui.pick(versionItems(versions, deps.locale()), { placeHolder, matchOnDescription: true, matchOnDetail: true });
   return picked?.version;
+}
+
+/** Lists the versions of `sourcePath` and asks which one. Undefined when it has none (after saying so) or when dismissed. */
+export async function pickVersionOf(deps: CommandDeps, sourcePath: string, placeHolder: string): Promise<Version | undefined> {
+  const versions = await deps.store.listVersions(sourcePath);
+  if (versions.length === 0) {
+    deps.ui.info(noVersionsText(fileNameOf(sourcePath)));
+    return undefined;
+  }
+  return pickVersion(deps, versions, placeHolder);
 }

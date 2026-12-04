@@ -2,22 +2,26 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { commands, Uri, window, workspace } from 'vscode';
+import { commands, Uri, window, workspace, type NotebookDocument } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { ProjectInfo, Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
 import { Cleanup, closeAllEditors, folderRoot, hooksFixture, recordMessages, versionText, type UiCall } from '../hooks/helpers';
+import { fixtureText } from '../hooks/scenario';
 import {
   addVersions,
   commandFile,
   fileTarget,
   itemText,
+  makeNotebookDirty,
   recordStoreChanges,
+  showNotebook,
   stubConfirm,
   stubInput,
   stubPick,
+  stubTooLarge,
   TEST_LOCALE,
   uniqueName,
   versionTarget,
@@ -52,6 +56,10 @@ describe('manage commands', () => {
 
   function infos(): string[] {
     return messages.filter((call) => call.method === 'info').map((call) => call.message);
+  }
+
+  function warnings(): string[] {
+    return messages.filter((call) => call.method === 'warn').map((call) => call.message);
   }
 
   function errors(): string[] {
@@ -165,6 +173,78 @@ describe('manage commands', () => {
 
       assert.equal(infos().length, 1, `messages: ${JSON.stringify(messages)}`);
       assert.deepEqual(changes, []);
+    });
+
+    it('warns that the file is bigger than the size limit when the store keeps no checkpoint for that reason', async () => {
+      const { path } = await unchangedActiveFile('checkpoint-too-large-warn');
+      stubTooLarge(cleanup, store, 'checkpoint');
+      stubInput(cleanup, hooks, NOTE);
+
+      await commands.executeCommand(COMMANDS.saveCheckpoint);
+      await hooks.idle();
+
+      assert.equal(warnings().length, 1, `messages: ${JSON.stringify(messages)}`);
+      assert.match(warnings()[0] ?? '', /bigger than the size limit/);
+      assert.ok((warnings()[0] ?? '').includes(nodePath.basename(path)), `the warning doesn't name the file: ${warnings()[0] ?? ''}`);
+    });
+
+    it('adds no version when the file is too large', async () => {
+      const { path, versions } = await unchangedActiveFile('checkpoint-too-large-none');
+      stubTooLarge(cleanup, store, 'checkpoint');
+      stubInput(cleanup, hooks, NOTE);
+
+      await commands.executeCommand(COMMANDS.saveCheckpoint);
+      await hooks.idle();
+
+      assert.deepEqual(paths(await store.listVersions(path)), paths(versions));
+    });
+
+    describe('of a notebook', () => {
+      /** The fixture notebook's JSON. */
+      const notebookText = (): string => fixtureText('alpha', 'notebook.ipynb');
+
+      /** A notebook in `alpha/commands` holding the fixture notebook, open in the active editor. */
+      async function activeNotebook(prefix: string): Promise<{ path: string; notebook: NotebookDocument }> {
+        const path = commandFile(cleanup, store, 'alpha', uniqueName(prefix, '.ipynb'), notebookText());
+        return { path, notebook: await showNotebook(path) };
+      }
+
+      it('warns to save first when the notebook has unsaved changes', async () => {
+        const { path, notebook } = await activeNotebook('checkpoint-notebook-dirty-warn');
+        await makeNotebookDirty(notebook);
+        stubInput(cleanup, hooks, NOTE);
+
+        await commands.executeCommand(COMMANDS.saveCheckpoint);
+        await hooks.idle();
+
+        assert.deepEqual(warnings(), [`${nodePath.basename(path)} has unsaved changes. Save it, then save a checkpoint.`], `messages: ${JSON.stringify(messages)}`);
+      });
+
+      it('keeps no version when the notebook has unsaved changes', async () => {
+        const { path, notebook } = await activeNotebook('checkpoint-notebook-dirty-none');
+        await makeNotebookDirty(notebook);
+        stubInput(cleanup, hooks, NOTE);
+
+        await commands.executeCommand(COMMANDS.saveCheckpoint);
+        await hooks.idle();
+
+        assert.deepEqual(await store.listVersions(path), []);
+      });
+
+      it('keeps the notebook as it is on disk when it has no unsaved changes', async () => {
+        const { path } = await activeNotebook('checkpoint-notebook-clean');
+        stubInput(cleanup, hooks, NOTE);
+
+        await commands.executeCommand(COMMANDS.saveCheckpoint);
+        await hooks.idle();
+
+        const versions = await store.listVersions(path);
+        assert.equal(versions.length, 1, 'no single version');
+        const [kept] = versions;
+        assert.ok(kept);
+        assert.equal(kept.kind, 'checkpoint');
+        assert.equal(await versionText(store, kept), notebookText());
+      });
     });
   });
 

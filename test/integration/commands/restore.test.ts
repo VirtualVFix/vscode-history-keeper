@@ -1,5 +1,5 @@
 // Restore Version and Restore Deleted File: they ask first, keep a safety version, replace the text in one undoable
-// edit or write a closed file on disk, and bring back a deleted file at its path.
+// edit or write a closed file on disk, and bring back a deleted file at its path. An open notebook must be saved first.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { commands, Range, Uri, window, workspace, type TextDocument } from 'vscode';
@@ -10,14 +10,18 @@ import type { HooksTestHooks } from '../../../src/hooks';
 import type { Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
 import { Cleanup, closeAllEditors, hooksFixture, recordMessages, versionText, waitFor, type UiCall } from '../hooks/helpers';
+import { fixtureText } from '../hooks/scenario';
 import {
   addVersions,
   baseName,
   commandFile,
   fileTarget,
   itemText,
+  makeNotebookDirty,
+  showNotebook,
   stubConfirm,
   stubPick,
+  stubTooLarge,
   TEST_LOCALE,
   uniqueName,
   versionTarget,
@@ -207,6 +211,140 @@ describe('restore commands', () => {
       await hooks.idle();
 
       assert.equal(fs.readFileSync(path, 'utf8'), FIRST);
+    });
+  });
+
+  describe('Restore Version... when the safety version cannot be kept', () => {
+    it('warns that nothing was restored', async () => {
+      const { path, older } = await openFileWithVersions('restore-too-large-warn');
+      stubTooLarge(cleanup, store, 'beforeRestore');
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(warnings().length, 1, `messages: ${JSON.stringify(messages)}`);
+      const warning = warnings()[0] ?? '';
+      assert.ok(warning.endsWith(' Nothing was restored.'), `the warning doesn't end with "Nothing was restored.": ${warning}`);
+      assert.ok(warning.includes(baseName(path)), `the warning doesn't name the file: ${warning}`);
+    });
+
+    it('leaves the open document and the file on disk as they were', async () => {
+      const { path, older, document } = await openFileWithVersions('restore-too-large-open');
+      stubTooLarge(cleanup, store, 'beforeRestore');
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(document.getText(), CURRENT);
+      assert.equal(document.isDirty, false, 'the document was changed');
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
+    });
+
+    it('leaves a file that is not open as it was', async () => {
+      const { path, older } = await fileWithVersions('restore-too-large-closed');
+      stubTooLarge(cleanup, store, 'beforeRestore');
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
+    });
+  });
+
+  describe('Restore Version... of a notebook', () => {
+    /** The fixture notebook with its one cell printing `text`. */
+    function notebookJson(text: string): string {
+      const json = fixtureText('alpha', 'notebook.ipynb');
+      assert.ok(json.includes('first cell'), 'setup: the fixture notebook changed');
+      return json.replace('first cell', text);
+    }
+
+    /** A notebook in `alpha/commands` whose cell prints `now`, with one older version whose cell prints `restored`. */
+    async function notebookWithVersion(prefix: string): Promise<{ path: string; version: Version; onDisk: string }> {
+      const onDisk = notebookJson('now');
+      const path = commandFile(cleanup, store, 'alpha', uniqueName(prefix, '.ipynb'), onDisk);
+      const [version] = await addVersions(store, path, [notebookJson('restored')]);
+      assert.ok(version);
+      return { path, version, onDisk };
+    }
+
+    /** The text of every cell of the open notebook at `path`. */
+    function cellTexts(path: string): string[] {
+      const notebook = workspace.notebookDocuments.find((candidate) => candidate.uri.scheme === 'file' && candidate.uri.fsPath === path);
+      return notebook === undefined ? [] : notebook.getCells().map((cell) => cell.document.getText());
+    }
+
+    it('warns to save first when the notebook has unsaved changes', async () => {
+      const { path, version } = await notebookWithVersion('restore-notebook-dirty-warn');
+      await makeNotebookDirty(await showNotebook(path));
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(version));
+      await hooks.idle();
+
+      assert.deepEqual(warnings(), [`${baseName(path)} has unsaved changes. Save it, then restore.`], `messages: ${JSON.stringify(messages)}`);
+    });
+
+    it('leaves the file on disk and the history alone when the notebook has unsaved changes', async () => {
+      const { path, version, onDisk } = await notebookWithVersion('restore-notebook-dirty-file');
+      await makeNotebookDirty(await showNotebook(path));
+      const before = await store.listVersions(path);
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(version));
+      await hooks.idle();
+
+      assert.equal(fs.readFileSync(path, 'utf8'), onDisk);
+      assert.deepEqual(
+        (await store.listVersions(path)).map((kept) => kept.versionPath),
+        before.map((kept) => kept.versionPath),
+        'a version was added',
+      );
+    });
+
+    it('writes the version to disk when the notebook is open without unsaved changes', async () => {
+      const { path, version } = await notebookWithVersion('restore-notebook-clean-file');
+      await showNotebook(path);
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(version));
+      await hooks.idle();
+
+      assert.equal(fs.readFileSync(path, 'utf8'), notebookJson('restored'));
+    });
+
+    it('shows the restored cells in the open notebook', async () => {
+      const { path, version } = await notebookWithVersion('restore-notebook-clean-cells');
+      await showNotebook(path);
+      assert.ok(cellTexts(path).some((text) => text.includes('now')), 'setup: the notebook does not show its cell');
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(version));
+      await hooks.idle();
+
+      await waitFor(
+        () => cellTexts(path).some((text) => text.includes('restored')) && !cellTexts(path).some((text) => text.includes('now')),
+        'the open notebook to show the restored cell',
+        8000,
+      );
+    });
+
+    it('keeps the notebook as it is on disk as a beforeRestore version', async () => {
+      const { path, version, onDisk } = await notebookWithVersion('restore-notebook-clean-safety');
+      await showNotebook(path);
+      stubConfirm(cleanup, hooks, true);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(version));
+      await hooks.idle();
+
+      const safety = await beforeRestoreVersions(path);
+      assert.equal(safety.length, 1, 'no single beforeRestore version');
+      const [kept] = safety;
+      assert.ok(kept);
+      assert.equal(await versionText(store, kept), onDisk);
     });
   });
 

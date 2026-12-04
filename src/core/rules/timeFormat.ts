@@ -64,17 +64,21 @@ export function formatRelativeTime(time: number, now: number, locale: string | u
   return new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(value === 0 ? 0 : value, unit);
 }
 
-/** One side of a diff: a version at `time`, or the current file. */
-export type DiffSide = { readonly fileName: string; readonly time: number } | { readonly fileName: string; readonly current: true };
+/** One side of a diff: a version at `time`, or the current file. `sourcePath` tells whether two sides are the same file. */
+export type DiffSide =
+  | { readonly fileName: string; readonly sourcePath: string; readonly time: number }
+  | { readonly fileName: string; readonly sourcePath: string; readonly current: true };
 
 /**
- * The diff editor's title. Same file: `main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)`, or `main.ts (29 Nov 11:40:12) ↔ Current`.
- * Two files: `a.ts (29 Nov 11:40:12) ↔ b.ts (29 Nov 12:05:01)`.
+ * The diff editor's title. Same file (by path): `main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)`, or
+ * `main.ts (29 Nov 11:40:12) ↔ Current`. Two files: `a.ts (29 Nov 11:40:12) ↔ b.ts (29 Nov 12:05:01)`, and a
+ * current side shows only its file name: `a.ts (29 Nov 11:40:12) ↔ b.ts`.
  */
 export function diffTitle(left: DiffSide, right: DiffSide, locale: string | undefined): string {
-  const sideText = (side: DiffSide): string => ('current' in side ? 'Current' : `(${formatVersionTime(side.time, locale)})`);
-  if (left.fileName === right.fileName) {
-    return `${left.fileName} ${sideText(left)} ↔ ${sideText(right)}`;
+  const timeText = (side: DiffSide): string => ('current' in side ? 'Current' : `(${formatVersionTime(side.time, locale)})`);
+  if (left.sourcePath === right.sourcePath) {
+    return `${left.fileName} ${timeText(left)} ↔ ${timeText(right)}`;
   }
-  return `${left.fileName} ${sideText(left)} ↔ ${right.fileName} ${sideText(right)}`;
+  const sideText = (side: DiffSide): string => ('current' in side ? side.fileName : `${side.fileName} ${timeText(side)}`);
+  return `${sideText(left)} ↔ ${sideText(right)}`;
 }

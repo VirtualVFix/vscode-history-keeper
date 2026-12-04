@@ -17,6 +17,8 @@ export interface StorageSwitchDeps {
   readonly store: HistoryStore;
   readonly ui: HooksUi;
   readonly log: Log;
+  /** Notes the projects without a `.history`, so the ignore question comes when the switch creates it. Does nothing in test mode. */
+  noteProjectsWithoutHistory(): Promise<void>;
   /** Makes `idle()` wait for `work`. */
   track<T>(work: Promise<T>): Promise<T>;
 }
@@ -67,12 +69,17 @@ export class StorageSwitch implements Disposable {
         return;
       }
       const move = answer === MOVE;
+      // The switch to `project` mode may be what creates `.history`, so the ignore question has to know who has none yet.
+      if (readSettings().storageMode === 'project') {
+        await this.deps.noteProjectsWithoutHistory();
+      }
       await window.withProgress({ location: ProgressLocation.Notification, title: move ? 'Moving history' : 'Switching storage' }, () =>
         store.applyStorageSettings(move),
       );
     } catch (error) {
-      log.error(`Couldn't change the storage: ${errorText(error)}`);
-      ui.error(`Couldn't change the storage: ${errorText(error)}`);
+      const message = `Couldn't change the storage: ${errorText(error)}`;
+      log.error(message);
+      ui.error(message);
     }
   }
 

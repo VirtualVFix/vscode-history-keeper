@@ -1,16 +1,15 @@
 // Compare, show and open commands: diffs between versions and the current file, and the pickers that lead to them.
-import * as nodePath from 'node:path';
 import { commands, Uri, ViewColumn, window } from 'vscode';
 import { COMMANDS } from '../constants';
 import { diffTitle, formatVersionTime } from '../core/rules/timeFormat';
 import { kindLabel, olderFirst, previousVersion } from '../core/rules/versionItems';
 import type { Version } from '../model';
 import { historyUri } from '../shared/historyUri';
-import { fileExists, fileNameOf, relativeFolder } from './files';
-import { pickVersion, type VersionItem } from './pickers';
+import { fileExists, fileNameOf, placeOf } from './files';
+import { pickVersionOf, type VersionItem } from './pickers';
 import type { CommandDeps } from './index';
 import type { CommandSpec } from './spec';
-import { NO_ACTIVE_FILE, noVersionsText, sourceGoneText } from './texts';
+import { NO_ACTIVE_FILE, sourceGoneText } from './texts';
 import { resolveTarget, resolveVersion, sourcePathOf, versionsOfRows } from './targets';
 
 /** Shows two documents in VS Code's diff editor. */
@@ -25,16 +24,17 @@ async function openVersionAgainstCurrent(deps: CommandDeps, version: Version): P
     deps.ui.warn(sourceGoneText(fileName));
     return;
   }
-  const title = diffTitle({ fileName, time: version.time }, { fileName, current: true }, deps.locale());
-  await openDiff(historyUri(version.versionPath), Uri.file(version.sourcePath), title);
+  const sourcePath = version.sourcePath;
+  const title = diffTitle({ fileName, sourcePath, time: version.time }, { fileName, sourcePath, current: true }, deps.locale());
+  await openDiff(historyUri(version.versionPath), Uri.file(sourcePath), title);
 }
 
 /** Diff of two versions, the older on the left. */
 async function openVersionsDiff(deps: CommandDeps, a: Version, b: Version): Promise<void> {
   const [older, newer] = olderFirst(a, b);
   const title = diffTitle(
-    { fileName: fileNameOf(older.sourcePath), time: older.time },
-    { fileName: fileNameOf(newer.sourcePath), time: newer.time },
+    { fileName: fileNameOf(older.sourcePath), sourcePath: older.sourcePath, time: older.time },
+    { fileName: fileNameOf(newer.sourcePath), sourcePath: newer.sourcePath, time: newer.time },
     deps.locale(),
   );
   await openDiff(historyUri(older.versionPath), historyUri(newer.versionPath), title);
@@ -42,12 +42,7 @@ async function openVersionsDiff(deps: CommandDeps, a: Version, b: Version): Prom
 
 /** Lists the versions of `sourcePath`, newest first, and compares the picked one with the file. */
 async function compareFileWithPickedVersion(deps: CommandDeps, sourcePath: string): Promise<void> {
-  const versions = await deps.store.listVersions(sourcePath);
-  if (versions.length === 0) {
-    deps.ui.info(noVersionsText(fileNameOf(sourcePath)));
-    return;
-  }
-  const picked = await pickVersion(deps, versions, 'Pick a version to compare with the current file');
+  const picked = await pickVersionOf(deps, sourcePath, 'Pick a version to compare with the current file');
   if (picked !== undefined) {
     await openVersionAgainstCurrent(deps, picked);
   }
@@ -127,9 +122,7 @@ async function allVersionItems(deps: CommandDeps): Promise<VersionItem[]> {
   const lists = await Promise.all(projects.map((project) => deps.store.listFiles(project)));
   const items: VersionItem[] = [];
   for (const file of lists.flat()) {
-    const folder = relativeFolder(file.project.root, nodePath.dirname(file.sourcePath));
-    // Two projects can hold the same folder, so name the project when there is more than one.
-    const place = projects.length > 1 ? [file.project.name, folder].filter((part) => part !== '').join('/') : folder;
+    const place = placeOf(file, projects.length > 1);
     for (const version of file.versions) {
       const kind = kindLabel(version.kind);
       items.push({

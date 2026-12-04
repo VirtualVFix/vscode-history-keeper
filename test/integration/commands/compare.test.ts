@@ -9,7 +9,7 @@ import { diffTitle, formatVersionTime } from '../../../src/core/rules/timeFormat
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
-import { activeDiff, Cleanup, closeAllEditors, hooksFixture, recordMessages, type UiCall } from '../hooks/helpers';
+import { activeDiff, Cleanup, closeAllEditors, hooksFixture, recordMessages, sleep, waitFor, type UiCall } from '../hooks/helpers';
 import {
   addVersions,
   assertSameUri,
@@ -83,7 +83,7 @@ describe('compare commands', () => {
 
       const diff = await waitForDiff();
       const fileName = baseName(path);
-      assert.equal(diff.label, diffTitle({ fileName, time: older.time }, { fileName, current: true }, TEST_LOCALE));
+      assert.equal(diff.label, diffTitle({ fileName, sourcePath: path, time: older.time }, { fileName, sourcePath: path, current: true }, TEST_LOCALE));
     });
 
     it('compares the active history document with its file when run without an argument', async () => {
@@ -150,7 +150,7 @@ describe('compare commands', () => {
 
       const diff = await waitForDiff();
       const fileName = baseName(path);
-      assert.equal(diff.label, diffTitle({ fileName, time: older.time }, { fileName, time: newer.time }, TEST_LOCALE));
+      assert.equal(diff.label, diffTitle({ fileName, sourcePath: path, time: older.time }, { fileName, sourcePath: path, time: newer.time }, TEST_LOCALE));
     });
 
     it('says the oldest version has no previous one and opens no diff', async () => {
@@ -273,9 +273,80 @@ describe('compare commands', () => {
       assertSameUri(diff.original, historyUri(older.versionPath), 'left side');
       assertSameUri(diff.modified, historyUri(newer.versionPath), 'right side');
     });
+
+    it('names both files in the title when two files with the same base name in different folders are compared', async () => {
+      const name = uniqueName('index');
+      const alphaPath = commandFile(cleanup, store, 'alpha', name, 'alpha now\n');
+      const betaPath = commandFile(cleanup, store, 'beta', name, 'beta now\n');
+      const [alphaVersion] = await addVersions(store, alphaPath, ['alpha 1\n'], 60_000);
+      const [betaVersion] = await addVersions(store, betaPath, ['beta 1\n'], 30_000);
+      assert.ok(alphaVersion && betaVersion);
+      cleanup.defer(() => hooks.clearSelectedForCompare());
+
+      await commands.executeCommand(COMMANDS.selectForCompare, versionTarget(alphaVersion));
+      await commands.executeCommand(COMMANDS.compareWithSelected, versionTarget(betaVersion));
+
+      const diff = await waitForDiff();
+      const alphaTime = formatVersionTime(alphaVersion.time, TEST_LOCALE);
+      const betaTime = formatVersionTime(betaVersion.time, TEST_LOCALE);
+      assert.equal(diff.label, `${name} (${alphaTime}) ↔ ${name} (${betaTime})`);
+    });
+
+    it('forgets the version picked with Select for Compare when that version is deleted', async () => {
+      const { newer } = await fileWithTwoVersions('select-deleted');
+      cleanup.defer(() => hooks.clearSelectedForCompare());
+      await commands.executeCommand(COMMANDS.selectForCompare, versionTarget(newer));
+      assert.equal(hooks.selectedForCompare()?.versionPath, newer.versionPath, 'setup: the version was not picked');
+
+      await commands.executeCommand(COMMANDS.deleteVersion, versionTarget(newer));
+      await hooks.idle();
+
+      await waitFor(() => hooks.selectedForCompare() === undefined, 'the pick to be forgotten', 4000);
+    });
+
+    it('keeps the version picked with Select for Compare when another version of the file is deleted', async () => {
+      const { older, newer } = await fileWithTwoVersions('select-other-deleted');
+      cleanup.defer(() => hooks.clearSelectedForCompare());
+      await commands.executeCommand(COMMANDS.selectForCompare, versionTarget(newer));
+
+      await commands.executeCommand(COMMANDS.deleteVersion, versionTarget(older));
+      await hooks.idle();
+      // The pick is checked after the store's change event, which nothing tracks: give it time to run.
+      await sleep(500);
+
+      assert.equal(hooks.selectedForCompare()?.versionPath, newer.versionPath);
+    });
   });
 
   describe('Compare Selected Versions', () => {
+    it('compares the two versions selected in the History view when run from the palette', async () => {
+      const { path, older, newer } = await fileWithTwoVersions('selected-palette');
+      hooks.overrideSelection([newer, older]);
+      cleanup.defer(() => hooks.overrideSelection(undefined));
+
+      await commands.executeCommand(COMMANDS.compareSelected);
+
+      const diff = await waitForDiff();
+      assertSameUri(diff.original, historyUri(older.versionPath), 'left side');
+      assertSameUri(diff.modified, historyUri(newer.versionPath), 'right side');
+      const olderTime = formatVersionTime(older.time, TEST_LOCALE);
+      const newerTime = formatVersionTime(newer.time, TEST_LOCALE);
+      assert.equal(diff.label, `${baseName(path)} (${olderTime}) ↔ (${newerTime})`);
+    });
+
+    it('asks for two versions when one version is selected in the History view and it runs from the palette', async () => {
+      const { older } = await fileWithTwoVersions('selected-palette-one');
+      hooks.overrideSelection([older]);
+      cleanup.defer(() => hooks.overrideSelection(undefined));
+
+      await commands.executeCommand(COMMANDS.compareSelected);
+      await hooks.idle();
+
+      assert.equal(activeDiff(), undefined, 'a diff opened');
+      assert.equal(infos().length, 1, `messages: ${JSON.stringify(messages)}`);
+      assert.match(infos()[0] ?? '', /Select two versions/);
+    });
+
     it('compares two selected rows with the older on the left', async () => {
       const { older, newer } = await fileWithTwoVersions('selected-two');
 
