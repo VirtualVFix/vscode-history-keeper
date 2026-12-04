@@ -8,7 +8,9 @@ import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
 
 export { utf8 } from './fakeFileSystem';
 
+/** The first open project of the harness. */
 export const ALPHA: ProjectInfo = { name: 'alpha', root: '/w/alpha' };
+/** The second open project of the harness. */
 export const BETA: ProjectInfo = { name: 'beta', root: '/w/beta' };
 
 // Computed once with
@@ -18,16 +20,19 @@ export const ALPHA_HASH = 'afcf74e2';
 /** `rootHash('/w/beta')`. */
 export const BETA_HASH = '64277688';
 
+/** The home folder the harness gives the core, for `~` in `storage.folder`. */
 export const HOME = '/home/u';
 /** What `<globalStorageUri>/history` stands for in the tests. */
 export const FALLBACK = '/gs/history';
 /** A storage folder set by the user. */
 export const DATA = '/data';
 
+/** One second, in milliseconds. */
 export const SECOND = 1000;
+/** One day, in milliseconds. */
 export const DAY = 24 * 60 * 60 * SECOND;
 
-/** Milliseconds of a local date and time. Month is 1-12. Built from local parts, so tests don't depend on the time zone. */
+/** Milliseconds of a local date and time. Month is 1-12. Built from local parts, so tests don't depend on the zone. */
 export function localTime(year: number, month: number, day: number, hour = 0, minute = 0, second = 0): number {
   return new Date(year, month - 1, day, hour, minute, second).getTime();
 }
@@ -117,7 +122,7 @@ export function savedVersion(outcome: Awaited<ReturnType<HistoryCore['saveVersio
   return outcome;
 }
 
-/** A value without its undefined fields, for deep comparisons that shouldn't care whether a field is absent or undefined. */
+/** A value without its undefined fields, for deep comparisons that treat an absent field and an undefined one alike. */
 export function plain<T>(value: T): T {
   return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
 }

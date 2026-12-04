@@ -35,7 +35,7 @@ export function resolveStorageFolder(setting: string, home: string, fallback: st
   return { folder: withoutTrailingSeparator(expanded, path) };
 }
 
-/** Drops trailing separators, but never the root's own (`/`, `C:\\`). */
+/** Drops trailing separators, but never the root's own (`/`, `C:\`). */
 export function withoutTrailingSeparator(folder: string, path: PlatformPath): string {
   const rootLength = path.parse(folder).root.length;
   let end = folder.length;
@@ -93,7 +93,10 @@ export function externalRelativeDir(dir: string, path: PlatformPath): string {
   return [...head, ...(rest === '' ? [] : [rest])].join(path.sep);
 }
 
-/** The absolute folder an `_external` relative folder mirrors: the reverse of `externalRelativeDir`. A drive letter comes back in lower case, as `Uri.fsPath` writes it. */
+/**
+ * The absolute folder an `_external` relative folder mirrors: the reverse of `externalRelativeDir`. A drive letter
+ * comes back in lower case, as `Uri.fsPath` writes it.
+ */
 export function externalSourceDir(relativeDir: string, path: PlatformPath): string {
   if (path.sep !== '\\') {
     return path.sep + relativeDir;
@@ -140,8 +143,8 @@ export function joinRelative(base: string, relative: string, path: PlatformPath)
 }
 
 /**
- * The storage roots the store reads and writes under `target`: each project's root, then `_external`. These are what the
- * store watches and what `purge` walks.
+ * The storage roots the store reads and writes under `target`: each project's root, then `_external`. These are what
+ * the store watches and what `purge` walks.
  */
 export function storageRoots(projects: readonly ProjectInfo[], target: StorageTarget, path: PlatformPath): readonly string[] {
   return [...projects.map((project) => projectStorageRoot(project, target, path)), externalRoot(target, path)];

@@ -4,8 +4,9 @@
 export type EntryType = 'file' | 'directory';
 
 /**
- * What a folder listing reports for an entry: `symlink` is a symbolic link to a folder. A walk must not follow it, because
- * a link back to a parent loops, and moving it moves the link itself. Links to files list as `file`.
+ * What a folder listing reports for an entry. `symlink` is a symbolic link to a folder, or a link whose target is
+ * missing. A walk must not follow it, because a link back to a parent loops, and moving it moves the link itself.
+ * Links to files list as `file`. `stat` follows links, so it finds nothing at a link whose target is missing.
  */
 export type ListedEntryType = EntryType | 'symlink';
 
@@ -18,7 +19,10 @@ export interface EntryStat {
   readonly mtime: number;
 }
 
-/** The file operations storage needs. Paths are absolute. The VS Code adapter uses `workspace.fs`; unit tests use a fake. */
+/**
+ * The file operations storage needs. Paths are absolute. The VS Code adapter uses `workspace.fs`; unit tests use a
+ * fake and a Node adapter.
+ */
 export interface HistoryFileSystem {
   /** Undefined when nothing is at the path. */
   stat(path: string): Promise<EntryStat | undefined>;
@@ -27,12 +31,15 @@ export interface HistoryFileSystem {
   /** Writes the file, replacing it, and creates missing parent folders. */
   writeFile(path: string, data: Uint8Array): Promise<void>;
   /**
-   * Moves a file or folder, replacing what is at `to`, and creates missing parent folders of `to`. The VS Code adapter
-   * deletes an existing `to` first, so callers never rename onto a path that reaches `from` through a symbolic link: the
-   * rename would delete its own source. See `realPath`.
+   * Moves a file or folder, replacing what is at `to`, and creates missing parent folders of `to`. The VS Code
+   * adapter deletes an existing `to` first, so callers never rename onto a path that reaches `from` through a
+   * symbolic link: the rename would delete its own source. See `realPath`.
    */
   rename(from: string, to: string): Promise<void>;
-  /** Deletes a file, or a folder with everything in it. No error when missing. */
+  /**
+   * Deletes a file, or a folder with everything in it. A link goes alone, not what it points to. No error when
+   * missing.
+   */
   delete(path: string): Promise<void>;
   /** Names and types of the entries directly in `path`. Empty when the folder doesn't exist. */
   readDirectory(path: string): Promise<readonly (readonly [string, ListedEntryType])[]>;

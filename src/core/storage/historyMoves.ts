@@ -10,10 +10,11 @@ import type { FolderDeps } from './versionFolder';
 
 /**
  * Moves `versions`, the versions of the file at `from`, to the folder and name of `to`, each with its sidecar. A moved
- * version wins a name clash, and a clashing version's sidecar is deleted when the moved one has none. That sidecar goes
- * only after the version has moved, so a move that fails leaves the version it would have replaced with its label. A
- * version stays where it is when its new name, or its sidecar's new name, is a folder, or when it is the same file
- * reached through a symbolic link; each of those is logged. Then removes the folders left empty. Returns whether there was anything to move.
+ * version wins a name clash, and a clashing version's sidecar is deleted when the moved one has none. That sidecar
+ * goes only after the version has moved, so a move that fails leaves the version it would have replaced with its
+ * label. A version stays where it is, with a warning, when its new name or its sidecar's new name is a folder, or when
+ * the destination is the same file reached through a symbolic link. Then removes the folders left empty. Returns
+ * false when `versions` is empty.
  */
 export async function moveFileVersions(deps: FolderDeps, versions: readonly Version[], from: FileLocation, to: FileLocation): Promise<boolean> {
   const { fs, path } = deps;
@@ -36,14 +37,14 @@ export async function moveFileVersions(deps: FolderDeps, versions: readonly Vers
       deps.log.warn(`Left ${version.versionPath} where it is: ${destination} is a folder.`);
       continue;
     }
-    // The sidecar is moved, or deleted when the version has none, so a folder of that name would go with it.
+    // The sidecar is moved, or deleted when the version has none: either would take a folder of that name with it.
     if ((await fs.stat(destination + META_SUFFIX))?.type === 'directory') {
       deps.log.warn(`Left ${version.versionPath} where it is: ${destination + META_SUFFIX} is a folder.`);
       continue;
     }
     const hasSidecar = (await fs.stat(version.versionPath + META_SUFFIX)) !== undefined;
-    // Without a clash the sidecar goes first, so the version never shows up without it. With one, the version goes first:
-    // a sidecar moved onto the destination's would take its label while that version is still there.
+    // Without a clash the sidecar goes first, so the version never shows up without it. With one, the version goes
+    // first: a sidecar moved onto the destination's would take its label while that version is still there.
     if (hasSidecar && existing === undefined) {
       await moveFile(deps, version.versionPath + META_SUFFIX, destination + META_SUFFIX);
     }

@@ -63,8 +63,8 @@ export async function setUpStorage(): Promise<StorageEnv> {
 }
 
 /**
- * Sets `<section>.<key>` at `target` and waits until this window reads it back. `cleanupStorage` restores the old value.
- * `historyKeeper.storage.folder` is machine-scoped, so the user (Global) settings are the default target.
+ * Sets `<section>.<key>` at `target` and waits until this window reads it back. `cleanupStorage` restores the old
+ * value. `historyKeeper.storage.folder` is machine-scoped, so the user (Global) settings are the default target.
  */
 export async function setSetting(key: string, value: unknown, target = ConfigurationTarget.Global, section = CONFIG_SECTION): Promise<void> {
   const inspected = workspace.getConfiguration(section).inspect(key);
@@ -318,7 +318,8 @@ export async function cleanupStorage(): Promise<void> {
     if (versions.length > 0) {
       await env.store.deleteVersions(versions).catch(() => undefined);
     }
-    // Versions a test kept without `savedVersion` (an assertion on the outcome failed first), wherever the store put them.
+    // Versions a test kept without `savedVersion` (an assertion on the outcome failed first), wherever the store put
+    // them.
     for (const path of trackedPaths) {
       if (!env.store.isHistoryPath(path)) {
         await env.store.deleteFileHistory(path).catch(() => 0);

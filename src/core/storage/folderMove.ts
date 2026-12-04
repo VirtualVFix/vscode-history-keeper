@@ -6,16 +6,16 @@ import { parseVersionFileName } from './names';
 import type { FolderDeps } from './versionFolder';
 
 /**
- * Moves the folder `from` to `to`. A destination that doesn't exist gets the folder renamed; one that does gets the
- * entries moved one by one, folders merged recursively, and the moved file winning a name clash. A moved version
- * without a sidecar also removes the sidecar of the version it replaces, once the version has moved. An entry whose
- * type differs from the one at the destination (a file against a folder) stays where it is, with one warning: nothing
- * is deleted to make room, and a version left behind keeps its sidecar. Symbolic links to folders move as entries and
- * are never followed, except when `from` itself is one: its contents move and the link is deleted once empty, because
- * renaming a link would point it somewhere else. Paths that name the same
- * folder in another case (a rename on a case-insensitive disk) are renamed, never merged. Paths that reach the same
- * folder through a symbolic link, or a destination inside the source by real path, move nothing, with a warning. Returns false when
- * `from` doesn't exist or nothing was to move.
+ * Moves the folder `from` to `to` without losing history on either side. Returns false when `from` doesn't exist or
+ * nothing was to move.
+ *
+ * - `to` doesn't exist: the folder is renamed.
+ * - `to` exists: the entries move one by one and folders merge, as `mergeFolder` describes.
+ * - `to` is `from` under another case (a rename on a case-insensitive disk): renamed, never merged.
+ * - `to` is `from`, or inside it, by path or by real path through a link: nothing moves. The adapter's rename would
+ *   delete the source. The link case logs one warning.
+ * - `from` is itself a link to a folder: its contents move and the link is deleted once empty, because renaming a
+ *   link would point it somewhere else. Links inside `from` are never followed, they move as entries.
  */
 export async function mergeMove(deps: FolderDeps, from: string, to: string): Promise<boolean> {
   const { fs, path } = deps;
@@ -48,8 +48,8 @@ export async function mergeMove(deps: FolderDeps, from: string, to: string): Pro
 }
 
 /**
- * Moves one file, replacing what is at `to`. When a plain rename fails (a move to another volume), copies the bytes and
- * deletes the source.
+ * Moves one file, replacing what is at `to`. When a plain rename fails (a move to another volume), copies the bytes
+ * and deletes the source.
  */
 export async function moveFile(deps: FolderDeps, from: string, to: string): Promise<void> {
   const { fs } = deps;
@@ -82,7 +82,7 @@ export async function reachSameFile(deps: FolderDeps, from: string, to: string):
 
 /**
  * Whether `from` is itself a symbolic link, going by how its parent lists it. The link's real path can't tell, because
- * it differs from the path in case on a case-insensitive disk too.
+ * it differs from the path on a case-insensitive disk too.
  */
 async function isLinkEntry(deps: FolderDeps, from: string): Promise<boolean> {
   const { fs, path } = deps;
@@ -91,9 +91,9 @@ async function isLinkEntry(deps: FolderDeps, from: string): Promise<boolean> {
 }
 
 /**
- * Moves the contents of the folder that the link `from` points to into `to`, then deletes the link when that emptied it.
- * The adapter's delete removes a link without following it, and the folder the link pointed to stays, empty. Renaming
- * the link would leave it pointing at a folder that nobody looks at, so the history would look empty.
+ * Moves the contents of the folder that the link `from` points to into `to`, then deletes the link when that emptied
+ * it. The adapter's delete removes a link without following it, and the folder the link pointed to stays, empty.
+ * Renaming the link would leave it pointing at a folder that nobody looks at, so the history would look empty.
  */
 async function moveLinkedFolder(deps: FolderDeps, from: string, to: string, existing: ListedEntryType | undefined): Promise<void> {
   if (existing !== undefined && existing !== 'directory') {
@@ -125,8 +125,8 @@ export async function removeEmptyFolders(deps: FolderDeps, dir: string, root: st
 
 /**
  * Whether `to` is `from` under another case: the paths differ only in case, and the disk still holds the entry under
- * `from`'s case only, so both names reach the same entry. Two entries that differ only in case (a case-sensitive disk) are
- * different, and so are paths whose parents differ in case, which merge safely as they are.
+ * `from`'s case only, so both names reach the same entry. Two entries that differ only in case (a case-sensitive
+ * disk) are different, and so are paths whose parents differ in case, which merge safely as they are.
  */
 async function isCaseRename(deps: FolderDeps, from: string, to: string): Promise<boolean> {
   const { fs, path } = deps;
@@ -142,8 +142,9 @@ async function isCaseRename(deps: FolderDeps, from: string, to: string): Promise
 
 /**
  * Moves a file, a link or a folder onto `to`, where `existing` is what is there now. Folders merge into a folder, and a
- * file or a link replaces one of its own kind. Any other pairing leaves the source where it is, with a warning: deleting
- * what is at `to` would delete history that is not ours to remove. Returns false when the entry was left where it is.
+ * file or a link replaces one of its own kind. Any other pairing (a file against a folder, or a link) leaves the
+ * source where it is, with a warning: deleting what is at `to` would delete history that is not ours to remove.
+ * Returns false when the entry was left where it is.
  */
 async function moveEntry(
   deps: FolderDeps,
@@ -183,9 +184,14 @@ function describeType(type: ListedEntryType): string {
 }
 
 /**
- * Moves every entry of the folder `from` into the folder `to`, then deletes `from` if that left it empty. `from` may be
- * `to` under another name (parents that differ only in case on a case-insensitive disk): each entry then moves onto
- * itself and stays, so deleting `from` without the check would delete the history it just merged.
+ * Moves every entry of the folder `from` into the folder `to`, then deletes `from` if that left it empty. The moved
+ * entry wins a name clash. An entry that stays (see `moveEntry`) is left in `from`, and a sidecar stays with its
+ * version: sidecars are handled after their versions, and a version stays too when a folder is at its sidecar's new
+ * name. A moved version without a sidecar removes the sidecar of the version it replaced, but only once it has moved,
+ * so a failed move leaves the surviving version its label. A folder at that name is not a label and is kept.
+ *
+ * `from` may be `to` under another name (parents that differ only in case on a case-insensitive disk): each entry then
+ * moves onto itself and stays, so deleting `from` without the emptiness check would delete the history it just merged.
  */
 async function mergeFolder(deps: FolderDeps, from: string, to: string): Promise<void> {
   const { fs, path } = deps;

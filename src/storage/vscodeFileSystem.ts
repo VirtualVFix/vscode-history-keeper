@@ -1,4 +1,5 @@
-// `HistoryFileSystem` over `workspace.fs`, so storage works on local and remote file systems alike.
+// `HistoryFileSystem` over `workspace.fs`, so reading and writing work on local and remote file systems alike. Only
+// `realPath` needs a local path: `workspace.fs` can't resolve links.
 import { promises as nodeFs } from 'node:fs';
 import * as nodePath from 'node:path';
 import { FileSystemError, FileType, Uri, workspace } from 'vscode';
@@ -9,6 +10,7 @@ import { resolveRealPath } from '../core/storage/realPath';
 /** Error codes that mean "there is nothing at this path". */
 const MISSING_CODES = new Set(['FileNotFound', 'FileNotADirectory', 'ENOENT', 'ENOTDIR']);
 
+/** Whether an error from `workspace.fs` means the path doesn't exist. */
 function isMissing(error: unknown): boolean {
   if (error instanceof FileSystemError && MISSING_CODES.has(error.code)) {
     return true;
@@ -45,6 +47,7 @@ export function createVscodeFileSystem(): HistoryFileSystem {
     },
     async rename(from, to) {
       await fs.createDirectory(parentOf(to));
+      // `overwrite` deletes an existing `to` first. Callers guard against a `to` that reaches `from` through a link.
       await fs.rename(Uri.file(from), Uri.file(to), { overwrite: true });
     },
     async delete(path) {

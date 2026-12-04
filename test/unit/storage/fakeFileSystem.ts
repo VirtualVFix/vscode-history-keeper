@@ -28,8 +28,8 @@ export interface FakeOptions {
   /** Paths that differ only in case are the same path, as on macOS and Windows. A rename keeps the new case. */
   readonly caseInsensitive?: boolean;
   /**
-   * Folders that are separate volumes: a rename between two of them, or between one and the rest of the disk, fails with
-   * EXDEV, as a rename across devices does.
+   * Folders that are separate volumes: a rename between two of them, or between one and the rest of the disk,
+   * fails with EXDEV, as a rename across devices does.
    */
   readonly volumes?: readonly string[];
 }
@@ -57,9 +57,10 @@ interface FakeLink {
 /**
  * In-memory files and folders with posix paths. Writes and renames create missing parent folders, as the port says.
  * A rename replaces what is at the target by deleting it first, as the VS Code adapter's does, unless the two paths
- * differ only in case. So a rename onto a path that reaches the source through a link deletes the source. Folders can be
- * linked with `symlink`. Every write gives the file a new mtime from a counter. `...Outside` methods change the disk the
- * way another program would: they aren't logged.
+ * differ only in case. So a rename onto a path that reaches the source through a link deletes the source. Folders
+ * can be linked with `symlink`; a link to a missing folder lists as `symlink` and stats as nothing, as on a real disk.
+ * Every write gives the file a new mtime from a counter. `...Outside` methods change the disk the way another
+ * program would: they aren't logged.
  */
 export class FakeFileSystem implements HistoryFileSystem {
   /** Every call through the port, in order. */
@@ -69,7 +70,7 @@ export class FakeFileSystem implements HistoryFileSystem {
   /** Key to the folder's path in its own case. */
   private readonly folders = new Map<string, string>([['/', '/']]);
   private readonly failures: Failure[] = [];
-  /** Renames that delete their target, then fail. Keyed by nothing: each entry is used once. */
+  /** Matchers for renames that delete their target, then fail. Each is used once. */
   private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
   /** Symbolic links to folders, keyed by `fold(link)`. */
   private readonly links = new Map<string, FakeLink>();
@@ -88,9 +89,9 @@ export class FakeFileSystem implements HistoryFileSystem {
   }
 
   /**
-   * Makes `linkPath` a symbolic link to the folder `targetPath`, as another program would. Every path through the link
-   * reaches the target, a listing of the link's parent shows it as `symlink`, and a rename or delete of the link itself
-   * acts on the link. Nothing is checked: a link to a parent makes a loop, as on a real disk.
+   * Makes `linkPath` a symbolic link to the folder `targetPath`, as another program would. Every path through the
+   * link reaches the target, a listing of the link's parent shows it as `symlink`, and a rename or delete of the
+   * link itself acts on the link. Nothing is checked: a link to a parent makes a loop, as on a real disk.
    */
   symlink(linkPath: string, targetPath: string): void {
     this.addFolder(path.posix.dirname(this.real(linkPath)));

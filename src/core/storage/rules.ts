@@ -26,9 +26,9 @@ export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 /**
  * The versions of one file the purge deletes. `versions` is every version of that file, in any order. A version is
- * dropped when its `time` is more than `daysLimit` days before `now` (`daysLimit` 0 drops none by age), or when it isn't
- * among the newest `maxVersionsPerFile` (0: no limit; newest by `time`, then by `versionPath`). The version at `keepPath`
- * is never dropped and counts toward the limit. Returned oldest first.
+ * dropped when its `time` is more than `daysLimit` days before `now` (`daysLimit` 0 drops none by age), or when it
+ * isn't among the newest `maxVersionsPerFile` (0: no limit; newest by `time`, then by `versionPath`). The version at
+ * `keepPath` is never dropped and counts toward the limit. Returned oldest first.
  */
 export function selectPurge(versions: readonly Version[], now: number, limits: PurgeLimits, keepPath?: string): Version[] {
   const kept = keepPath === undefined ? undefined : versions.find((v) => v.versionPath === keepPath);
@@ -41,10 +41,10 @@ export function selectPurge(versions: readonly Version[], now: number, limits: P
 }
 
 /**
- * The version a new one replaces under `mergeWindow`: the newest, when the window is above 0, the new version is younger
- * than `mergeWindow` seconds after it (`0 <= time - newest.time < mergeWindow * 1000`), and both the newest and the new
- * one are plain versions of the same kind (`save` or `disk`) without a note. Checkpoints, originals and safety versions
- * are never merged away.
+ * The version a new one replaces under `mergeWindow`: the newest, when the window is above 0, the new version comes
+ * less than `mergeWindow` seconds after it (`0 <= time - newest.time < mergeWindow * 1000`), and both are plain
+ * versions of the same kind (`save` or `disk`): no note, and the newest not written by an agent. Checkpoints,
+ * originals and safety versions are never merged away. The caller skips this for an agent's own save.
  */
 export function mergeTarget(newest: Version | undefined, kind: VersionKind, note: string | undefined, time: number, mergeWindow: number): Version | undefined {
   if (newest === undefined || mergeWindow <= 0 || (kind !== 'save' && kind !== 'disk') || newest.kind !== kind) {

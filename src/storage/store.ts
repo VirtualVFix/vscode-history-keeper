@@ -26,7 +26,11 @@ function currentProjects(): ProjectInfo[] {
     .map((folder) => ({ name: folder.name, root: withoutTrailingSeparator(folder.uri.fsPath, path) }));
 }
 
-/** The history store: every operation goes to `HistoryCore`; this class adds events and watchers. */
+/**
+ * The history store: every operation goes to `HistoryCore`, whose own changes reach `onDidChange` at once. This class
+ * adds the file watchers on every storage root, so versions written by another program fire it too, debounced. The
+ * methods that pass straight through are documented on `HistoryStore`.
+ */
 export class VscodeHistoryStore implements HistoryStore {
   private readonly emitter = new EventEmitter<HistoryChange>();
   private readonly batcher = new ChangeBatcher(WATCH_DEBOUNCE_MS, (change) => this.emitter.fire(change));
@@ -34,7 +38,9 @@ export class VscodeHistoryStore implements HistoryStore {
   private readonly core: HistoryCore;
   private readonly listeners: Disposable[] = [];
   private watchers: Disposable[] = [];
+  /** Storage roots that sit behind a symbolic link, for watcher events that report the real path. */
   private aliases: RootAlias[] = [];
+  /** Counts watcher rebuilds, so a rebuild that was overtaken (or came after `dispose`) stops before it watches. */
   private generation = 0;
   private disposed = false;
 
@@ -144,7 +150,10 @@ export class VscodeHistoryStore implements HistoryStore {
     this.watchers.splice(0).forEach((watcher) => watcher.dispose());
   }
 
-  /** Watches every storage root in use, replacing the watchers of the roots in use before. */
+  /**
+   * Watches every storage root in use, replacing the watchers of the roots in use before. Runs again when the
+   * workspace folders change and after `applyStorageSettings`, because both change the roots.
+   */
   private async rebuildWatchers(): Promise<void> {
     this.generation += 1;
     const generation = this.generation;
@@ -185,7 +194,10 @@ export class VscodeHistoryStore implements HistoryStore {
     }
   }
 
-  /** Maps a path under the real path of a storage root back to the root's own path, for events from behind a symbolic link. */
+  /**
+   * Maps a path under the real path of a storage root back to the root's own path, for events from behind a symbolic
+   * link: a watcher may report the real path.
+   */
   private changeForRealPath(changedPath: string): HistoryChange | undefined {
     for (const { root, real } of this.aliases) {
       if (isInside(changedPath, real, path)) {

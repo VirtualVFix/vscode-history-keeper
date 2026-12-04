@@ -1,6 +1,6 @@
 // A folder renamed through a VS Code edit: the rename hook asks the store to move the history, and the versions and
-// their sidecars show up under the new path. The test calls no store method to move anything. It needs the rename hook
-// of section B, which lives on `main`.
+// their sidecars show up under the new path. The test calls no store method to move anything: it relies on the rename
+// hook in `src/hooks/renames.ts`.
 import * as assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';

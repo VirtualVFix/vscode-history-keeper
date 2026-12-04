@@ -4,7 +4,7 @@
 export class WriteQueue {
   private tail: Promise<unknown> = Promise.resolve();
 
-  /** Runs `task` after every earlier task. Resolves or rejects as `task` does, and a rejection never stalls the queue. */
+  /** Runs `task` after every earlier task. Settles as `task` does, and a rejection never stalls the queue. */
   run<T>(task: () => Promise<T>): Promise<T> {
     const result = this.tail.then(task);
     this.tail = result.then(

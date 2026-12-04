@@ -51,6 +51,7 @@ export interface HistoryCoreDeps {
   readonly path?: PlatformPath;
   /** The open projects, in workspace folder order. Read on every call, so folder changes apply at once. */
   projects(): readonly ProjectInfo[];
+  /** The current settings. Read on every call. */
   settings(): StoreSettings;
   /** The home folder, for `~` in `storage.folder`. */
   readonly home: string;
@@ -88,7 +89,10 @@ export class HistoryCore {
     this.currentTarget = this.targetFromSettings();
   }
 
-  /** The mode and folder the store writes to now. Set at construction from the settings, then only by `applyStorageSettings`. */
+  /**
+   * The mode and folder the store writes to now. Read from the settings at construction, then set only by
+   * `applyStorageSettings`.
+   */
   get target(): StorageTarget {
     return this.currentTarget;
   }
@@ -304,10 +308,10 @@ export class HistoryCore {
   }
 
   /**
-   * The orphan at `root`, or undefined when it isn't one. What `orphanRoots` lists and `relocate` accepts: a folder mode
-   * root directly in the storage folder, listed there as a folder (not a link), not `_external`, not the storage root of
-   * an open project, with a readable `project.json` that names a project that isn't open. `listedAs` is what the
-   * storage folder's listing says about `root`, when the caller has it.
+   * The orphan at `root`, or undefined when it isn't one. What `orphanRoots` lists and `relocate` accepts: a folder
+   * mode root directly in the storage folder, listed there as a folder (not a link), not `_external`, not the storage
+   * root of an open project, with a readable `project.json` that names a project that isn't open. `listedAs` is what
+   * the storage folder's listing says about `root`, when the caller has it.
    */
   private async orphanRootAt(root: string, listedAs?: ListedEntryType): Promise<OrphanRoot | undefined> {
     const { mode, folder } = this.currentTarget;
@@ -345,8 +349,8 @@ export class HistoryCore {
     if (this.isHistoryPath(sourcePath)) {
       return { saved: false, reason: 'insideStorage' };
     }
-    // A project's root is a folder, as the stat of a missing file says: it has no versions, and `locate` would put them
-    // into the project itself or straight into the storage folder.
+    // A project's root is a folder, so it reports `missing` like any folder. It has no versions, and `locate` would
+    // put them into the project itself or straight into the storage folder.
     if (this.isProjectRoot(sourcePath)) {
       return { saved: false, reason: 'missing' };
     }
@@ -415,9 +419,9 @@ export class HistoryCore {
   }
 
   /**
-   * Writes a version and its sidecar. The sidecar comes first, so the version never shows up without it. A failed write
-   * leaves no label behind: see `restoreSidecar`. A version that needs no sidecar clears any sidecar at its name once it
-   * is in place.
+   * Writes a version and its sidecar. The sidecar comes first, so the version never shows up without it. A failed
+   * write leaves no label behind (see `restoreSidecar`). A version that needs no sidecar clears any sidecar at its
+   * name once it is in place.
    */
   private async writeVersionFiles(dir: string, versionName: string, content: Uint8Array, meta: VersionMeta): Promise<void> {
     const versionPath = this.path.join(dir, versionName);

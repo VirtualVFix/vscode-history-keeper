@@ -1,4 +1,5 @@
-// Reads the versions in a storage folder: the version files, and the sidecars next to them.
+// Reads the versions in a storage folder: the version files, and the sidecars next to them. Also holds `FolderDeps`,
+// which the move modules share.
 import type { PlatformPath } from 'node:path';
 import type { Log } from '../../contracts';
 import { META_SUFFIX, type Version, type VersionMeta } from '../../model';
@@ -6,7 +7,7 @@ import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { parseVersionFileName, type ParsedVersionName } from './names';
 import { parseSidecar } from './sidecar';
 
-/** What reading a folder needs. */
+/** What the folder modules (reading, moving) need: the port, the platform's path rules and the log. */
 export interface FolderDeps {
   readonly fs: HistoryFileSystem;
   readonly path: PlatformPath;
@@ -15,10 +16,13 @@ export interface FolderDeps {
 
 const decoder = new TextDecoder();
 
-/** How many folder levels below a storage root `walkVersions` reads. Symbolic links to folders are never followed, so only a very deep tree reaches it. */
+/**
+ * How many folder levels below a storage root `walkVersions` reads. Links to folders are never followed, so only a
+ * very deep tree reaches it.
+ */
 const MAX_WALK_DEPTH = 64;
 
-/** The meta in a sidecar. A sidecar that can't be read or understood reads as a plain save, with one warning in the log. */
+/** The meta in a sidecar. One that can't be read or understood reads as a plain save, with a warning in the log. */
 export async function readMeta(deps: FolderDeps, sidecarPath: string): Promise<VersionMeta> {
   try {
     const result = parseSidecar(decoder.decode(await deps.fs.readFile(sidecarPath)));
@@ -72,7 +76,8 @@ export async function versionsInEntries(
 
 /**
  * Every version under `root`, grouped by source file. `sourceDirOf` maps a folder, given relative to `root` (`''` for
- * the root itself), to the source folder it mirrors.
+ * the root itself), to the source folder it mirrors. Folders nested deeper than `MAX_WALK_DEPTH` are skipped, with one
+ * warning per walk.
  */
 export async function walkVersions(deps: FolderDeps, root: string, sourceDirOf: (relativeDir: string) => string): Promise<Map<string, Version[]>> {
   const groups = new Map<string, Version[]>();
@@ -96,8 +101,8 @@ export async function walkVersions(deps: FolderDeps, root: string, sourceDirOf: 
       }
     }
     for (const [name, type] of entries) {
-      // A link to a folder is skipped: a link back to a parent would list the same versions again, under paths that are
-      // not real, and several of them make the walk exponential.
+      // A link to a folder is skipped: a link back to a parent would list the same versions again, under paths that
+      // are not real, and several of them make the walk exponential.
       if (type === 'directory') {
         await visit(deps.path.join(dir, name), relativeDir === '' ? name : deps.path.join(relativeDir, name), depth + 1);
       }

@@ -1,7 +1,7 @@
 // Version file names: `<name>_<yyyyMMddHHmmss><ext>`, the `.history` folder format.
 import { META_SUFFIX } from '../../model';
 
-/** A file name split like Node's `path.parse`: the extension starts at the last dot, unless that dot starts the name. */
+/** A file name split like Node's `path.parse`: the extension starts at the last dot, unless it starts the name. */
 export interface NameParts {
   readonly name: string;
   /** With its dot, or `''`. */
@@ -77,9 +77,9 @@ export function versionFileName(parts: NameParts, timestamp: string): string {
 }
 
 /**
- * Reads a version file name back, or undefined when it isn't one: no `_` plus 14 valid digits, or the name and extension
- * it gives don't split back the same way (`a.b_<ts>` is not a version, since `a.b` would be saved as `a_<ts>.b`).
- * Sidecars and temp files are not versions.
+ * Reads a version file name back, or undefined when it isn't one: no `_` plus 14 valid digits, or the name and
+ * extension it gives don't split back the same way (`a.b_<ts>` is not a version, since `a.b` would be saved as
+ * `a_<ts>.b`). Sidecars and temp files are not versions.
  */
 export function parseVersionFileName(fileName: string): ParsedVersionName | undefined {
   const match = VERSION_NAME.exec(fileName);
