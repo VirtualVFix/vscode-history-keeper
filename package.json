@@ -445,7 +445,7 @@
             "**/Code/User/**",
             "**/.git/**"
           ],
-          "markdownDescription": "Glob patterns for files that never get history, matched against the full path. Start a pattern with `**/` to match in any folder."
+          "markdownDescription": "Glob patterns for files that never get history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder."
         },
         "historyKeeper.daysLimit": {
           "type": "integer",
