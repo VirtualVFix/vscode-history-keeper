@@ -1,0 +1,448 @@
+// An in-memory `HistoryFileSystem` and a recording `Log` for the storage unit tests. Posix paths only.
+import * as path from 'node:path';
+import type { Log } from '../../../src/contracts';
+import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
+
+/** The port's operations, as they appear in the call log. */
+export type FsOperation = 'stat' | 'readFile' | 'writeFile' | 'rename' | 'delete' | 'readDirectory' | 'createDirectory' | 'realPath';
+
+/** One call to the fake, in order. `to` is set for `rename`. */
+export interface FsCall {
+  readonly op: FsOperation;
+  readonly path: string;
+  readonly to?: string;
+}
+
+/** Operations that change the disk. */
+export const WRITE_OPERATIONS: readonly FsOperation[] = ['writeFile', 'rename', 'delete', 'createDirectory'];
+
+interface FakeFile {
+  readonly data: Uint8Array;
+  readonly mtime: number;
+  /** The path as last written, in its own case. */
+  readonly name: string;
+}
+
+/** What a fake disk behaves like. */
+export interface FakeOptions {
+  /** Paths that differ only in case are the same path, as on macOS and Windows. A rename keeps the new case. */
+  readonly caseInsensitive?: boolean;
+  /**
+   * Folders that are separate volumes: a rename between two of them, or between one and the rest of the disk,
+   * fails with EXDEV, as a rename across devices does.
+   */
+  readonly volumes?: readonly string[];
+}
+
+interface Failure {
+  readonly op: FsOperation;
+  readonly match: (call: FsCall) => boolean;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** UTF-8 bytes of `text`. */
+export function utf8(text: string): Uint8Array {
+  return encoder.encode(text);
+}
+
+interface FakeLink {
+  /** The path of the link, in its own case. */
+  readonly link: string;
+  /** The folder it points to. */
+  readonly target: string;
+}
+
+/**
+ * In-memory files and folders with posix paths. Writes and renames create missing parent folders, as the port says.
+ * A rename replaces what is at the target by deleting it first, as the VS Code adapter's does, unless the two paths
+ * differ only in case. So a rename onto a path that reaches the source through a link deletes the source. Folders
+ * can be linked with `symlink`; a link to a missing folder lists as `symlink` and stats as nothing, as on a real disk.
+ * Every write gives the file a new mtime from a counter. `...Outside` methods change the disk the way another
+ * program would: they aren't logged.
+ */
+export class FakeFileSystem implements HistoryFileSystem {
+  /** Every call through the port, in order. */
+  readonly calls: FsCall[] = [];
+  /** Keyed by `key(path)`. */
+  private readonly files = new Map<string, FakeFile>();
+  /** Key to the folder's path in its own case. */
+  private readonly folders = new Map<string, string>([['/', '/']]);
+  private readonly failures: Failure[] = [];
+  /** Matchers for renames that delete their target, then fail. Each is used once. */
+  private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
+  /** Symbolic links to folders, keyed by `fold(link)`. */
+  private readonly links = new Map<string, FakeLink>();
+  private clock = 1_000_000;
+
+  constructor(private readonly options: FakeOptions = {}) {}
+
+  // Setup and inspection, not logged.
+
+  /** Writes a file as another program would, creating parent folders. `mtime` defaults to the next counter value. */
+  writeOutside(filePath: string, content: string | Uint8Array, mtime?: number): void {
+    this.addFolder(path.posix.dirname(filePath));
+    const data = typeof content === 'string' ? utf8(content) : new Uint8Array(content);
+    const existing = this.files.get(this.key(filePath));
+    this.files.set(this.key(filePath), { data, mtime: mtime ?? this.tick(), name: existing?.name ?? this.real(filePath) });
+  }
+
+  /**
+   * Makes `linkPath` a symbolic link to the folder `targetPath`, as another program would. Every path through the
+   * link reaches the target, a listing of the link's parent shows it as `symlink`, and a rename or delete of the
+   * link itself acts on the link. Nothing is checked: a link to a parent makes a loop, as on a real disk.
+   */
+  symlink(linkPath: string, targetPath: string): void {
+    this.addFolder(path.posix.dirname(this.real(linkPath)));
+    const link = path.posix.join(this.real(path.posix.dirname(linkPath)), path.posix.basename(linkPath));
+    this.links.set(this.fold(link), { link, target: targetPath });
+  }
+
+  /** The folder a link points to, or undefined when no link is at the path. */
+  linkTarget(linkPath: string): string | undefined {
+    return this.links.get(this.fold(this.resolveLink(linkPath)))?.target;
+  }
+
+  /** Creates a folder and its parents as another program would. */
+  mkdirOutside(folderPath: string): void {
+    this.addFolder(folderPath);
+  }
+
+  /** Deletes a file or a folder with everything in it, as another program would. */
+  deleteOutside(targetPath: string): void {
+    this.remove(targetPath);
+  }
+
+  /** The file's text, or undefined when there's no file at the path. */
+  text(filePath: string): string | undefined {
+    const file = this.files.get(this.key(filePath));
+    return file === undefined ? undefined : decoder.decode(file.data);
+  }
+
+  /** The file's bytes, or undefined when there's no file at the path. */
+  bytes(filePath: string): Uint8Array | undefined {
+    const file = this.files.get(this.key(filePath));
+    return file === undefined ? undefined : new Uint8Array(file.data);
+  }
+
+  /** Whether a file is at the path. */
+  isFile(filePath: string): boolean {
+    return this.files.has(this.key(filePath));
+  }
+
+  /** Whether a folder is at the path. */
+  isFolder(folderPath: string): boolean {
+    return this.folders.has(this.key(folderPath));
+  }
+
+  /** Paths of every file, or of the files inside `folder`, sorted, each in the case it was last written with. */
+  filePaths(folder?: string): string[] {
+    const all = [...this.files.values()].map((file) => file.name);
+    const inside = folder === undefined ? all : all.filter((filePath) => this.key(filePath).startsWith(this.key(folder) + '/'));
+    return inside.sort();
+  }
+
+  /** Paths of the files inside `folder`, relative to it, sorted. */
+  relativeFiles(folder: string): string[] {
+    return this.filePaths(folder).map((filePath) => filePath.slice(folder.length + 1));
+  }
+
+  /** Every file's path and text, for comparing the whole disk before and after a step. */
+  snapshot(): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const filePath of this.filePaths()) {
+      result[filePath] = this.text(filePath) ?? '';
+    }
+    return result;
+  }
+
+  /** The logged calls of these operations, in order. */
+  callsOf(...ops: FsOperation[]): FsCall[] {
+    return this.calls.filter((call) => ops.includes(call.op));
+  }
+
+  /** The logged calls that change the disk, in order. */
+  writeCalls(): FsCall[] {
+    return this.callsOf(...WRITE_OPERATIONS);
+  }
+
+  /** Forgets the call log, so a test can look at what one step did. */
+  clearCalls(): void {
+    this.calls.length = 0;
+  }
+
+  /** Makes the next rename that `match` accepts delete its target, as VS Code's does, and then reject. */
+  failRenameAfterDeletingTarget(match: (call: FsCall) => boolean): void {
+    this.renameFailsAfterDelete.push(match);
+  }
+
+  /** Makes the next call of `op` that `match` accepts reject with an injected error. */
+  failNext(op: FsOperation, match: (call: FsCall) => boolean): void {
+    this.failures.push({ op, match });
+  }
+
+  // The port.
+
+  async stat(filePath: string): Promise<EntryStat | undefined> {
+    this.log({ op: 'stat', path: filePath });
+    const file = this.files.get(this.key(filePath));
+    if (file !== undefined) {
+      return { type: 'file', size: file.data.byteLength, mtime: file.mtime };
+    }
+    return this.folders.has(this.key(filePath)) ? { type: 'directory', size: 0, mtime: 0 } : undefined;
+  }
+
+  async readFile(filePath: string): Promise<Uint8Array> {
+    this.log({ op: 'readFile', path: filePath });
+    const file = this.files.get(this.key(filePath));
+    if (file === undefined) {
+      throw new Error(this.isFolder(filePath) ? `EISDIR: is a folder: ${filePath}` : `ENOENT: no such file: ${filePath}`);
+    }
+    return new Uint8Array(file.data);
+  }
+
+  async writeFile(filePath: string, data: Uint8Array): Promise<void> {
+    this.log({ op: 'writeFile', path: filePath });
+    if (this.isFolder(filePath)) {
+      throw new Error(`EISDIR: is a folder: ${filePath}`);
+    }
+    this.addFolder(path.posix.dirname(filePath));
+    const existing = this.files.get(this.key(filePath));
+    this.files.set(this.key(filePath), { data: new Uint8Array(data), mtime: this.tick(), name: existing?.name ?? this.real(filePath) });
+  }
+
+  async rename(fromPath: string, toPath: string): Promise<void> {
+    this.log({ op: 'rename', path: fromPath, to: toPath });
+    if (fromPath === toPath) {
+      return;
+    }
+    // The parents are resolved, the last name is not: a link renames as itself.
+    const from = this.resolveLink(fromPath);
+    const to = this.resolveLink(toPath);
+    // What VS Code's rename with overwrite does: delete an existing target first, unless the paths differ only in case.
+    // Two paths to one entry through a link are different paths, so the source goes with the target.
+    if (fromPath.toLowerCase() !== toPath.toLowerCase() && this.entryAt(to) !== undefined) {
+      this.removeAt(to);
+    }
+    const failAfterDelete = this.renameFailsAfterDelete.findIndex((match) => match({ op: 'rename', path: fromPath, to: toPath }));
+    if (failAfterDelete >= 0) {
+      this.renameFailsAfterDelete.splice(failAfterDelete, 1);
+      throw new Error(`EIO: injected rename failure after deleting the target: ${fromPath} -> ${toPath}`);
+    }
+    if (this.crossesVolumes(from, to)) {
+      throw new Error(`EXDEV: cross-device link not permitted: ${from} -> ${to}`);
+    }
+    const link = this.links.get(this.fold(from));
+    if (link !== undefined) {
+      this.addFolder(path.posix.dirname(to));
+      this.links.delete(this.fold(from));
+      this.links.set(this.fold(to), { link: to, target: link.target });
+      return;
+    }
+    const file = this.files.get(this.fold(from));
+    if (file !== undefined) {
+      if (this.folders.has(this.fold(to))) {
+        throw new Error(`EISDIR: is a folder: ${to}`);
+      }
+      this.addFolder(path.posix.dirname(to));
+      this.files.delete(this.fold(from));
+      this.files.set(this.fold(to), { ...file, name: to });
+      return;
+    }
+    if (!this.folders.has(this.fold(from))) {
+      throw new Error(`ENOENT: no such file or folder: ${from}`);
+    }
+    const sameEntry = this.fold(from) === this.fold(to);
+    if (!sameEntry && this.entryAt(to) !== undefined) {
+      throw new Error(`EEXIST: a folder can't replace an existing path: ${to}`);
+    }
+    if (this.fold(to).startsWith(this.fold(from) + '/')) {
+      throw new Error(`EINVAL: can't move a folder into itself: ${from} -> ${to}`);
+    }
+    this.addFolder(path.posix.dirname(to));
+    const moved = (p: string): string => to + p.slice(from.length);
+    for (const [key, entry] of [...this.files]) {
+      if (key.startsWith(this.fold(from) + '/')) {
+        this.files.delete(key);
+        this.files.set(this.fold(moved(entry.name)), { ...entry, name: moved(entry.name) });
+      }
+    }
+    for (const [key, entry] of [...this.links]) {
+      if (key.startsWith(this.fold(from) + '/')) {
+        this.links.delete(key);
+        this.links.set(this.fold(moved(entry.link)), { link: moved(entry.link), target: entry.target });
+      }
+    }
+    for (const [key, folder] of [...this.folders]) {
+      if (key === this.fold(from) || key.startsWith(this.fold(from) + '/')) {
+        this.folders.delete(key);
+        this.folders.set(this.fold(moved(folder)), moved(folder));
+      }
+    }
+  }
+
+  async delete(targetPath: string): Promise<void> {
+    this.log({ op: 'delete', path: targetPath });
+    this.removeAt(this.resolveLink(targetPath));
+  }
+
+  async readDirectory(folderPath: string): Promise<readonly (readonly [string, ListedEntryType])[]> {
+    this.log({ op: 'readDirectory', path: folderPath });
+    if (!this.isFolder(folderPath)) {
+      return [];
+    }
+    const entries: [string, ListedEntryType][] = [];
+    for (const { link } of this.links.values()) {
+      if (this.key(path.posix.dirname(link)) === this.key(folderPath)) {
+        entries.push([path.posix.basename(link), 'symlink']);
+      }
+    }
+    for (const [key, folder] of this.folders) {
+      if (key !== this.key(folderPath) && this.key(path.posix.dirname(folder)) === this.key(folderPath)) {
+        entries.push([path.posix.basename(folder), 'directory']);
+      }
+    }
+    for (const file of this.files.values()) {
+      if (this.key(path.posix.dirname(file.name)) === this.key(folderPath)) {
+        entries.push([path.posix.basename(file.name), 'file']);
+      }
+    }
+    return entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  async createDirectory(folderPath: string): Promise<void> {
+    this.log({ op: 'createDirectory', path: folderPath });
+    this.addFolder(folderPath);
+  }
+
+  async realPath(somePath: string): Promise<string> {
+    this.log({ op: 'realPath', path: somePath });
+    return this.real(somePath);
+  }
+
+  // Internals.
+
+  /** The key of the entry a path reaches, links resolved. */
+  private key(somePath: string): string {
+    return this.fold(this.real(somePath));
+  }
+
+  /** The key of a path as it is, links not resolved. */
+  private fold(somePath: string): string {
+    return this.options.caseInsensitive === true ? somePath.toLowerCase() : somePath;
+  }
+
+  /** The path with every link in it replaced by its target. */
+  private real(somePath: string): string {
+    let current = somePath;
+    for (let step = 0; this.links.size > 0; step += 1) {
+      const key = this.fold(current);
+      const hit = [...this.links.values()].find(({ link }) => key === this.fold(link) || key.startsWith(this.fold(link) + '/'));
+      if (hit === undefined) {
+        return current;
+      }
+      if (step > 40) {
+        throw new Error(`ELOOP: too many levels of symbolic links: ${somePath}`);
+      }
+      current = hit.target + current.slice(hit.link.length);
+    }
+    return current;
+  }
+
+  /** The path with the links in its parents resolved, and its last name left alone. */
+  private resolveLink(somePath: string): string {
+    const parent = path.posix.dirname(somePath);
+    return parent === somePath ? somePath : path.posix.join(this.real(parent), path.posix.basename(somePath));
+  }
+
+  /** What is at a path whose parents are resolved, without following a link at the end. */
+  private entryAt(resolved: string): 'link' | 'file' | 'folder' | undefined {
+    if (this.links.has(this.fold(resolved))) {
+      return 'link';
+    }
+    if (this.files.has(this.fold(resolved))) {
+      return 'file';
+    }
+    return this.folders.has(this.fold(resolved)) ? 'folder' : undefined;
+  }
+
+  private crossesVolumes(from: string, to: string): boolean {
+    const volumes = this.options.volumes ?? [];
+    const volumeOf = (p: string): string | undefined => volumes.find((volume) => p === volume || p.startsWith(volume + '/'));
+    return volumes.length > 0 && volumeOf(from) !== volumeOf(to);
+  }
+
+  private log(call: FsCall): void {
+    this.calls.push(call);
+    const index = this.failures.findIndex((failure) => failure.op === call.op && failure.match(call));
+    if (index >= 0) {
+      this.failures.splice(index, 1);
+      throw new Error(`EIO: injected ${call.op} failure: ${call.path}`);
+    }
+  }
+
+  private tick(): number {
+    this.clock += 1;
+    return this.clock;
+  }
+
+  private addFolder(folderPath: string): void {
+    for (let current = this.real(folderPath); !this.folders.has(this.fold(current)); current = path.posix.dirname(current)) {
+      if (this.files.has(this.fold(current))) {
+        throw new Error(`ENOTDIR: a file is in the way: ${current}`);
+      }
+      this.folders.set(this.fold(current), current);
+    }
+  }
+
+  /** Deletes what is at a path with resolved parents: a link goes alone, a folder with everything in it. */
+  private removeAt(resolved: string): void {
+    if (this.links.delete(this.fold(resolved))) {
+      return;
+    }
+    this.remove(resolved);
+  }
+
+  private remove(targetPath: string): void {
+    const target = this.key(targetPath);
+    this.files.delete(target);
+    for (const key of [...this.links.keys()]) {
+      if (key.startsWith(target + '/')) {
+        this.links.delete(key);
+      }
+    }
+    for (const key of [...this.files.keys()]) {
+      if (key.startsWith(target + '/')) {
+        this.files.delete(key);
+      }
+    }
+    if (target === '/') {
+      return;
+    }
+    for (const key of [...this.folders.keys()]) {
+      if (key === target || key.startsWith(target + '/')) {
+        this.folders.delete(key);
+      }
+    }
+  }
+}
+
+/** A `Log` that keeps every message. */
+export class RecordingLog implements Log {
+  readonly infos: string[] = [];
+  readonly warnings: string[] = [];
+  readonly errors: string[] = [];
+
+  info(message: string): void {
+    this.infos.push(message);
+  }
+
+  warn(message: string): void {
+    this.warnings.push(message);
+  }
+
+  error(message: string): void {
+    this.errors.push(message);
+  }
+}
