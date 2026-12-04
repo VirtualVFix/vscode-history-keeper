@@ -34,7 +34,7 @@ freshFixture('empty');
 
 export default defineConfig([
   {
-    // Two project folders, alpha (with a `.history` made by the reference) and beta, plus files outside both in `outside/`.
+    // Two project folders, alpha (with a `.history` folder in the classic format) and beta, plus files outside both in `outside/`.
     ...common('multi'),
     label: 'multi',
     files: 'out/test/integration/{smoke,storage,hooks,commands,tree,e2e}/**/*.test.js',
