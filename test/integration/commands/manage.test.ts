@@ -4,11 +4,11 @@ import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { commands, Uri, window, workspace, type NotebookDocument } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
-import type { HistoryStore } from '../../../src/contracts';
+import type { HistoryChange, HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { ProjectInfo, Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
-import { Cleanup, closeAllEditors, folderRoot, hooksFixture, recordMessages, versionText, type UiCall } from '../hooks/helpers';
+import { Cleanup, closeAllEditors, folderRoot, hooksFixture, outsidePath, recordMessages, versionText, type UiCall } from '../hooks/helpers';
 import { fixtureText } from '../hooks/scenario';
 import {
   addVersions,
@@ -43,6 +43,8 @@ describe('manage commands', () => {
     // Node writes in these tests must not turn into `disk` versions.
     await cleanup.setting('captureExternalChanges', 'off');
     messages = recordMessages(cleanup, hooks);
+    // A workspace setting rewrites the fixture's .code-workspace file, and the save hook keeps a version of it.
+    await hooks.idle();
   });
 
   afterEach(async () => {
@@ -51,6 +53,8 @@ describe('manage commands', () => {
       await hooks.idle();
     } finally {
       await cleanup.run();
+      // The restored settings rewrite the .code-workspace file again: let that save finish inside this test.
+      await hooks.idle();
     }
   });
 
@@ -64,6 +68,17 @@ describe('manage commands', () => {
 
   function errors(): string[] {
     return messages.filter((call) => call.method === 'error').map((call) => call.message);
+  }
+
+  /**
+   * The changes that name a file in the fixture's projects or in `outside/`. Saving a workspace setting keeps a version
+   * of the .code-workspace file, whose change (and the store's watcher echo of it) may arrive at any time, so it is left
+   * out. `{}` is left out too: the store fires it for folders it creates under `_external` for that version.
+   */
+  function fixtureChanges(changes: readonly HistoryChange[]): HistoryChange[] {
+    const roots = [folderRoot('alpha'), folderRoot('beta'), outsidePath()];
+    const inFixture = (path: string): boolean => roots.some((root) => path === root || path.startsWith(root + nodePath.sep));
+    return changes.filter((change) => (change.sourcePaths ?? []).some(inFixture));
   }
 
   function paths(versions: readonly Version[]): string[] {
@@ -149,7 +164,7 @@ describe('manage commands', () => {
       assert.deepEqual(paths(await store.listVersions(path)), paths(versions));
     });
 
-    // These two set up no versions, so any store change during the command comes from the command.
+    // These two set up no versions, so any change to a fixture file's history during the command comes from the command.
     it('asks to save an untitled document first and keeps nothing', async () => {
       const document = await workspace.openTextDocument({ content: 'draft\n', language: 'plaintext' });
       await window.showTextDocument(document);
@@ -161,7 +176,7 @@ describe('manage commands', () => {
 
       assert.equal(infos().length, 1, `messages: ${JSON.stringify(messages)}`);
       assert.match(infos()[0] ?? '', /Save the file first/);
-      assert.deepEqual(changes, []);
+      assert.deepEqual(fixtureChanges(changes), []);
     });
 
     it('says so and keeps nothing when no editor is active', async () => {
@@ -172,7 +187,7 @@ describe('manage commands', () => {
       await hooks.idle();
 
       assert.equal(infos().length, 1, `messages: ${JSON.stringify(messages)}`);
-      assert.deepEqual(changes, []);
+      assert.deepEqual(fixtureChanges(changes), []);
     });
 
     it('warns that the file is bigger than the size limit when the store keeps no checkpoint for that reason', async () => {
