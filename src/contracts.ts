@@ -1,0 +1,188 @@
+// Interfaces between the sections. Storage (A) implements `HistoryStore`; Hooks and commands (B) and the Tree view (C) use it.
+// Every doc comment here is part of the contract. Changes go through the manager.
+import type { Disposable, Event, ExtensionContext } from 'vscode';
+import type { FileHistory, FileLocation, ProjectInfo, StorageMode, Version, VersionKind, VersionSource } from './model';
+
+/** Where sections write warnings: the "History Keeper" output channel. A `LogOutputChannel` fits. */
+export interface Log {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+/** What changed in the history. Listeners refresh only what they show of these. */
+export interface HistoryChange {
+  /** Source files whose versions changed. Undefined when anything may have changed: a storage switch, a purge, a folder change. */
+  readonly sourcePaths?: readonly string[];
+}
+
+/** Where the store writes: the storage mode and the storage folder, absolute with `~` expanded. */
+export interface StorageTarget {
+  readonly mode: StorageMode;
+  /** The effective storage folder: `storage.folder` expanded, or `<globalStorageUri>/history` when it's empty. */
+  readonly folder: string;
+}
+
+/** What `saveVersion` keeps. */
+export interface SaveRequest {
+  readonly kind: VersionKind;
+  /** The bytes to keep. Omitted: the source file as it is on disk now. */
+  readonly content?: Uint8Array;
+  /** One line, stored in the sidecar. */
+  readonly note?: string;
+  readonly source?: VersionSource;
+  /** Milliseconds since the epoch for the name. Omitted: now. An `original` passes the file's modification time minus 1 s. */
+  readonly time?: number;
+  /** Keep it even when `skipUnchanged` or `mergeWindow` would not: safety versions and checkpoints. */
+  readonly force?: boolean;
+}
+
+/** Why `saveVersion` kept nothing. */
+export type SkipReason =
+  /** The content equals the newest version and `skipUnchanged` is on. */
+  | 'unchanged'
+  /** Bigger than `maxFileSizeMB`. */
+  | 'tooLarge'
+  /** No content given and the source file doesn't exist. */
+  | 'missing'
+  /** The source is inside a storage root. */
+  | 'insideStorage';
+
+/** What `saveVersion` did. */
+export type SaveOutcome =
+  | {
+      readonly saved: true;
+      readonly version: Version;
+      /** The version this one replaced: the newest within `mergeWindow`, or one with the same timestamp. */
+      readonly replaced?: Version;
+      /** How many old versions of this file the purge after the save deleted. */
+      readonly purged: number;
+    }
+  | { readonly saved: false; readonly reason: SkipReason };
+
+/**
+ * The history of this window's files, on disk. Every method reads or writes files, so they're all async.
+ * Paths are absolute, as `Uri.fsPath` gives them.
+ */
+export interface HistoryStore extends Disposable {
+  /**
+   * Fires after the store changed versions, and when versions or sidecars change on disk in a storage root the store uses
+   * (a coding agent writing a checkpoint, another window), debounced.
+   */
+  readonly onDidChange: Event<HistoryChange>;
+  /** The mode and folder the store writes to now. It changes only through `applyStorageSettings`. */
+  readonly target: StorageTarget;
+  /** The folders of this window, in workspace folder order. Empty in a window without folders. */
+  projects(): readonly ProjectInfo[];
+  /** The open project whose root is the longest one that contains `path`, or undefined for a file outside every folder. */
+  projectFor(path: string): ProjectInfo | undefined;
+  /** Where the versions of `sourcePath` live under `target`. */
+  locate(sourcePath: string): FileLocation;
+  /** True for a path inside a storage root the store uses: `.history` folders and the storage folder. Never saved. */
+  isHistoryPath(path: string): boolean;
+  /** The version a file in a storage root holds, with its sidecar read, or undefined when its name isn't a version name. */
+  versionAt(versionPath: string): Promise<Version | undefined>;
+  /** The versions of `sourcePath`, newest first. Reads only that file's version folder. */
+  listVersions(sourcePath: string): Promise<readonly Version[]>;
+  /**
+   * Keeps a version of `sourcePath`: checks the size, `skipUnchanged` and `mergeWindow` (unless `force`), replaces a
+   * version with the same timestamp, writes a temp file then renames it, writes the sidecar when needed, then purges
+   * this file's old versions by `daysLimit` and `maxVersionsPerFile`, never the one just written. Doesn't check
+   * `enabled` or `exclude`: callers do.
+   */
+  saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome>;
+  /** The bytes of a version. */
+  readVersion(version: Version): Promise<Uint8Array>;
+  /** Deletes versions and their sidecars. Missing ones are skipped. */
+  deleteVersions(versions: readonly Version[]): Promise<void>;
+  /** Deletes every version of `sourcePath`. Returns how many it deleted. */
+  deleteFileHistory(sourcePath: string): Promise<number>;
+  /** The files with history in an open project, newest change first, each with its versions. `deleted` for files gone from disk. */
+  listFiles(project: ProjectInfo): Promise<readonly FileHistory[]>;
+  /** Runs `daysLimit` and `maxVersionsPerFile` over the open projects' history and `_external`. Returns how many versions it deleted. */
+  purge(): Promise<number>;
+  /** Moves the history of a renamed or moved file or folder, between projects and `_external` too. */
+  moveHistory(oldPath: string, newPath: string): Promise<void>;
+  /** True when `historyKeeper.storage.*` no longer match `target`. */
+  storageSettingsChanged(): boolean;
+  /**
+   * Starts writing where the settings say now. With `move`, first moves the history of this window's projects and of
+   * `_external` from the old target to the new one, merging folders. Fires one change.
+   */
+  applyStorageSettings(move: boolean): Promise<void>;
+  /** `folder` mode storage roots whose `project.json` names no open project, for Relocate Project. Empty in `project` mode. */
+  orphanRoots(): Promise<readonly { readonly root: string; readonly project: ProjectInfo }[]>;
+  /** Renames a `folder` mode storage root to `project`'s name and hash, and rewrites its `project.json`. */
+  relocate(oldRoot: string, project: ProjectInfo): Promise<void>;
+}
+
+/** The History view's selection, which Compare Selected reads when it runs from the palette. */
+export interface VersionSelection {
+  /** The version rows selected in the visible History view, in selection order. Empty when none. */
+  selected(): readonly Version[];
+}
+
+/** What a version row passes to a command. */
+export interface VersionTarget {
+  readonly kind: 'version';
+  readonly version: Version;
+}
+
+/** What a file row passes to a command. */
+export interface FileTarget {
+  readonly kind: 'file';
+  readonly sourcePath: string;
+  /** True when the source file is gone from disk. */
+  readonly deleted: boolean;
+}
+
+/** Whether a command argument is a version row. */
+export function isVersionTarget(arg: unknown): arg is VersionTarget {
+  if (!isRecord(arg) || arg['kind'] !== 'version') {
+    return false;
+  }
+  const version = arg['version'];
+  return isRecord(version) && typeof version['versionPath'] === 'string' && typeof version['sourcePath'] === 'string';
+}
+
+/** Whether a command argument is a file row. */
+export function isFileTarget(arg: unknown): arg is FileTarget {
+  return isRecord(arg) && arg['kind'] === 'file' && typeof arg['sourcePath'] === 'string' && typeof arg['deleted'] === 'boolean';
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** What a section's activate function returns. `testHooks` reaches the integration tests only in test mode. */
+export interface SectionActivation {
+  readonly testHooks?: unknown;
+}
+
+/** What the storage section's activate function returns. */
+export interface StorageActivation extends SectionActivation {
+  readonly store: HistoryStore;
+}
+
+/** What the tree section's activate function returns. */
+export interface TreeActivation extends SectionActivation {
+  readonly selection: VersionSelection;
+}
+
+/** `activateStorage` in `src/storage/index.ts`. */
+export type ActivateStorage = (context: ExtensionContext, log: Log) => StorageActivation;
+/** `activateTree` in `src/tree/index.ts`. */
+export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log) => TreeActivation;
+/** `activateHooks` in `src/hooks/index.ts`. */
+export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log) => SectionActivation;
+
+/** What `activate` returns. Integration tests get it from `extensions.getExtension(EXTENSION_ID).exports`. */
+export interface HistoryKeeperApi {
+  readonly store: HistoryStore;
+  /** Only when `context.extensionMode` is `Test`. Each section reads its own field and casts it to its own hooks type. */
+  readonly test?: {
+    readonly storage?: unknown;
+    readonly hooks?: unknown;
+    readonly tree?: unknown;
+  };
+}

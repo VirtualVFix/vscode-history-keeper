@@ -1,0 +1,566 @@
+{
+  "name": "vscode-history-keeper",
+  "displayName": "History Keeper",
+  "description": "Keeps a copy of every file you save, so you can compare and restore old versions without git.",
+  "version": "0.0.0",
+  "publisher": "virtualvfix",
+  "author": "Mr.ToxFox",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/VirtualVFix/vscode-history-keeper"
+  },
+  "bugs": {
+    "url": "https://github.com/VirtualVFix/vscode-history-keeper/issues"
+  },
+  "engines": {
+    "vscode": "^1.81.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "history",
+    "local history",
+    "backup",
+    "versions",
+    "restore"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "History Keeper copies files on disk, so it needs a workspace with files on disk."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "historyKeeper.showAll",
+        "title": "Show All Versions...",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.showCurrent",
+        "title": "Show Current Version",
+        "category": "History",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "historyKeeper.compareToCurrent",
+        "title": "Compare with Current Version",
+        "category": "History",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "historyKeeper.compareToActive",
+        "title": "Compare Active File with Version...",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.compareToPrevious",
+        "title": "Compare with Previous Version",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.compareSelected",
+        "title": "Compare Selected Versions",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.restore",
+        "title": "Restore Version...",
+        "category": "History",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "historyKeeper.restoreDeleted",
+        "title": "Restore Deleted File...",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.purge",
+        "title": "Purge Old Versions",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.relocateProject",
+        "title": "Relocate Project...",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.saveCheckpoint",
+        "title": "Save Checkpoint...",
+        "category": "History",
+        "icon": "$(save)"
+      },
+      {
+        "command": "historyKeeper.open",
+        "title": "Open",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.openToSide",
+        "title": "Open to the Side",
+        "category": "History",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "historyKeeper.selectForCompare",
+        "title": "Select for Compare",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.compareWithSelected",
+        "title": "Compare with Selected",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.deleteVersion",
+        "title": "Delete",
+        "category": "History",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "historyKeeper.deleteFileHistory",
+        "title": "Delete File History",
+        "category": "History",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "historyKeeper.filterCurrentFile",
+        "title": "Current File",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.filterAll",
+        "title": "All",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.filterSpecificFile",
+        "title": "Specific File...",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.filterDeletedFiles",
+        "title": "Deleted Files",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.showMore",
+        "title": "Show More",
+        "category": "History"
+      },
+      {
+        "command": "historyKeeper.refresh",
+        "title": "Refresh",
+        "category": "History",
+        "icon": "$(refresh)"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "historyKeeper.filterMenu",
+        "label": "Filter",
+        "icon": "$(filter)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "historyKeeper.showCurrent",
+          "when": "resourceScheme == historykeeper"
+        },
+        {
+          "command": "historyKeeper.compareToCurrent",
+          "when": "resourceScheme == historykeeper"
+        },
+        {
+          "command": "historyKeeper.compareToPrevious",
+          "when": "resourceScheme == historykeeper"
+        },
+        {
+          "command": "historyKeeper.open",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.openToSide",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.selectForCompare",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.compareWithSelected",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.deleteVersion",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.deleteFileHistory",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.filterCurrentFile",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.filterAll",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.filterSpecificFile",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.filterDeletedFiles",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.showMore",
+          "when": "false"
+        },
+        {
+          "command": "historyKeeper.refresh",
+          "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "historyKeeper.showCurrent",
+          "when": "resourceScheme == historykeeper",
+          "group": "navigation@1"
+        },
+        {
+          "command": "historyKeeper.compareToCurrent",
+          "when": "resourceScheme == historykeeper",
+          "group": "navigation@2"
+        },
+        {
+          "command": "historyKeeper.restore",
+          "when": "resourceScheme == historykeeper",
+          "group": "navigation@3"
+        }
+      ],
+      "view/title": [
+        {
+          "submenu": "historyKeeper.filterMenu",
+          "when": "view == historyKeeper.explorer || view == historyKeeper.view",
+          "group": "navigation@1"
+        },
+        {
+          "command": "historyKeeper.refresh",
+          "when": "view == historyKeeper.explorer || view == historyKeeper.view",
+          "group": "navigation@2"
+        },
+        {
+          "command": "historyKeeper.deleteFileHistory",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && historyKeeper.filter == currentFile && historyKeeper.currentFileHasHistory",
+          "group": "1_file@1"
+        }
+      ],
+      "historyKeeper.filterMenu": [
+        {
+          "command": "historyKeeper.filterCurrentFile",
+          "group": "1_filter@1"
+        },
+        {
+          "command": "historyKeeper.filterAll",
+          "group": "1_filter@2"
+        },
+        {
+          "command": "historyKeeper.filterSpecificFile",
+          "group": "1_filter@3"
+        },
+        {
+          "command": "historyKeeper.filterDeletedFiles",
+          "group": "1_filter@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "historyKeeper.compareToCurrent",
+          "when": "viewItem =~ /^version/",
+          "group": "inline@1"
+        },
+        {
+          "command": "historyKeeper.restore",
+          "when": "viewItem =~ /^version/",
+          "group": "inline@2"
+        },
+        {
+          "command": "historyKeeper.open",
+          "when": "viewItem =~ /^version/",
+          "group": "1_open@1"
+        },
+        {
+          "command": "historyKeeper.openToSide",
+          "when": "viewItem =~ /^version/",
+          "group": "1_open@2"
+        },
+        {
+          "command": "historyKeeper.compareToCurrent",
+          "when": "viewItem =~ /^version/",
+          "group": "2_compare@1"
+        },
+        {
+          "command": "historyKeeper.compareToPrevious",
+          "when": "viewItem =~ /^version/",
+          "group": "2_compare@2"
+        },
+        {
+          "command": "historyKeeper.compareSelected",
+          "when": "viewItem =~ /^version/ && listMultiSelection",
+          "group": "2_compare@3"
+        },
+        {
+          "command": "historyKeeper.selectForCompare",
+          "when": "viewItem =~ /^version/ && !listMultiSelection",
+          "group": "3_select@1"
+        },
+        {
+          "command": "historyKeeper.compareWithSelected",
+          "when": "viewItem =~ /^version/ && !listMultiSelection && historyKeeper.hasSelectedForCompare",
+          "group": "3_select@2"
+        },
+        {
+          "command": "historyKeeper.restore",
+          "when": "viewItem =~ /^version/ && !listMultiSelection",
+          "group": "4_restore@1"
+        },
+        {
+          "command": "historyKeeper.deleteVersion",
+          "when": "viewItem =~ /^version/",
+          "group": "5_delete@1"
+        },
+        {
+          "command": "historyKeeper.restoreDeleted",
+          "when": "viewItem == deletedFile",
+          "group": "4_restore@1"
+        },
+        {
+          "command": "historyKeeper.deleteFileHistory",
+          "when": "viewItem == file || viewItem == deletedFile",
+          "group": "5_delete@1"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "historyKeeper",
+          "title": "History Keeper",
+          "icon": "$(history)"
+        }
+      ]
+    },
+    "views": {
+      "explorer": [
+        {
+          "id": "historyKeeper.explorer",
+          "name": "History",
+          "icon": "$(history)",
+          "when": "config.historyKeeper.tree.location != historyKeeper"
+        }
+      ],
+      "historyKeeper": [
+        {
+          "id": "historyKeeper.view",
+          "name": "History",
+          "icon": "$(history)",
+          "when": "config.historyKeeper.tree.location == historyKeeper"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "historyKeeper.explorer",
+        "contents": "No versions to show. Save a file to keep its first version.",
+        "when": "historyKeeper.treeEmpty"
+      },
+      {
+        "view": "historyKeeper.view",
+        "contents": "No versions to show. Save a file to keep its first version.",
+        "when": "historyKeeper.treeEmpty"
+      }
+    ],
+    "configuration": {
+      "title": "History Keeper",
+      "properties": {
+        "historyKeeper.enabled": {
+          "type": "string",
+          "enum": [
+            "never",
+            "always",
+            "workspace"
+          ],
+          "enumDescriptions": [
+            "Save no history.",
+            "Save history for every file you save on disk, inside or outside the workspace folders.",
+            "Save history only for files inside a workspace folder."
+          ],
+          "default": "always",
+          "markdownDescription": "Which saved files get history. Files outside every workspace folder go to `_external` in the storage folder."
+        },
+        "historyKeeper.storage.mode": {
+          "type": "string",
+          "enum": [
+            "project",
+            "folder"
+          ],
+          "enumDescriptions": [
+            "Keep versions in `.history` inside each project.",
+            "Keep the versions of every project in one folder, set with `#historyKeeper.storage.folder#`."
+          ],
+          "default": "project",
+          "markdownDescription": "Where versions of project files live."
+        },
+        "historyKeeper.storage.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Folder for `folder` mode and for files outside the workspace. An absolute path, `~` allowed. Empty uses a folder in VS Code's storage for this extension."
+        },
+        "historyKeeper.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/.history/**",
+            "**/.vscode/**",
+            "**/node_modules/**",
+            "**/typings/**",
+            "**/out/**",
+            "**/Code/User/**",
+            "**/.git/**"
+          ],
+          "markdownDescription": "Glob patterns for files that never get history, matched against the full path. Start a pattern with `**/` to match in any folder."
+        },
+        "historyKeeper.daysLimit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 30,
+          "markdownDescription": "Delete versions older than this many days. `0` keeps every version."
+        },
+        "historyKeeper.maxVersionsPerFile": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "markdownDescription": "Most versions kept for one file, oldest deleted first. `0` means no limit."
+        },
+        "historyKeeper.maxFileSizeMB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 5,
+          "markdownDescription": "Files bigger than this many megabytes get no history. `0` means no limit."
+        },
+        "historyKeeper.mergeWindow": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "markdownDescription": "Seconds. A save within this time of the newest version replaces that version. `0` keeps every save."
+        },
+        "historyKeeper.skipUnchanged": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Skip a save when the file is the same as its newest version."
+        },
+        "historyKeeper.saveOriginal": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Before the first save of a file without history, keep the version that is on disk."
+        },
+        "historyKeeper.trackRenames": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Move a file's history when you rename or move the file or its folder in VS Code."
+        },
+        "historyKeeper.captureExternalChanges": {
+          "type": "string",
+          "enum": [
+            "off",
+            "tracked",
+            "all"
+          ],
+          "enumDescriptions": [
+            "Keep versions only when you save in VS Code.",
+            "Also keep a version when a file that already has history, or is open in an editor, changes on disk, for example when a coding agent or another program edits it.",
+            "Also keep a version when any file in the workspace changes on disk."
+          ],
+          "default": "tracked",
+          "markdownDescription": "Keep versions of changes made outside VS Code. A burst of many files at once, like a branch switch, is skipped."
+        },
+        "historyKeeper.suggestIgnore": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Offer to keep `.history` out of git and search the first time a project gets one."
+        },
+        "historyKeeper.dateLocale": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Locale for dates, for example `en-GB`. Empty uses VS Code's language."
+        },
+        "historyKeeper.tree.location": {
+          "type": "string",
+          "enum": [
+            "explorer",
+            "historyKeeper"
+          ],
+          "enumDescriptions": [
+            "Show the History view in the Explorer.",
+            "Show the History view in its own container in the activity bar."
+          ],
+          "default": "explorer",
+          "markdownDescription": "Where the History view shows."
+        },
+        "historyKeeper.tree.pageSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "markdownDescription": "Versions shown per file before a Show More row."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run bundle -- --production",
+    "bundle": "node esbuild.js",
+    "compile": "tsc -p . && node esbuild.js",
+    "watch": "tsc -p . --watch",
+    "typecheck": "tsc -p . --noEmit",
+    "lint": "eslint src test",
+    "test:unit": "tsc -p . && mocha \"out/test/unit/**/*.test.js\"",
+    "test:integration": "npm run compile && vscode-test",
+    "test": "npm run test:unit && npm run test:integration",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "picomatch": "^4.0.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.19.0",
+    "@types/picomatch": "^4.0.3",
+    "@types/vscode": "~1.81.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "mocha": "^11.7.6",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

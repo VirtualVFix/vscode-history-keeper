@@ -1,0 +1,136 @@
+// Keeps package.json, src/constants.ts and the settings types in step.
+import * as assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { COMMANDS, CONTEXT_KEYS, HOOK_COMMANDS, TREE_COMMANDS, TREE_ITEM_CONTEXT, VIEW_CONTAINER_ID, VIEW_IDS } from '../../src/constants';
+import { parseSettings, SETTING_KEYS } from '../../src/core/settings';
+import { DEFAULT_SETTINGS, type Settings } from '../../src/model';
+
+interface MenuItem {
+  command?: string;
+  submenu?: string;
+  when?: string;
+}
+
+interface Manifest {
+  engines: { vscode: string };
+  devDependencies: Record<string, string>;
+  contributes: {
+    commands: { command: string; category?: string }[];
+    menus: Record<string, MenuItem[]>;
+    submenus: { id: string }[];
+    viewsContainers: { activitybar: { id: string }[] };
+    views: Record<string, { id: string }[]>;
+    viewsWelcome: { view: string; when?: string }[];
+    configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; scope?: string }> };
+  };
+}
+
+const manifest = JSON.parse(readFileSync(join(__dirname, '../../../package.json'), 'utf8')) as Manifest;
+const contributes = manifest.contributes;
+const contributed = contributes.commands.map((entry) => entry.command);
+
+/** The commands the spec lists for the Command Palette, plus Save Checkpoint. Every other command is internal. */
+const PUBLIC_COMMANDS: readonly string[] = [
+  COMMANDS.showAll,
+  COMMANDS.showCurrent,
+  COMMANDS.compareToCurrent,
+  COMMANDS.compareToActive,
+  COMMANDS.compareToPrevious,
+  COMMANDS.compareSelected,
+  COMMANDS.restore,
+  COMMANDS.restoreDeleted,
+  COMMANDS.purge,
+  COMMANDS.relocateProject,
+  COMMANDS.saveCheckpoint,
+];
+
+describe('package.json', () => {
+  it('contributes exactly the commands in COMMANDS, each in the History category', () => {
+    assert.deepEqual([...contributed].sort(), Object.values(COMMANDS).sort());
+    for (const entry of contributes.commands) {
+      assert.equal(entry.category, 'History', entry.command);
+    }
+  });
+
+  it('splits the commands between sections B and C with none left over', () => {
+    assert.deepEqual([...HOOK_COMMANDS, ...TREE_COMMANDS].sort(), Object.values(COMMANDS).sort());
+  });
+
+  it('hides every internal command from the Command Palette and no public one', () => {
+    const hidden = (contributes.menus['commandPalette'] ?? []).filter((item) => item.when === 'false').map((item) => item.command);
+    const internal = contributed.filter((command) => !PUBLIC_COMMANDS.includes(command));
+    assert.deepEqual([...hidden].sort(), internal.sort());
+  });
+
+  it('only puts contributed commands and submenus into menus', () => {
+    const submenus = contributes.submenus.map((entry) => entry.id);
+    for (const [menu, items] of Object.entries(contributes.menus)) {
+      for (const item of items) {
+        if (item.command) {
+          assert.ok(contributed.includes(item.command), `${menu}: unknown command ${item.command}`);
+        } else {
+          assert.ok(item.submenu && submenus.includes(item.submenu), `${menu}: unknown submenu ${item.submenu}`);
+        }
+      }
+    }
+  });
+
+  it('matches row menus on the contextValue constants only', () => {
+    const contexts: string[] = Object.values(TREE_ITEM_CONTEXT);
+    for (const item of contributes.menus['view/item/context'] ?? []) {
+      const when = item.when ?? '';
+      for (const match of when.matchAll(/viewItem == ([\w.]+)/g)) {
+        assert.ok(match[1] && contexts.includes(match[1]), `unknown viewItem in "${when}"`);
+      }
+      for (const match of when.matchAll(/viewItem =~ \/\^([\w.]+)\//g)) {
+        assert.ok(match[1] && contexts.some((context) => context.startsWith(match[1] ?? '')), `no viewItem starts with ${match[1]}`);
+      }
+    }
+  });
+
+  it('uses only context keys that the constants name', () => {
+    const known = new Set<string>([...Object.values(CONTEXT_KEYS), ...Object.values(VIEW_IDS), ...contributes.submenus.map((entry) => entry.id)]);
+    const whens = [...Object.values(contributes.menus).flat(), ...contributes.viewsWelcome].map((item) => item.when ?? '');
+    for (const when of whens) {
+      // `config.historyKeeper.*` is a setting, not a context key, so a dot before the name skips it.
+      for (const match of when.matchAll(/(?:^|[^\w.])(historyKeeper\.[\w.]+)/g)) {
+        assert.ok(match[1] && known.has(match[1]), `unknown context key ${match[1]} in "${when}"`);
+      }
+    }
+  });
+
+  it('contributes both views, one per tree location, and a welcome text for each', () => {
+    assert.deepEqual(contributes.viewsContainers.activitybar.map((entry) => entry.id), [VIEW_CONTAINER_ID]);
+    assert.deepEqual(contributes.views['explorer']?.map((entry) => entry.id), [VIEW_IDS.explorer]);
+    assert.deepEqual(contributes.views[VIEW_CONTAINER_ID]?.map((entry) => entry.id), [VIEW_IDS.container]);
+    assert.deepEqual(contributes.viewsWelcome.map((entry) => entry.view).sort(), Object.values(VIEW_IDS).sort());
+  });
+
+  it('contributes every setting with the default from DEFAULT_SETTINGS', () => {
+    const properties = contributes.configuration.properties;
+    const expected = Object.values(SETTING_KEYS).map((key) => `historyKeeper.${key}`);
+    assert.deepEqual(Object.keys(properties).sort(), expected.sort());
+    for (const [field, key] of Object.entries(SETTING_KEYS) as [keyof Settings, string][]) {
+      assert.deepEqual(properties[`historyKeeper.${key}`]?.default, DEFAULT_SETTINGS[field], key);
+    }
+  });
+
+  it('accepts every enum value that package.json offers', () => {
+    for (const [field, key] of Object.entries(SETTING_KEYS) as [keyof Settings, string][]) {
+      for (const value of contributes.configuration.properties[`historyKeeper.${key}`]?.enum ?? []) {
+        const settings = parseSettings((asked) => (asked === key ? value : undefined));
+        assert.equal(settings[field], value, `${key}: ${String(value)}`);
+      }
+    }
+  });
+
+  it('keeps the storage folder machine-scoped, so Settings Sync leaves it alone', () => {
+    assert.equal(contributes.configuration.properties['historyKeeper.storage.folder']?.scope, 'machine');
+  });
+
+  it('pins @types/vscode to the engines floor', () => {
+    assert.equal(manifest.engines.vscode, '^1.81.0');
+    assert.equal(manifest.devDependencies['@types/vscode'], '~1.81.0');
+  });
+});

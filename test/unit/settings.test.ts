@@ -1,0 +1,39 @@
+// parseSettings falls back to the default for any value it can't use.
+import * as assert from 'node:assert/strict';
+import { parseSettings } from '../../src/core/settings';
+import { DEFAULT_SETTINGS } from '../../src/model';
+
+function parse(values: Record<string, unknown>) {
+  return parseSettings((key) => values[key]);
+}
+
+describe('parseSettings', () => {
+  it('gives the defaults when nothing is set', () => {
+    assert.deepEqual(parse({}), DEFAULT_SETTINGS);
+  });
+
+  it('keeps valid values', () => {
+    const settings = parse({ enabled: 'workspace', 'storage.mode': 'folder', daysLimit: 0, maxFileSizeMB: 0.5, exclude: ['**/*.log'], 'tree.pageSize': 3 });
+    assert.equal(settings.enabled, 'workspace');
+    assert.equal(settings.storageMode, 'folder');
+    assert.equal(settings.daysLimit, 0);
+    assert.equal(settings.maxFileSizeMB, 0.5);
+    assert.deepEqual(settings.exclude, ['**/*.log']);
+    assert.equal(settings.treePageSize, 3);
+  });
+
+  it('falls back on a wrong type, an unknown enum value or a number out of range', () => {
+    const settings = parse({ enabled: 1, captureExternalChanges: 'some', daysLimit: -1, mergeWindow: 1.5, 'tree.pageSize': 0, maxFileSizeMB: Number.NaN });
+    assert.equal(settings.enabled, DEFAULT_SETTINGS.enabled);
+    assert.equal(settings.captureExternalChanges, DEFAULT_SETTINGS.captureExternalChanges);
+    assert.equal(settings.daysLimit, DEFAULT_SETTINGS.daysLimit);
+    assert.equal(settings.mergeWindow, DEFAULT_SETTINGS.mergeWindow);
+    assert.equal(settings.treePageSize, DEFAULT_SETTINGS.treePageSize);
+    assert.equal(settings.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB);
+  });
+
+  it('falls back when exclude is not a list of strings', () => {
+    assert.deepEqual(parse({ exclude: '**/*.log' }).exclude, DEFAULT_SETTINGS.exclude);
+    assert.deepEqual(parse({ exclude: ['ok', 3] }).exclude, DEFAULT_SETTINGS.exclude);
+  });
+});

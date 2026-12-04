@@ -1,0 +1,55 @@
+# Checks every push to main and every pull request: types, lint, unit and integration tests,
+# the commit identity rules, and a .vsix build. The release workflow runs it as its first job.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # The integration tests open a real VS Code window. macOS runners have a desktop, Linux would need xvfb.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test:unit
+      - run: npm run test:integration
+
+      - name: Identity check
+        # Author and committer must be the owner's no-reply address, with no AI attribution and no
+        # email addresses in tracked files. The address is built here, so it isn't in the repo.
+        if: github.event_name != 'pull_request'
+        env:
+          EXPECTED: "Mr.ToxFox <${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com>"
+        run: |
+          bad_identity=$(git log --format='%an <%ae>%n%cn <%ce>' | sort -u | grep -vxF "$EXPECTED" || true)
+          attribution=$(git log --format=%B | grep -iE '^co-authored-by:|anthropic\.com|claude\.(com|ai)|^claude-session:|generated with' || true)
+          emails=$(git grep -nIE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!package-lock.json' || true)
+          if [ -n "$bad_identity$attribution$emails" ]; then
+            printf 'Unexpected identities:\n%s\nAttribution lines:\n%s\nEmail addresses:\n%s\n' "$bad_identity" "$attribution" "$emails"
+            exit 1
+          fi
+
+      - run: npm run package
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsix
+          path: "*.vsix"
+          if-no-files-found: error

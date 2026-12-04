@@ -1,0 +1,142 @@
+# Cuts a release by hand: Actions > Release > Run workflow.
+# Runs CI, bumps the version, turns the "## Unreleased" CHANGELOG section into the new version,
+# commits and tags on main, attaches the .vsix to a GitHub Release, and can publish to the
+# VS Code Marketplace through Trusted Publishing. Steps: docs/release-history-keeper.md
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      publish:
+        description: Publish to the VS Code Marketplace (needs the Trusted Publishing policy)
+        type: boolean
+        default: false
+      dry_run:
+        description: "Dry run: bump and build only, no commit, tag, release or publish"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Run the release from main." >&2
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Bump the version
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          npm version "$BUMP" --no-git-tag-version
+          version=$(node -p "require('./package.json').version")
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "Tag v$version already exists." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Move Unreleased into the new version
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: node scripts/release-changelog.mjs "$VERSION" "$RUNNER_TEMP/release-notes.md"
+
+      - name: Build the .vsix
+        run: npm run package
+
+      # Its own name: the CI job of this run uploads a `vsix` artifact too, and publish must get this one.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-vsix
+          path: "*.vsix"
+          if-no-files-found: error
+
+      - name: Commit, tag and push
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          # Kept apart from the address so the identity check doesn't flag this file as holding an email.
+          NOREPLY_DOMAIN: users.noreply.github.com
+        run: |
+          git config user.name "Mr.ToxFox"
+          git config user.email "$OWNER_ID+$OWNER@$NOREPLY_DOMAIN"
+          git add package.json package-lock.json CHANGELOG.md
+          git commit -m "Release $VERSION"
+          git tag -a "v$VERSION" -m "Release $VERSION"
+          git push origin HEAD:main "v$VERSION"
+
+      - name: Create the GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: gh release create "v$VERSION" "vscode-history-keeper-$VERSION.vsix" --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            if [ "$DRY_RUN" = "true" ]; then echo "### Dry run for $VERSION: nothing was pushed"; else echo "### Released $VERSION"; fi
+            echo
+            cat "$RUNNER_TEMP/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: release
+    if: ${{ inputs.publish && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-vsix
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Publish to the VS Code Marketplace
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: npx --yes @vscode/vsce@4 publish --packagePath "vscode-history-keeper-$VERSION.vsix" --oidc --skip-duplicate
