@@ -63,6 +63,14 @@ npm run package
 - Offers to keep `.history` out of git and out of search the first time a project gets one.
 - Marks the versions that coding agents write, so you can tell them from your own.
 
+The History view on the active file. Versions are grouped by date, the two an agent wrote have purple icons, and a checkpoint shows its note:
+
+![The History view with the versions of tax.ts, grouped by date](docs/images/history-view.png)
+
+Yesterday's checkpoint compared with the file as it is now:
+
+![A version of tax.ts compared with the current file in a diff editor](docs/images/compare.png)
+
 ## Storage
 `historyKeeper.storage.mode` picks where the versions of a project live. Both modes use the same file names and the same layout inside a storage root.
 
@@ -168,7 +176,7 @@ Old versions are dropped after each save of a file: by age (`daysLimit`) and by 
 ## The History view
 The view is called History. By default it sits in the Explorer. Set `historyKeeper.tree.location` to `historyKeeper` to give it its own icon in the activity bar.
 
-The filter buttons in the title bar pick what the view lists. The filter is kept for the workspace:
+The Filter button in the title bar opens a menu that picks what the view lists. The filter is kept for the workspace:
 
 | Filter | Lists |
 |--------|-------|
@@ -176,6 +184,8 @@ The filter buttons in the title bar pick what the view lists. The filter is kept
 | All Files | Every file with history in the open projects, under its project when there are several |
 | Specific File... | Files in the open projects that match a pattern. Plain text matches any part of the path inside the project, ignoring case. A pattern with glob characters, like `*.md` or `src/**/*.ts`, is a glob, and one without a `/` matches file names |
 | Deleted Files | Files that have history but are gone from disk |
+
+![The Filter menu of the History view, with Current File, All Files, Specific File... and Deleted Files](docs/images/filter-menu.png)
 
 - Versions are grouped by date: Today, Yesterday, This week (from Monday), This month and Older. Dates follow `historyKeeper.dateLocale`.
 - A version row shows its time, and its note or its kind as a description. The icon shows the kind (see File layout). A version a coding agent wrote has a purple icon, and its tooltip says "Written by an agent". The tooltip also has the full time, the kind, the note and the file's path.
@@ -200,6 +210,10 @@ The filter buttons in the title bar pick what the view lists. The filter is kept
 - Save Checkpoint... asks for a note and keeps the active file's current content as a `checkpoint`, even when it didn't change since the last version. The note is optional. It works on the editor's text when the file has unsaved changes.
 - Delete removes the selected versions and their sidecars without asking. Delete File History asks first, because it can't be undone. Purge Old Versions says how many versions it removed.
 - A notebook with unsaved changes stops Restore and Save Checkpoint. Save it first.
+
+Compare Active File with Version..., with the newest version first, and each version's time, age, kind and note:
+
+![The versions of tax.ts in a quick pick, with relative times and kinds](docs/images/quick-pick.png)
 
 ## Changes made outside VS Code
 Another program can change a file while you work: a coding agent, a formatter run from a terminal, a code generator, a `git pull`. History Keeper watches each workspace folder. When a changed file has been quiet for one second, it keeps a version of kind `disk` ("Changed on disk"), unless the content is the same as the newest version.
