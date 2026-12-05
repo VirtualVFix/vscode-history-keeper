@@ -44,7 +44,7 @@ It fails when:
 - `release-vsix` comes from the release workflow's build job. It is the release candidate: built after the bump, so it has the new version. A dry run produces it. The release and publish jobs use this file, and the GitHub Release gets it.
 - `release-files` holds `package.json`, `package-lock.json`, `CHANGELOG.md`, the release notes and `release-asset.json`, all after the bump. The release job commits the first three. `release-asset.json` records the name and the SHA-256 of the built `.vsix`, and the job summary of the build prints both. The release job checks the `.vsix` it publishes against this record.
 
-To check the package contents locally, run `npx vsce ls`. It lists only `dist/`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, `ThirdPartyNotices.txt` and `images/icon.png`. `.vscodeignore` keeps everything else out.
+To check the package contents locally, run `npx vsce ls`. It lists only `dist/extension.js`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, `ThirdPartyNotices.txt` and `images/icon.png`. `.vscodeignore` is an allowlist: it leaves out everything, then names these files, so a stray local file never ships.
 
 ## Changelog
 Every change that users or maintainers notice gets a line under `## Unreleased` in `CHANGELOG.md`, in the same commit as the change. Add the heading when it isn't there. The release workflow refuses to run when the section is missing or empty, so every release has notes.
