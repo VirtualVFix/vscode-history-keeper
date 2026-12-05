@@ -20,9 +20,9 @@ interface Manifest {
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
     viewsContainers: { activitybar: { id: string }[] };
-    views: Record<string, { id: string; showCollapseAll?: boolean }[]>;
+    views: Record<string, { id: string; showCollapseAll?: boolean; when?: string }[]>;
     viewsWelcome: { view: string; contents: string; when?: string }[];
-    configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; scope?: string }> };
+    configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; enumDescriptions?: string[]; scope?: string }> };
   };
 }
 
@@ -106,6 +106,24 @@ describe('package.json', () => {
     assert.deepEqual(contributes.views[VIEW_CONTAINER_ID]?.map((entry) => entry.id), [VIEW_IDS.container]);
   });
 
+  it('limits every view/title and view/item/context entry to the two History views', () => {
+    const both = `view == ${VIEW_IDS.explorer} || view == ${VIEW_IDS.container}`;
+    const prefix = `(${both}) && `;
+    const offending: string[] = [];
+    for (const menu of ['view/title', 'view/item/context']) {
+      const items = contributes.menus[menu] ?? [];
+      assert.ok(items.length > 0, `no ${menu} entries`);
+      for (const item of items) {
+        const when = item.when ?? '';
+        const limited = when === both || (when.startsWith(prefix) && when.slice(prefix.length).trim() !== '');
+        if (!limited) {
+          offending.push(`${menu} ${item.command ?? item.submenu ?? '?'}: ${when === '' ? '(no when)' : when}`);
+        }
+      }
+    }
+    assert.deepEqual(offending, [], `when must be "${both}" or start with "${prefix}"`);
+  });
+
   it('gives each view the same welcome texts, each shown only while the view is empty', () => {
     const textsOf = (view: string): string[] =>
       contributes.viewsWelcome.filter((entry) => entry.view === view).map((entry) => `${entry.when ?? ''} => ${entry.contents}`);
@@ -128,6 +146,39 @@ describe('package.json', () => {
     assert.equal(currentFile.filter((when) => when.includes(`&& ${CONTEXT_KEYS.hasCurrentFile}`)).length, 1, 'Current File with a file');
     const all = whens.filter((when) => when.includes(`${CONTEXT_KEYS.filter} == all`));
     assert.deepEqual(all.map((when) => /workbenchState (==|!=) empty/.exec(when)?.[1]).sort(), ['!=', '==']);
+  });
+
+  describe('tree.location', () => {
+    const property = contributes.configuration.properties['historyKeeper.tree.location'];
+    const viewWhen = (container: string): string | undefined => contributes.views[container]?.[0]?.when;
+
+    it('defaults to historyKeeper, the same default as DEFAULT_SETTINGS', () => {
+      assert.equal(property?.default, 'historyKeeper');
+      assert.equal(DEFAULT_SETTINGS.treeLocation, 'historyKeeper');
+    });
+
+    it('lists historyKeeper first and explorer second', () => {
+      assert.deepEqual(property?.enum, ['historyKeeper', 'explorer']);
+    });
+
+    it('describes each value: historyKeeper as the activity bar and the side bar, explorer as the Explorer', () => {
+      const values = property?.enum ?? [];
+      const descriptions = property?.enumDescriptions ?? [];
+      assert.equal(descriptions.length, values.length, 'one description per value');
+      const containerText = descriptions[values.indexOf('historyKeeper')] ?? '';
+      const explorerText = descriptions[values.indexOf('explorer')] ?? '';
+      assert.match(containerText, /activity bar/i);
+      assert.match(containerText, /side bar/i);
+      assert.match(explorerText, /Explorer/);
+    });
+
+    it('shows the Explorer view only when tree.location is explorer', () => {
+      assert.equal(viewWhen('explorer'), 'config.historyKeeper.tree.location == explorer');
+    });
+
+    it('shows the container view for any tree.location but explorer, so an unknown value lands in the container', () => {
+      assert.equal(viewWhen(VIEW_CONTAINER_ID), 'config.historyKeeper.tree.location != explorer');
+    });
   });
 
   it('leaves Collapse All to createTreeView, since VS Code ignores showCollapseAll in contributes.views', () => {

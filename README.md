@@ -54,7 +54,7 @@ npm run package
 - Keeps the file as it was on disk before your first save, so the first change has something to compare with.
 - Keeps versions of changes that another program makes on disk, marked "Changed on disk".
 - Stores versions in `.history` inside each project, or in one folder for all projects. Files outside every workspace folder are kept too.
-- Shows a History view in the Explorer or in the activity bar, with the versions of the active file, of all files, of files that match a pattern, or of deleted files.
+- Shows a History view with its own icon in the activity bar, or as a section of the Explorer, with the versions of the active file, of all files, of files that match a pattern, or of deleted files.
 - Compares a version with the current file, with the previous version or with any other version, in a diff editor. Versions open read-only.
 - Restores a version, and keeps the content it replaced as a version first, so a restore can be undone. Brings back a deleted file from its newest version.
 - Saves a checkpoint of a file with a note, like "Before splitting parse()".
@@ -174,7 +174,7 @@ Old versions are dropped after each save of a file: by age (`daysLimit`) and by 
 - Relocate Project is for a project folder that moved or was renamed in `folder` mode. The new folder gets a new hash, so the old storage folder looks like another project's. Open the project from its new place, run History: Relocate Project..., pick the old project (every storage folder whose project is not open is listed, with its root), then pick the open project that holds the files now. The old storage folder merges into the new one. In `project` mode `.history` moves with the folder, so there is nothing to relocate.
 
 ## The History view
-The view is called History. By default it sits in the Explorer. Set `historyKeeper.tree.location` to `historyKeeper` to give it its own icon in the activity bar.
+The view is called History. By default it has its own icon in the activity bar and fills the side bar. Set `historyKeeper.tree.location` to `explorer` to make it a section of the Explorer instead.
 
 The Filter button in the title bar opens a menu that picks what the view lists. The filter is kept for the workspace:
 
@@ -284,7 +284,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Keep versions of changes made outside VS Code. See Changes made outside VS Code |
 | `historyKeeper.suggestIgnore` | `true`, `false` | `true` | Offer to keep `.history` out of git and search the first time a project gets one |
 | `historyKeeper.dateLocale` | Locale tag, like `en-GB` | `""` | Locale for dates. Empty uses VS Code's display language |
-| `historyKeeper.tree.location` | `explorer`, `historyKeeper` | `explorer` | Where the History view shows: in the Explorer, or in its own container in the activity bar |
+| `historyKeeper.tree.location` | `historyKeeper`, `explorer` | `historyKeeper` | Where the History view shows: in its own container in the activity bar, or as a section of the Explorer |
 | `historyKeeper.tree.pageSize` | Whole number, 1 or more | `10` | Versions shown per file before a Show more row |
 
 The default of `historyKeeper.exclude`:

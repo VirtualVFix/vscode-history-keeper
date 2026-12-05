@@ -32,6 +32,26 @@ describe('parseSettings', () => {
     assert.equal(settings.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB);
   });
 
+  it('reads tree.location as historyKeeper when it is not set', () => {
+    assert.equal(parse({}).treeLocation, 'historyKeeper');
+  });
+
+  it('keeps tree.location explorer', () => {
+    assert.equal(parse({ 'tree.location': 'explorer' }).treeLocation, 'explorer');
+  });
+
+  it('falls back to historyKeeper for an unknown tree.location value', () => {
+    for (const value of ['sidebar', 'Explorer', ' explorer', '']) {
+      assert.equal(parse({ 'tree.location': value }).treeLocation, 'historyKeeper', JSON.stringify(value));
+    }
+  });
+
+  it('falls back to historyKeeper when tree.location is not a string', () => {
+    for (const value of [1, true, null, ['explorer'], { explorer: true }]) {
+      assert.equal(parse({ 'tree.location': value }).treeLocation, 'historyKeeper', JSON.stringify(value));
+    }
+  });
+
   it('falls back when exclude is not a list of strings', () => {
     assert.deepEqual(parse({ exclude: '**/*.log' }).exclude, DEFAULT_SETTINGS.exclude);
     assert.deepEqual(parse({ exclude: ['ok', 3] }).exclude, DEFAULT_SETTINGS.exclude);

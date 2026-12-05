@@ -1,8 +1,8 @@
 // Where the History view shows (`tree.location`), and selecting two version rows for Compare Selected.
 import * as assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { commands, type TreeView } from 'vscode';
-import { COMMANDS, VIEW_IDS } from '../../../src/constants';
+import { commands, Uri, workspace, type TreeView } from 'vscode';
+import { CONFIG_SECTION, COMMANDS, VIEW_IDS } from '../../../src/constants';
 import type { TreeNode } from '../../../src/core/tree/nodes';
 import type { HooksUi } from '../../../src/hooks/ui';
 import type { Version } from '../../../src/model';
@@ -30,14 +30,48 @@ async function focusView(view: TreeView<TreeNode>, viewId: string): Promise<void
   }
 }
 
+/**
+ * Tries `<viewId>.focus` for `ms` milliseconds and fails as soon as `view` is visible. Used for the view that the
+ * current `tree.location` hides.
+ */
+async function expectHidden(view: TreeView<TreeNode>, viewId: string, ms = 1500): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await commands.executeCommand(`${viewId}.focus`).then(
+      () => undefined,
+      () => undefined,
+    );
+    await delay(100);
+    assert.equal(view.visible, false, `the view ${viewId} is visible`);
+  }
+}
+
+/** Sets `tree.location` to `explorer` (restored after the test) and shows the Explorer view. */
 async function showExplorerView(tree: TreeTestHooks): Promise<void> {
+  await setSetting('tree.location', 'explorer');
   await commands.executeCommand('workbench.view.explorer');
   await focusView(tree.views.explorer, VIEW_IDS.explorer);
 }
 
-async function useContainer(tree: TreeTestHooks): Promise<void> {
-  await setSetting('tree.location', 'historyKeeper');
+/**
+ * Sets `tree.location` to `location`, any value but `explorer`, or clears it for the default when `location` is
+ * undefined (restored after the test either way), and shows the container view.
+ */
+async function useContainer(tree: TreeTestHooks, location: string | undefined): Promise<void> {
+  await setSetting('tree.location', location);
   await focusView(tree.views.container, VIEW_IDS.container);
+}
+
+/** Fails when `tree.location` has a user, workspace or folder value in this window, so the default applies. */
+function assertTreeLocationUnset(folders: readonly string[]): void {
+  const where = (scope: string, value: unknown): string => `tree.location has a ${scope} value: ${JSON.stringify(value)}`;
+  const inspected = workspace.getConfiguration(CONFIG_SECTION).inspect('tree.location');
+  assert.equal(inspected?.globalValue, undefined, where('user', inspected?.globalValue));
+  assert.equal(inspected?.workspaceValue, undefined, where('workspace', inspected?.workspaceValue));
+  for (const folder of folders) {
+    const inFolder = workspace.getConfiguration(CONFIG_SECTION, Uri.file(folder)).inspect('tree.location');
+    assert.equal(inFolder?.workspaceFolderValue, undefined, where(`folder ${folder}`, inFolder?.workspaceFolderValue));
+  }
 }
 
 /** The versions of the views' selection, in selection order. */
@@ -89,16 +123,57 @@ describe('tree: locations and selection', function () {
   const selectedPaths = (tree: TreeTestHooks): string[] => tree.selected().map((version) => version.versionPath);
 
   describe('tree.location', () => {
-    it('shows the History view in the Explorer by default', async () => {
+    it('with no tree.location set shows the History view in its own container', async () => {
+      const { tree } = env;
+      assertTreeLocationUnset([env.alpha.root, env.beta.root]);
+
+      await focusView(tree.views.container, VIEW_IDS.container);
+
+      assert.equal(tree.views.container.visible, true);
+    });
+
+    it('with no tree.location set does not show the History view in the Explorer', async () => {
+      const { tree } = env;
+      assertTreeLocationUnset([env.alpha.root, env.beta.root]);
+
+      await commands.executeCommand('workbench.view.explorer');
+
+      await expectHidden(tree.views.explorer, VIEW_IDS.explorer);
+    });
+
+    it('with explorer shows the History view in the Explorer', async () => {
       const { tree } = env;
       await showExplorerView(tree);
 
       assert.equal(tree.views.explorer.visible, true);
     });
 
+    it('with explorer does not show the History view in its own container', async () => {
+      const { tree } = env;
+      await showExplorerView(tree);
+
+      await expectHidden(tree.views.container, VIEW_IDS.container);
+    });
+
+    it('with an unknown tree.location value shows the History view in its own container', async () => {
+      const { tree } = env;
+      await useContainer(tree, 'sidebar');
+
+      assert.equal(tree.views.container.visible, true);
+    });
+
+    it('with an unknown tree.location value does not show the History view in the Explorer', async () => {
+      const { tree } = env;
+      await useContainer(tree, 'sidebar');
+
+      await commands.executeCommand('workbench.view.explorer');
+
+      await expectHidden(tree.views.explorer, VIEW_IDS.explorer);
+    });
+
     it('with historyKeeper shows the view in its own container and not in the Explorer', async () => {
       const { tree } = env;
-      await useContainer(tree);
+      await useContainer(tree, 'historyKeeper');
 
       assert.equal(tree.views.container.visible, true);
       await commands.executeCommand('workbench.view.explorer');
@@ -108,7 +183,7 @@ describe('tree: locations and selection', function () {
     it('with historyKeeper shows the same rows in the container view: a version row there can be revealed and selected', async () => {
       const { tree } = env;
       await showFile(tree, join(env.alpha.root, 'src', 'main.ts'));
-      await useContainer(tree);
+      await useContainer(tree, 'historyKeeper');
       const [first] = versionRows(await tree.rows());
       assert.ok(first, 'src/main.ts has no version rows');
 
@@ -119,7 +194,7 @@ describe('tree: locations and selection', function () {
     it('gives the container view the same description as the Explorer view', async () => {
       const { tree } = env;
       await showFile(tree, join(env.alpha.root, 'src', 'main.ts'));
-      await useContainer(tree);
+      await useContainer(tree, undefined);
 
       assert.equal(tree.views.container.description, 'main.ts');
       assert.equal(tree.views.explorer.description, 'main.ts');
@@ -145,7 +220,7 @@ describe('tree: locations and selection', function () {
       assert.ok(first && second);
       await showExplorerView(tree);
       await selectRow(tree.views.explorer, first);
-      await useContainer(tree);
+      await useContainer(tree, undefined);
       await selectRow(tree.views.container, second);
 
       assert.deepEqual(selectedPaths(tree), [older.versionPath]);

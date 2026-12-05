@@ -9,6 +9,10 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.
+- Fixed the History view's row menus showing on rows of other extensions' views that use the same item type.
+
 ## 0.1.0
 - First release.
 - Added a version of each file on every save, for text files and notebooks, named `<name>_<yyyyMMddHHmmss><ext>` in local time. Before the first save of a file without history, the file as it is on disk is kept as the original (`historyKeeper.saveOriginal`).
