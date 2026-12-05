@@ -271,6 +271,7 @@ fi
    - `<hash>` is the first 8 hex characters of the SHA-1 of the root path, as UTF-8 text. The locate block computes both.
    - `/w/alpha` gives `alpha-afcf74e2`. `/Users/dev/projects/my app` gives `my-app-4d8d9df6`.
    - The storage root also holds a `project.json` with the project's `name` and `root`. Don't edit it.
+   - The extension writes `project.json` when it keeps a version in that root, such as at the next save. A checkpoint of yours in a new storage root leaves it without one: your version is kept and shows in the History view, and the root gets its `project.json`, with the project's name, at the next save. Until then the grep below doesn't find that root. Don't write `project.json` yourself.
 
    When you can't tell which folder is the project's, look for the `project.json` that names its root, or ask the user. Don't guess a folder:
 

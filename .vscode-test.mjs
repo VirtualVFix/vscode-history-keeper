@@ -15,7 +15,8 @@ function freshFixture(name) {
 
 // User settings for every test window. VS Code 1.149 leaves focus in the chat input of a window that
 // lacks OS focus, so editor commands like deleteLines or undo miss the editor. Older builds ignore the key.
-const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true };
+// Files the tests delete are removed outright instead of landing in the user's Trash.
+const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true, 'files.enableTrash': false };
 
 function common(name) {
   const userDataDir = mkdtempSync(join(tmpdir(), `history-keeper-test-${name}-`));
