@@ -9,7 +9,7 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
-## Unreleased
+## 0.1.0
 - First release.
 - Added a version of each file on every save, for text files and notebooks, named `<name>_<yyyyMMddHHmmss><ext>` in local time. Before the first save of a file without history, the file as it is on disk is kept as the original (`historyKeeper.saveOriginal`).
 - Added two storage modes, set with `historyKeeper.storage.mode`. `project` (default) keeps `.history` inside each project. `folder` keeps one `<name>-<hash>` folder per project in `historyKeeper.storage.folder`, with a `project.json` that names the project. An empty folder setting uses the extension's `history` folder in VS Code's global storage, and `~` expands to the home folder.
