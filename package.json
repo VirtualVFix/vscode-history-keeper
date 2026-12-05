@@ -377,7 +377,7 @@
           "id": "historyKeeper.explorer",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location != historyKeeper"
+          "when": "config.historyKeeper.tree.location == explorer"
         }
       ],
       "historyKeeper": [
@@ -385,7 +385,7 @@
           "id": "historyKeeper.view",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location == historyKeeper"
+          "when": "config.historyKeeper.tree.location != explorer"
         }
       ]
     },
@@ -571,14 +571,14 @@
         "historyKeeper.tree.location": {
           "type": "string",
           "enum": [
-            "explorer",
-            "historyKeeper"
+            "historyKeeper",
+            "explorer"
           ],
           "enumDescriptions": [
-            "Show the History view in the Explorer.",
-            "Show the History view in its own container in the activity bar."
+            "Show the History view in its own container, with an icon in the activity bar. It fills the side bar.",
+            "Show the History view as a section of the Explorer."
           ],
-          "default": "explorer",
+          "default": "historyKeeper",
           "markdownDescription": "Where the History view shows."
         },
         "historyKeeper.tree.pageSize": {

@@ -20,9 +20,9 @@ interface Manifest {
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
     viewsContainers: { activitybar: { id: string }[] };
-    views: Record<string, { id: string; showCollapseAll?: boolean }[]>;
+    views: Record<string, { id: string; showCollapseAll?: boolean; when?: string }[]>;
     viewsWelcome: { view: string; contents: string; when?: string }[];
-    configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; scope?: string }> };
+    configuration: { properties: Record<string, { default: unknown; enum?: unknown[]; enumDescriptions?: string[]; scope?: string }> };
   };
 }
 
@@ -128,6 +128,52 @@ describe('package.json', () => {
     assert.equal(currentFile.filter((when) => when.includes(`&& ${CONTEXT_KEYS.hasCurrentFile}`)).length, 1, 'Current File with a file');
     const all = whens.filter((when) => when.includes(`${CONTEXT_KEYS.filter} == all`));
     assert.deepEqual(all.map((when) => /workbenchState (==|!=) empty/.exec(when)?.[1]).sort(), ['!=', '==']);
+  });
+
+  describe('tree.location', () => {
+    const property = contributes.configuration.properties['historyKeeper.tree.location'];
+    const viewWhen = (container: string): string | undefined => contributes.views[container]?.[0]?.when;
+
+    it('defaults to historyKeeper, the same default as DEFAULT_SETTINGS', () => {
+      assert.equal(property?.default, 'historyKeeper');
+      assert.equal(DEFAULT_SETTINGS.treeLocation, 'historyKeeper');
+    });
+
+    it('lists historyKeeper first and explorer second', () => {
+      assert.deepEqual(property?.enum, ['historyKeeper', 'explorer']);
+    });
+
+    it('describes each value: historyKeeper as the activity bar and the side bar, explorer as the Explorer', () => {
+      const values = property?.enum ?? [];
+      const descriptions = property?.enumDescriptions ?? [];
+      assert.equal(descriptions.length, values.length, 'one description per value');
+      const containerText = descriptions[values.indexOf('historyKeeper')] ?? '';
+      const explorerText = descriptions[values.indexOf('explorer')] ?? '';
+      assert.match(containerText, /activity bar/i);
+      assert.match(containerText, /side bar/i);
+      assert.match(explorerText, /Explorer/);
+    });
+
+    it('shows the Explorer view only when tree.location is explorer', () => {
+      assert.equal(viewWhen('explorer'), 'config.historyKeeper.tree.location == explorer');
+    });
+
+    it('shows the container view for any tree.location but explorer, so an unknown value lands in the container', () => {
+      assert.equal(viewWhen(VIEW_CONTAINER_ID), 'config.historyKeeper.tree.location != explorer');
+    });
+
+    it('names both views in every view/title entry that names one of them', () => {
+      const views: string[] = [VIEW_IDS.explorer, VIEW_IDS.container];
+      const naming = (contributes.menus['view/title'] ?? []).filter((item) =>
+        [...(item.when ?? '').matchAll(/\bview == ([\w.]+)/g)].some((match) => views.includes(match[1] ?? '')),
+      );
+      assert.ok(naming.length > 0, 'no view/title entry names a History view');
+      for (const item of naming) {
+        const when = item.when ?? '';
+        const named = new Set([...when.matchAll(/\bview == ([\w.]+)/g)].map((match) => match[1] ?? ''));
+        assert.deepEqual([...named].filter((view) => views.includes(view)).sort(), [...views].sort(), when);
+      }
+    });
   });
 
   it('leaves Collapse All to createTreeView, since VS Code ignores showCollapseAll in contributes.views', () => {

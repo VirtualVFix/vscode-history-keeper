@@ -130,7 +130,7 @@ export const DEFAULT_SETTINGS: Settings = {
   captureExternalChanges: 'tracked',
   suggestIgnore: true,
   dateLocale: '',
-  treeLocation: 'explorer',
+  treeLocation: 'historyKeeper',
   treePageSize: 10,
 };
 

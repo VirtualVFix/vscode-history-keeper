@@ -27,7 +27,7 @@ const ENUMS: Partial<Record<keyof Settings, readonly string[]>> = {
   enabled: ['never', 'always', 'workspace'],
   storageMode: ['project', 'folder'],
   captureExternalChanges: ['off', 'tracked', 'all'],
-  treeLocation: ['explorer', 'historyKeeper'],
+  treeLocation: ['historyKeeper', 'explorer'],
 };
 
 /** Number settings that must be whole numbers, with their minimum. */
