@@ -292,72 +292,72 @@
       "view/item/context": [
         {
           "command": "historyKeeper.compareToCurrent",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "inline@1"
         },
         {
           "command": "historyKeeper.restore",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "inline@2"
         },
         {
           "command": "historyKeeper.open",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "1_open@1"
         },
         {
           "command": "historyKeeper.openToSide",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "1_open@2"
         },
         {
           "command": "historyKeeper.compareToCurrent",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "2_compare@1"
         },
         {
           "command": "historyKeeper.compareToPrevious",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "2_compare@2"
         },
         {
           "command": "historyKeeper.compareSelected",
-          "when": "viewItem =~ /^version/ && listMultiSelection",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/ && listMultiSelection",
           "group": "2_compare@3"
         },
         {
           "command": "historyKeeper.selectForCompare",
-          "when": "viewItem =~ /^version/ && !listMultiSelection",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/ && !listMultiSelection",
           "group": "3_select@1"
         },
         {
           "command": "historyKeeper.compareWithSelected",
-          "when": "viewItem =~ /^version/ && !listMultiSelection && historyKeeper.hasSelectedForCompare",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/ && !listMultiSelection && historyKeeper.hasSelectedForCompare",
           "group": "3_select@2"
         },
         {
           "command": "historyKeeper.restore",
-          "when": "viewItem =~ /^version/ && !listMultiSelection",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/ && !listMultiSelection",
           "group": "4_restore@1"
         },
         {
           "command": "historyKeeper.deleteVersion",
-          "when": "viewItem =~ /^version/",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem =~ /^version/",
           "group": "5_delete@1"
         },
         {
           "command": "historyKeeper.restoreDeleted",
-          "when": "viewItem == deletedFile",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem == deletedFile",
           "group": "inline@1"
         },
         {
           "command": "historyKeeper.restoreDeleted",
-          "when": "viewItem == deletedFile",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && viewItem == deletedFile",
           "group": "4_restore@1"
         },
         {
           "command": "historyKeeper.deleteFileHistory",
-          "when": "viewItem == file || viewItem == deletedFile",
+          "when": "(view == historyKeeper.explorer || view == historyKeeper.view) && (viewItem == file || viewItem == deletedFile)",
           "group": "5_delete@1"
         }
       ]

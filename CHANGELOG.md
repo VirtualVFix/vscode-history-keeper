@@ -11,6 +11,7 @@ All notable changes to History Keeper are listed here, newest first.
 
 ## Unreleased
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.
+- Fixed the History view's row menus showing on rows of other extensions' views that use the same item type.
 
 ## 0.1.0
 - First release.

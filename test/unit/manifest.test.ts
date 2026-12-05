@@ -106,6 +106,24 @@ describe('package.json', () => {
     assert.deepEqual(contributes.views[VIEW_CONTAINER_ID]?.map((entry) => entry.id), [VIEW_IDS.container]);
   });
 
+  it('limits every view/title and view/item/context entry to the two History views', () => {
+    const both = `view == ${VIEW_IDS.explorer} || view == ${VIEW_IDS.container}`;
+    const prefix = `(${both}) && `;
+    const offending: string[] = [];
+    for (const menu of ['view/title', 'view/item/context']) {
+      const items = contributes.menus[menu] ?? [];
+      assert.ok(items.length > 0, `no ${menu} entries`);
+      for (const item of items) {
+        const when = item.when ?? '';
+        const limited = when === both || (when.startsWith(prefix) && when.slice(prefix.length).trim() !== '');
+        if (!limited) {
+          offending.push(`${menu} ${item.command ?? item.submenu ?? '?'}: ${when === '' ? '(no when)' : when}`);
+        }
+      }
+    }
+    assert.deepEqual(offending, [], `when must be "${both}" or start with "${prefix}"`);
+  });
+
   it('gives each view the same welcome texts, each shown only while the view is empty', () => {
     const textsOf = (view: string): string[] =>
       contributes.viewsWelcome.filter((entry) => entry.view === view).map((entry) => `${entry.when ?? ''} => ${entry.contents}`);
@@ -160,19 +178,6 @@ describe('package.json', () => {
 
     it('shows the container view for any tree.location but explorer, so an unknown value lands in the container', () => {
       assert.equal(viewWhen(VIEW_CONTAINER_ID), 'config.historyKeeper.tree.location != explorer');
-    });
-
-    it('names both views in every view/title entry that names one of them', () => {
-      const views: string[] = [VIEW_IDS.explorer, VIEW_IDS.container];
-      const naming = (contributes.menus['view/title'] ?? []).filter((item) =>
-        [...(item.when ?? '').matchAll(/\bview == ([\w.]+)/g)].some((match) => views.includes(match[1] ?? '')),
-      );
-      assert.ok(naming.length > 0, 'no view/title entry names a History view');
-      for (const item of naming) {
-        const when = item.when ?? '';
-        const named = new Set([...when.matchAll(/\bview == ([\w.]+)/g)].map((match) => match[1] ?? ''));
-        assert.deepEqual([...named].filter((view) => views.includes(view)).sort(), [...views].sort(), when);
-      }
     });
   });
 
