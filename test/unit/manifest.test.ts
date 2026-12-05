@@ -130,9 +130,51 @@ describe('package.json', () => {
     assert.deepEqual(all.map((when) => /workbenchState (==|!=) empty/.exec(when)?.[1]).sort(), ['!=', '==']);
   });
 
-  it('shows the views with Collapse All', () => {
-    assert.equal(contributes.views['explorer']?.[0]?.showCollapseAll, true);
-    assert.equal(contributes.views[VIEW_CONTAINER_ID]?.[0]?.showCollapseAll, true);
+  it('leaves Collapse All to createTreeView, since VS Code ignores showCollapseAll in contributes.views', () => {
+    assert.equal(contributes.views['explorer']?.[0]?.showCollapseAll, undefined);
+    assert.equal(contributes.views[VIEW_CONTAINER_ID]?.[0]?.showCollapseAll, undefined);
+  });
+
+  describe('commands on the version in the active editor', () => {
+    const VERSION_COMMANDS = [COMMANDS.showCurrent, COMMANDS.compareToCurrent, COMMANDS.compareToPrevious];
+    const whens = (menu: string, command: string): string[] =>
+      (contributes.menus[menu] ?? []).filter((item) => item.command === command).map((item) => item.when ?? '');
+    /** The regex of a `resourceFilename =~ /.../` clause, as VS Code reads it. */
+    const filenamePattern = (when: string): RegExp => {
+      const source = /resourceFilename =~ \/(.+)\/$/.exec(when)?.[1];
+      assert.ok(source, `no resourceFilename regex in ${when}`);
+      return new RegExp(source);
+    };
+
+    it('shows them in the palette for a historykeeper: document and for a version opened as a plain file', () => {
+      for (const command of VERSION_COMMANDS) {
+        const [when] = whens('commandPalette', command);
+        assert.ok(when?.startsWith('resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /'), `${command}: ${when}`);
+      }
+    });
+
+    it('shows the editor title buttons for a version opened as a plain file too', () => {
+      for (const command of [COMMANDS.showCurrent, COMMANDS.compareToCurrent]) {
+        const [when] = whens('editor/title', command);
+        assert.ok(when?.startsWith('resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /'), `${command}: ${when}`);
+      }
+    });
+
+    it('matches version file names and nothing else', () => {
+      const [when] = whens('commandPalette', COMMANDS.showCurrent);
+      const pattern = filenamePattern(when ?? '');
+      for (const name of ['main_20261129120501.ts', 'a.test_20261129120501.ts', '.env_20261120090000.local', 'LICENSE_20261120090000', 'notes.v2_20261120090000.md']) {
+        assert.ok(pattern.test(name), name);
+      }
+      for (const name of ['main.ts', 'main_2026112912050.ts', 'main_20261129120501.ts.meta.json', 'main_20261129120501.ts.tmp.x', 'main_202611291205011.ts']) {
+        assert.ok(!pattern.test(name), name);
+      }
+    });
+
+    it('uses one when clause for all three commands in both menus', () => {
+      const all = [...VERSION_COMMANDS.flatMap((command) => whens('commandPalette', command)), ...whens('editor/title', COMMANDS.showCurrent), ...whens('editor/title', COMMANDS.compareToCurrent)];
+      assert.equal(new Set(all).size, 1, all.join('\n'));
+    });
   });
 
   it('contributes every setting with the default from DEFAULT_SETTINGS', () => {

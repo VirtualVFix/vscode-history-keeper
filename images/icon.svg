@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A303C"/><stop offset="1" stop-color="#1B1F28"/></linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="52"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <!-- older copy behind -->
+  <rect x="84" y="40" width="112" height="140" rx="14" fill="#8B949E"/>
+  <!-- current file in front, cut out from the copy by a tile-colored edge -->
+  <rect x="48" y="72" width="116" height="144" rx="14" fill="#E6EDF3" stroke="#222731" stroke-width="10"/>
+  <rect x="68" y="98" width="72" height="14" rx="7" fill="#8B949E"/>
+  <rect x="68" y="126" width="52" height="14" rx="7" fill="#8B949E"/>
+  <rect x="68" y="154" width="40" height="14" rx="7" fill="#8B949E"/>
+  <!-- clock badge -->
+  <circle cx="178" cy="174" r="46" fill="#F6B53D" stroke="#1F232D" stroke-width="10"/>
+  <path d="M178 150 V176 L195 188" fill="none" stroke="#1B1F28" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

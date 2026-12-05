@@ -1,5 +1,6 @@
-# Checks every push to main and every pull request: types, lint, unit and integration tests,
-# the commit identity rules, and a .vsix build. The release workflow runs it as its first job.
+# Checks every push to main and every pull request: types, lint, unit tests, integration tests on the
+# newest VS Code and on the oldest one the extension supports, the commit identity rules, and a .vsix
+# build. The release workflow runs it as its first job.
 name: CI
 
 on:
@@ -12,15 +13,16 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    # The integration tests open a real VS Code window. macOS runners have a desktop, Linux would need xvfb.
+  check:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Nothing here pushes, so the checkout keeps no token.
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -29,27 +31,54 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run test:unit
-      - run: npm run test:integration
 
       - name: Identity check
         # Author and committer must be the owner's no-reply address, with no AI attribution and no
         # email addresses in tracked files. The address is built here, so it isn't in the repo.
+        # Pull requests skip it: their commits are the contributor's own. The lockfile is left out
+        # because the registry metadata in it can hold third-party addresses.
         if: github.event_name != 'pull_request'
         env:
           EXPECTED: "Mr.ToxFox <${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com>"
         run: |
           bad_identity=$(git log --format='%an <%ae>%n%cn <%ce>' | sort -u | grep -vxF "$EXPECTED" || true)
           attribution=$(git log --format=%B | grep -iE '^co-authored-by:|anthropic\.com|claude\.(com|ai)|^claude-session:|generated with' || true)
-          emails=$(git grep -nIE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!package-lock.json' || true)
+          # File and line only: the log is public and the address itself is not needed to find it.
+          emails=$(git grep -nIE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!package-lock.json' | cut -d: -f1,2 || true)
           if [ -n "$bad_identity$attribution$emails" ]; then
-            printf 'Unexpected identities:\n%s\nAttribution lines:\n%s\nEmail addresses:\n%s\n' "$bad_identity" "$attribution" "$emails"
+            printf 'Unexpected identities:\n%s\nAttribution lines:\n%s\nEmail addresses (file:line):\n%s\n' "$bad_identity" "$attribution" "$emails"
             exit 1
           fi
 
       - run: npm run package
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vsix
           path: "*.vsix"
           if-no-files-found: error
+
+  integration:
+    # The tests open a real VS Code window. macOS runners have a desktop, Linux would need xvfb.
+    runs-on: macos-latest
+    strategy:
+      # One version failing must not hide the result of the other.
+      fail-fast: false
+      matrix:
+        vscode: [stable, 1.81.0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Integration tests on VS Code ${{ matrix.vscode }}
+        env:
+          CODE_VERSION: ${{ matrix.vscode }}
+        run: npm run test:integration -- --code-version "$CODE_VERSION"

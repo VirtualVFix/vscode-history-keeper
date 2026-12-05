@@ -6,6 +6,7 @@
   "publisher": "virtualvfix",
   "author": "Mr.ToxFox",
   "license": "MIT",
+  "icon": "images/icon.png",
   "repository": {
     "type": "git",
     "url": "https://github.com/VirtualVFix/vscode-history-keeper"
@@ -177,15 +178,15 @@
       "commandPalette": [
         {
           "command": "historyKeeper.showCurrent",
-          "when": "resourceScheme == historykeeper"
+          "when": "resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /_[0-9]{14}([.][^.]*)?$/"
         },
         {
           "command": "historyKeeper.compareToCurrent",
-          "when": "resourceScheme == historykeeper"
+          "when": "resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /_[0-9]{14}([.][^.]*)?$/"
         },
         {
           "command": "historyKeeper.compareToPrevious",
-          "when": "resourceScheme == historykeeper"
+          "when": "resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /_[0-9]{14}([.][^.]*)?$/"
         },
         {
           "command": "historyKeeper.open",
@@ -239,12 +240,12 @@
       "editor/title": [
         {
           "command": "historyKeeper.showCurrent",
-          "when": "resourceScheme == historykeeper",
+          "when": "resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /_[0-9]{14}([.][^.]*)?$/",
           "group": "navigation@1"
         },
         {
           "command": "historyKeeper.compareToCurrent",
-          "when": "resourceScheme == historykeeper",
+          "when": "resourceScheme == historykeeper || resourceScheme == file && resourceFilename =~ /_[0-9]{14}([.][^.]*)?$/",
           "group": "navigation@2"
         },
         {
@@ -376,8 +377,7 @@
           "id": "historyKeeper.explorer",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location != historyKeeper",
-          "showCollapseAll": true
+          "when": "config.historyKeeper.tree.location != historyKeeper"
         }
       ],
       "historyKeeper": [
@@ -385,8 +385,7 @@
           "id": "historyKeeper.view",
           "name": "History",
           "icon": "$(history)",
-          "when": "config.historyKeeper.tree.location == historyKeeper",
-          "showCollapseAll": true
+          "when": "config.historyKeeper.tree.location == historyKeeper"
         }
       ]
     },
@@ -598,8 +597,8 @@
     "watch": "tsc -p . --watch",
     "typecheck": "tsc -p . --noEmit",
     "lint": "eslint src test",
-    "test:unit": "tsc -p . && mocha \"out/test/unit/**/*.test.js\"",
-    "test:integration": "npm run compile && vscode-test",
+    "test:unit": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p . && mocha \"out/test/unit/**/*.test.js\"",
+    "test:integration": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && npm run compile && vscode-test",
     "test": "npm run test:unit && npm run test:integration",
     "package": "vsce package"
   },
@@ -620,5 +619,10 @@
     "mocha": "^11.7.6",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.74.0"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "serialize-javascript": "^7.1.5",
+    "diff": "^8.0.3"
   }
 }
