@@ -16,3 +16,5 @@ images/icon.svg
 docs/**
 .github/**
 scripts/**
+release-notes.md
+release-asset.json

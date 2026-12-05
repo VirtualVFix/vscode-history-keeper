@@ -1,3 +1,418 @@
 # History Keeper
+[![Version](https://img.shields.io/github/package-json/v/VirtualVFix/vscode-history-keeper?label=version)](CHANGELOG.md)
+[![Language](https://img.shields.io/badge/language-TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/VirtualVFix/vscode-history-keeper)
+[![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.81.0-007ACC)](https://code.visualstudio.com/)
+[![License](https://img.shields.io/github/license/VirtualVFix/vscode-history-keeper)](LICENSE)
+[![AI agents](https://img.shields.io/badge/AI%20agents-supported-3FB950)](docs/agents-history-keeper.md)
 
-Keeps a copy of every file you save, so you can compare and restore old versions without git. Work in progress.
+History Keeper keeps a copy of every file you save, so you can compare and restore old versions without git. The copies are plain files, in a `.history` folder inside each project or in one folder you pick for all projects. A History view lists them by date, any version can be compared with the current file or with another version, and a restore can be undone. Changes that another program makes on disk, like a coding agent's edits, get versions too.
+
+## Links
+- [VS Code's own local history](https://code.visualstudio.com/docs/editor/codebasics)
+- [Multi-root workspaces](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces)
+- [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
+- [Releases](https://github.com/VirtualVFix/vscode-history-keeper/releases)
+
+## Contents
+- [Install](#install)
+- [What it does](#what-it-does)
+- [Storage](#storage)
+  - [Project mode](#project-mode)
+  - [Folder mode](#folder-mode)
+  - [Files outside the workspace](#files-outside-the-workspace)
+  - [File layout](#file-layout)
+  - [Moving history](#moving-history)
+- [The History view](#the-history-view)
+- [Comparing and restoring](#comparing-and-restoring)
+- [Changes made outside VS Code](#changes-made-outside-vs-code)
+- [Keeping .history out of git and search](#keeping-history-out-of-git-and-search)
+- [VS Code's built-in history](#vs-codes-built-in-history)
+- [Settings](#settings)
+- [Commands](#commands)
+- [Keybindings](#keybindings)
+- [Output channel](#output-channel)
+- [For AI agents](#for-ai-agents)
+- [More extensions](#more-extensions)
+- [Limits](#limits)
+
+## Install
+History Keeper needs VS Code 1.81 or newer. It runs in Restricted Mode, because it only copies files you save. It does not support virtual workspaces, because the copies need files on disk. Download the `.vsix` file from the Releases page, then install it:
+
+```sh
+code --install-extension vscode-history-keeper-<version>.vsix
+```
+
+To build the `.vsix` from the source:
+
+```sh
+npm ci
+npm run package
+```
+
+## What it does
+- Keeps a version of each file every time you save it, for text files and notebooks.
+- Keeps the file as it was on disk before your first save, so the first change has something to compare with.
+- Keeps versions of changes that another program makes on disk, marked "Changed on disk".
+- Stores versions in `.history` inside each project, or in one folder for all projects. Files outside every workspace folder are kept too.
+- Shows a History view in the Explorer or in the activity bar, with the versions of the active file, of all files, of files that match a pattern, or of deleted files.
+- Compares a version with the current file, with the previous version or with any other version, in a diff editor. Versions open read-only.
+- Restores a version, and keeps the content it replaced as a version first, so a restore can be undone. Brings back a deleted file from its newest version.
+- Saves a checkpoint of a file with a note, like "Before splitting parse()".
+- Moves a file's history when you rename or move the file or its folder in VS Code.
+- Skips a save when nothing changed, and drops old versions by age, by count and by file size.
+- Offers to keep `.history` out of git and out of search the first time a project gets one.
+- Marks the versions that coding agents write, so you can tell them from your own.
+
+## Storage
+`historyKeeper.storage.mode` picks where the versions of a project live. Both modes use the same file names and the same layout inside a storage root.
+
+| Mode | Storage root | Example version |
+|------|--------------|-----------------|
+| `project` (default) | `<project>/.history` | `.history/src/app/main_20261129120501.ts` |
+| `folder` | `<storage folder>/<name>-<hash>` | `~/history/alpha-afcf74e2/src/app/main_20261129120501.ts` |
+
+### Project mode
+Versions sit in a `.history` folder at the root of each project. The folder moves, is copied and is deleted with the project. Nothing is written outside the project, except for files that are outside every workspace folder (see Files outside the workspace).
+
+The first time a project gets a `.history` folder, History Keeper offers to keep it out of git and search. See Keeping .history out of git and search.
+
+### Folder mode
+Every project keeps its versions in its own folder inside one storage folder, set with `historyKeeper.storage.folder`.
+
+- `<name>` is the base name of the project's root folder. Each run of characters outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` becomes one `-`, and the result is cut to 50 characters. A root with no base name, like `/`, gives `project`.
+- `<hash>` is the first 8 hex characters of the SHA-1 of the root path, as VS Code writes it (`Uri.fsPath`), without a trailing separator.
+- `/w/alpha` gives `alpha-afcf74e2`. `/Users/dev/projects/my app` gives `my-app-4d8d9df6`.
+
+The hash keeps two projects with the same folder name apart. Each storage root also holds a `project.json` with the project's name and root, so you and Relocate Project can tell which project the folder belongs to:
+
+```json
+{
+  "name": "alpha",
+  "root": "/w/alpha"
+}
+```
+
+The storage folder is the setting `historyKeeper.storage.folder`:
+
+- An absolute path. `~` and `~/...` expand to your home folder.
+- Empty (the default) means the `history` folder inside the extension's global storage, like `~/Library/Application Support/Code/User/globalStorage/virtualvfix.vscode-history-keeper/history` on macOS. It works without setup. VS Code builds with another name, like Insiders, use their own folder in place of `Code`.
+- A relative path writes a warning to the Output channel and falls back to that global storage folder.
+- The setting is machine-scoped, so Settings Sync doesn't carry one computer's path to another.
+- The folder is used for files outside the workspace in `project` mode too.
+
+### Files outside the workspace
+A file that no workspace folder contains gets history too, when `historyKeeper.enabled` is `always` (the default). In a window with no folder open, every saved file is one of these. Their versions go under `_external` in the storage folder, in both modes, in a folder that mirrors the file's full path without its leading `/`:
+
+| File | Version |
+|------|---------|
+| `/home/me/notes/todo.md` | `<storage folder>/_external/home/me/notes/todo_20261129120501.md` |
+| `C:\work\notes\todo.md` | `<storage folder>/_external/C/work/notes/todo_20261129120501.md` |
+| `\\server\share\todo.md` | `<storage folder>/_external/UNC/server/share/todo_20261129120501.md` |
+
+- With `project` mode and an empty `storage.folder`, `_external` sits in the extension's global storage folder. Setting the folder, and answering Move, takes `_external` along.
+- Changing `storage.mode` doesn't move `_external`. Changing `storage.folder` does, through the question under Moving history.
+- Every window and every project shares one `_external` folder, so the History view never lists all of it. The Current File filter shows the active file's versions wherever they live, and the compare, restore and checkpoint commands work on the active file.
+- To turn this off, set `historyKeeper.enabled` to `workspace`. Then only files inside a workspace folder get history.
+- Files outside the workspace folders are not watched for changes on disk.
+
+### File layout
+Inside a storage root, the layout mirrors the project: `<folder in the project>/<name>_<yyyyMMddHHmmss><ext>`. The time is local time, to the second. The file name splits into name and extension at the last dot, unless the dot starts the name:
+
+| File | Version |
+|------|---------|
+| `main.ts` | `main_20261129120501.ts` |
+| `a.test.ts` | `a.test_20261129120501.ts` |
+| `.env` | `.env_20261129120501` |
+| `.env.local` | `.env_20261129120501.local` |
+| `Makefile` | `Makefile_20261129120501` |
+
+- A second save in the same second replaces the first, whatever kind it is.
+- A file in the storage root whose name doesn't match the format is ignored. An existing `.history` folder in the classic format, with the same names, is read as it is, and its versions show in the History view.
+- The storage roots themselves never get history, whatever `exclude` says.
+- Temp files that end in `.hk-tmp` are ignored.
+
+Next to a version there can be a sidecar, `<version file name>.meta.json`, for example `main_20261129120501.ts.meta.json`:
+
+```json
+{
+  "kind": "checkpoint",
+  "note": "Before splitting parse()",
+  "source": "agent"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | How the version came to be, from the table below. Left out means `save` |
+| `note` | Optional. One line about the version. Shows as the row's description |
+| `source` | Optional. `"agent"` for a version a coding agent wrote. Any other value is dropped |
+
+| Kind | Made by | Icon | Label in the view |
+|------|---------|------|-------------------|
+| `save` | A save in VS Code. It has no sidecar | Hollow dot | None |
+| `original` | The first save of a file without history: the file as it was on disk | Filled dot | Original |
+| `disk` | A change another program made on disk | Pencil | Changed on disk |
+| `beforeRestore` | A restore, for the content it replaced | Undo arrow | Before restore |
+| `checkpoint` | Save Checkpoint, or an agent | Bookmark | Checkpoint |
+
+A sidecar exists only for a kind other than `save`, or when there is a note or a source. Delete, purge, rename and storage moves take it along. A sidecar that can't be read is ignored and its version counts as a `save`. The Output channel says so.
+
+Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for every project and for `_external` at once.
+
+### Moving history
+- Renaming or moving a file or a folder in VS Code moves its history along, when `historyKeeper.trackRenames` is on. Deleting a file keeps its history. The file then shows under the Deleted Files filter.
+- Changing `historyKeeper.storage.mode` or `historyKeeper.storage.folder` asks "Move existing history?" in a modal. The detail names where new versions go. Move takes the old versions to the new place, merged with what is there. Keep Both leaves the old versions where they are. Escape works like Keep Both. The question waits a second after the last change, so typing a path in the Settings editor asks once.
+- A move never deletes history to make room. When a file and a folder meet under one name, or a link makes the two places the same folder, the entry stays where it is and the Output channel says so.
+- Relocate Project is for a project folder that moved or was renamed in `folder` mode. The new folder gets a new hash, so the old storage folder looks like another project's. Open the project from its new place, run History: Relocate Project..., pick the old project (every storage folder whose project is not open is listed, with its root), then pick the open project that holds the files now. The old storage folder merges into the new one. In `project` mode `.history` moves with the folder, so there is nothing to relocate.
+
+## The History view
+The view is called History. By default it sits in the Explorer. Set `historyKeeper.tree.location` to `historyKeeper` to give it its own icon in the activity bar.
+
+The filter buttons in the title bar pick what the view lists. The filter is kept for the workspace:
+
+| Filter | Lists |
+|--------|-------|
+| Current File (default) | The versions of the active editor's file, wherever they live. It follows the editor |
+| All Files | Every file with history in the open projects, under its project when there are several |
+| Specific File... | Files in the open projects that match a pattern. Plain text matches any part of the path inside the project, ignoring case. A pattern with glob characters, like `*.md` or `src/**/*.ts`, is a glob, and one without a `/` matches file names |
+| Deleted Files | Files that have history but are gone from disk |
+
+- Versions are grouped by date: Today, Yesterday, This week (from Monday), This month and Older. Dates follow `historyKeeper.dateLocale`.
+- A version row shows its time, and its note or its kind as a description. The icon shows the kind (see File layout). A version a coding agent wrote has a purple icon, and its tooltip says "Written by an agent". The tooltip also has the full time, the kind, the note and the file's path.
+- A file row shows the file name and its folder in the project. A deleted file says so.
+- Each file shows `historyKeeper.tree.pageSize` versions, newest first, then a "Show more" row with the number of older versions. Clicking it shows the next page.
+- Clicking a version compares it with the current file. For a deleted file there is nothing to compare, so it opens the version.
+- Version rows have buttons for Compare with Current Version and Restore Version. A deleted file row has one for Restore Deleted File. The right-click menus have the other actions, see Commands.
+- You can select several rows. Delete works on all of them, and two selected rows can be compared with Compare Selected Versions.
+- The view refreshes on save, when you change the editor, and when versions change on disk, so a version that a program wrote into a storage folder shows without a Refresh. The Refresh button reads everything again.
+- The All Files filter lists the open projects only. The view never shows other projects or the whole `_external` folder. Open a project to see its history.
+- An empty view says what to do next, with a link to another filter.
+
+## Comparing and restoring
+- A version opens through a read-only `historykeeper:` document that keeps the file's extension, so syntax highlighting works and a version can't be edited by accident.
+- Compare with Current Version opens a diff with the version on the left and the file as it is now, editable, on the right. Compare with Previous Version compares a version with the one just before it. The oldest version has none.
+- Two versions: select two rows and run Compare Selected Versions, or run Select for Compare on one row and Compare with Selected on the other. The older one is shown on the left.
+- The diff title names the file and both times, like `main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)`, or `main.ts (29 Nov 11:40:12) ↔ Current`. Times follow `dateLocale`.
+- Compare Active File with Version... lists the active file's versions, newest first, with relative times and kinds. Show All Versions... lists every version in the open projects. Show Current Version, in the editor title of a version, opens the real file.
+- Restore Version... asks first ("Restore main.ts to the version from 29 Nov 11:40:12?"), then keeps the current content as a `beforeRestore` version, then replaces the content. In an open file that is one edit, so Undo brings the old text back, and the file is saved. A file that isn't open is written on disk. When the safety version can't be kept, nothing is restored.
+- A restore uses the text in the editor when the file has unsaved changes, so they are kept in the safety version.
+- Restore Deleted File... lists the files whose history is left but whose source is gone, asks for a version, and writes the file at its old path, with its folder if that is gone too. It asks nothing else.
+- Save Checkpoint... asks for a note and keeps the active file's current content as a `checkpoint`, even when it didn't change since the last version. The note is optional. It works on the editor's text when the file has unsaved changes.
+- Delete removes the selected versions and their sidecars without asking. Delete File History asks first, because it can't be undone. Purge Old Versions says how many versions it removed.
+- A notebook with unsaved changes stops Restore and Save Checkpoint. Save it first.
+
+## Changes made outside VS Code
+Another program can change a file while you work: a coding agent, a formatter run from a terminal, a code generator, a `git pull`. History Keeper watches each workspace folder. When a changed file has been quiet for one second, it keeps a version of kind `disk` ("Changed on disk"), unless the content is the same as the newest version.
+
+`historyKeeper.captureExternalChanges` sets how far this goes:
+
+| Value | Keeps a version when |
+|-------|----------------------|
+| `off` | Never. Only saves in VS Code make versions |
+| `tracked` (default) | A file that already has history, or is open in an editor, changes on disk. Build output and generated files stay out |
+| `all` | Any file in a workspace folder changes on disk |
+
+- The usual rules apply: `enabled`, `exclude`, `maxFileSizeMB` and the storage roots.
+- A burst of more than 20 files within 3 seconds, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` once when it starts.
+- A save, restore or rename that VS Code does itself doesn't count as a change on disk.
+- Files outside the workspace folders aren't watched.
+
+History Keeper also watches the storage roots. A version or a sidecar that a program writes there, like a checkpoint from an agent, shows in the History view within a moment, and with its note and kind. A name that doesn't match the version format is ignored.
+
+## Keeping .history out of git and search
+In `project` mode, the first time a project gets a `.history` folder, History Keeper asks "Keep .history out of git and search in <project>?" with three answers:
+
+| Answer | What happens |
+|--------|--------------|
+| Yes | Adds `.history/` to the project's `.gitignore` (the file is created when it is missing, and left alone when a line already ignores `.history`), and `**/.history/**` to `search.exclude` and `files.watcherExclude` in the folder's `.vscode/settings.json` |
+| Not Now | Doesn't ask again in this session. The question comes only when `.history` is first created, so later sessions don't ask either |
+| Never for This Project | Remembers the answer for this project |
+
+`historyKeeper.suggestIgnore` turns the question off. The folder mode keeps versions outside your projects, so it never asks. To do it by hand, add `.history/` to `.gitignore`, and this to the workspace or folder settings:
+
+```json
+{
+  "search.exclude": { "**/.history/**": true },
+  "files.watcherExclude": { "**/.history/**": true }
+}
+```
+
+A project's default `exclude` already keeps `.history` from getting history of its own.
+
+## VS Code's built-in history
+VS Code has its own local history. It is the Timeline view, with its `workbench.localHistory.*` settings, and it keeps its entries in VS Code's user data. History Keeper doesn't read, change or replace it, and both run side by side. To stop the built-in one, set `workbench.localHistory.enabled` to `false`.
+
+| | VS Code's built-in history | History Keeper |
+|--|----------------------------|----------------|
+| Where it lives | In VS Code's user data | Plain files in `.history` in each project, or in a folder you pick |
+| Where you see it | The Timeline view | The History view, the palette and diff editors |
+| Other tools | It uses VS Code's own storage format | Any tool can list, read, diff and copy the files, a coding agent included |
+| With the project | It stays in VS Code's user data | In `project` mode `.history` is inside the project, so it goes with the folder when you copy or move it |
+| After a reinstall | It is part of VS Code's user data | It stays where it is, because the files are not part of VS Code |
+| Several computers | Each has its own | A shared storage folder can serve computers where a project has the same path, since the folder name comes from the path |
+
+## Settings
+All settings use the `historyKeeper.` prefix.
+
+| Setting | Values | Default | What it does |
+|---------|--------|---------|--------------|
+| `historyKeeper.enabled` | `never`, `always`, `workspace` | `always` | Which saved files get history. `always`: every file you save on disk, inside or outside the workspace folders. `workspace`: only files inside a workspace folder. `never`: none |
+| `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where versions of project files live: `.history` in each project, or one folder for all projects. See Storage |
+| `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode, and of `_external` in both modes. Empty uses a folder in VS Code's storage for this extension. Machine-scoped |
+| `historyKeeper.exclude` | Array of globs | see below | Files that never get history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path |
+| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` keeps every version |
+| `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
+| `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. `0` means no limit |
+| `historyKeeper.mergeWindow` | Seconds, 0 or more | `0` | A save or a change on disk within this time of the newest version of the same kind replaces it. Checkpoints, originals, safety versions, versions with a note and agent versions are never replaced. `0` keeps every save |
+| `historyKeeper.skipUnchanged` | `true`, `false` | `true` | Skip a save when the file is the same as its newest version |
+| `historyKeeper.saveOriginal` | `true`, `false` | `true` | Before the first save of a file without history, keep the version that is on disk |
+| `historyKeeper.trackRenames` | `true`, `false` | `true` | Move a file's history when you rename or move the file or its folder in VS Code |
+| `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Keep versions of changes made outside VS Code. See Changes made outside VS Code |
+| `historyKeeper.suggestIgnore` | `true`, `false` | `true` | Offer to keep `.history` out of git and search the first time a project gets one |
+| `historyKeeper.dateLocale` | Locale tag, like `en-GB` | `""` | Locale for dates. Empty uses VS Code's display language |
+| `historyKeeper.tree.location` | `explorer`, `historyKeeper` | `explorer` | Where the History view shows: in the Explorer, or in its own container in the activity bar |
+| `historyKeeper.tree.pageSize` | Whole number, 1 or more | `10` | Versions shown per file before a Show more row |
+
+The default of `historyKeeper.exclude`:
+
+```json
+[
+  "**/.history/**",
+  "**/.vscode/**",
+  "**/node_modules/**",
+  "**/typings/**",
+  "**/out/**",
+  "**/Code/User/**",
+  "**/.git/**"
+]
+```
+
+Start a pattern with `**/` to match in any folder. Matching includes dotfiles. Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
+
+## Commands
+These 11 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder.
+
+| Command | Title | What it does |
+|---------|-------|--------------|
+| `historyKeeper.showAll` | History: Show All Versions... | Quick pick of every version in the open projects, newest first. Picking one opens it |
+| `historyKeeper.showCurrent` | History: Show Current Version | Opens the real file of the version in the active editor. Palette: only while a version is open |
+| `historyKeeper.compareToCurrent` | History: Compare with Current Version | Diff of the version in the active editor and the file as it is now. Palette: only while a version is open |
+| `historyKeeper.compareToActive` | History: Compare Active File with Version... | Lists the versions of the active file and compares the one you pick with the file |
+| `historyKeeper.compareToPrevious` | History: Compare with Previous Version | Diff of the version in the active editor and the version before it. Palette: only while a version is open |
+| `historyKeeper.compareSelected` | History: Compare Selected Versions | Compares the two versions selected in the History view |
+| `historyKeeper.restore` | History: Restore Version... | Asks which version of the active file to bring back, then restores it. From a version row it restores that version |
+| `historyKeeper.restoreDeleted` | History: Restore Deleted File... | Lists the files that have history but no source, and writes the one you pick back from a version |
+| `historyKeeper.purge` | History: Purge Old Versions | Deletes the versions that `daysLimit` and `maxVersionsPerFile` drop, in every project and in `_external` |
+| `historyKeeper.relocateProject` | History: Relocate Project... | Moves the history of a project whose folder moved to the open project. See Moving history |
+| `historyKeeper.saveCheckpoint` | History: Save Checkpoint... | Keeps the active file's current content as a checkpoint, with an optional note |
+
+The other 12 are for the History view. They are hidden from the palette, and they show in the Keyboard Shortcuts editor.
+
+| Command | Title | Where | What it does |
+|---------|-------|-------|--------------|
+| `historyKeeper.open` | Open | Version row menu | Opens the version as a read-only document |
+| `historyKeeper.openToSide` | Open to the Side | Version row menu | The same, beside the current editor |
+| `historyKeeper.selectForCompare` | Select for Compare | Version row menu | Picks a version to compare with another one |
+| `historyKeeper.compareWithSelected` | Compare with Selected | Version row menu, after Select for Compare | Compares the picked version with this row |
+| `historyKeeper.deleteVersion` | Delete | Version row menu | Deletes the selected versions without asking |
+| `historyKeeper.deleteFileHistory` | Delete File History | File row menu, title bar of the Current File filter | Deletes every version of the file, after asking |
+| `historyKeeper.filterCurrentFile` | Current File | Filter button in the title bar | Lists the active file's versions |
+| `historyKeeper.filterAll` | All Files | Filter button in the title bar | Lists every file with history in the open projects |
+| `historyKeeper.filterSpecificFile` | Specific File... | Filter button in the title bar | Asks for a name or a glob pattern, and lists the files that match |
+| `historyKeeper.filterDeletedFiles` | Deleted Files | Filter button in the title bar | Lists the files that are gone from disk |
+| `historyKeeper.showMore` | Show More | The Show more row | Shows the next page of older versions |
+| `historyKeeper.refresh` | Refresh | Title bar | Reads the history again |
+
+The version row menu also has Restore Version..., Compare with Current Version, Compare with Previous Version, and Compare Selected Versions when several rows are selected. The row commands are made for the view's menus and buttons.
+
+## Keybindings
+History Keeper binds no keys. Add one in Keyboard Shortcuts, or in `keybindings.json`:
+
+```json
+{ "key": "ctrl+alt+h", "command": "historyKeeper.showAll", "when": "editorTextFocus" }
+```
+
+## Output channel
+History Keeper writes to the History Keeper channel in the Output panel, a log channel that shows each line with its level. It logs what went wrong, and a few notes. A command that fails also shows "Couldn't <action>: <reason>" in a message.
+
+| Level | Text | What to do |
+|-------|------|------------|
+| Warning | `storage.folder "<setting>" is not an absolute path (a leading ~ is expanded); using the extension's own storage folder.` | Set `historyKeeper.storage.folder` to an absolute path or to `~/...`. Until then the global storage folder is used. Once per value |
+| Warning | `Ignored the sidecar <path>: not valid JSON: <error>` | Fix the sidecar, or delete it. The version counts as a plain save |
+| Warning | `Ignored the sidecar <path>: not a JSON object` | The same |
+| Warning | `Ignored the sidecar <path>: unknown kind: <kind>` | Use one of the kinds in File layout. The version counts as a plain save |
+| Warning | `Could not read the sidecar <path>: <error>` | Check the file's permissions |
+| Warning | `Stopped reading <folder>: folders are nested more than 64 levels deep.` | Versions deeper than that aren't listed. Check for a folder loop |
+| Warning | `Skipped <n> version(s) that are not in a storage folder.` | A delete named versions outside every storage root. They were left alone |
+| Warning | `Left <old> where it is: <new> reaches it through a link, so the history already sits there.` | A move found that both places are one folder through a link. Nothing was moved or deleted |
+| Warning | `Left <old> where it is: <new> is a <folder, file or link to a folder>, not a <folder, file or link to a folder>.` | A move met a different kind of entry at the new place. Rename or remove the one in the way, then move again |
+| Warning | `Left <old> where it is: <new> is a <file or link to a folder>, not a folder.` | The same, for a folder reached through a link |
+| Warning | `Left <old> where it is: <new>.meta.json is a <folder, file or link to a folder>, not a file.` | The same, for a sidecar |
+| Warning | `Left the versions of <old file> where they are: <new file> reaches the same history through a link.` | A rename found that both files share one history folder through a link |
+| Warning | `Left <version> where it is: <new version> is a folder.` | A rename found a folder at the new version's name. The version stayed |
+| Warning | `Left <version> where it is: <new version>.meta.json is a folder.` | The same, at the sidecar's name |
+| Warning | `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch or an install causes it |
+| Warning | `Couldn't refresh history documents: <error>` | Close and open the version. Refresh the view |
+| Warning | `Couldn't check the version picked for compare: <error>` | Pick the version again |
+| Warning | `Couldn't set the compare context: <error>` | Only the Compare with Selected menu entry is affected |
+| Warning | `Could not keep the History view filter: <error>` | The filter is back to Current File after a reload |
+| Info | `<file> is bigger than the size limit, so no version was kept.` | Raise `historyKeeper.maxFileSizeMB`, or ignore it |
+| Error | `Couldn't keep the original of <file>: <error>` | Check that the storage folder can be written to |
+| Error | `Couldn't keep a version of <file>: <error>` | The same |
+| Error | `Couldn't read <file> before the save: <error>` | The original of that file wasn't kept. Check the file's permissions |
+| Error | `Couldn't look at the versions of <file>: <error>` | Check that the storage folder can be read |
+| Error | `Couldn't look at a change on disk: <error>` | A change made outside VS Code was skipped |
+| Error | `Couldn't keep a version of the change on disk in <file>: <error>` | The same. Check that the storage folder can be written to |
+| Error | `Couldn't move the history of <old path> to <new path>: <error>` | A rename left the history where it was. Run Relocate Project, or move the files by hand |
+| Error | `Couldn't change the storage: <error>` | The mode or folder change failed. Nothing was deleted. Check the new folder, then change the setting again |
+| Error | `Couldn't look for the history folders of the projects: <error>` | The ignore question may not come |
+| Error | `Couldn't check the history folders of the projects: <error>` | The same |
+| Error | `The ignore question for <project> failed: <error>` | Add `.history/` to `.gitignore` by hand |
+| Error | `Couldn't update .gitignore in <project>: <error>` | The same |
+| Error | `Couldn't update <search.exclude or files.watcherExclude> in <project>: <error>` | Add `**/.history/**` to that setting by hand |
+| Error | `Couldn't <action>: <reason>` | A command failed. The action is one of: compare with the current version, compare with the previous version, compare the file with a version, select the version, compare with the selected version, compare the selected versions, show all versions, show the current version, open the version, save a checkpoint, delete the version, delete the file history, purge old versions, relocate the project, restore the version, restore the deleted file |
+| Error | `History view refresh failed: <error>` | Run Refresh |
+
+## For AI agents
+[docs/agents-history-keeper.md](docs/agents-history-keeper.md) tells coding agents how to work with the history of a project. An agent can't click or run VS Code commands, so everything goes through the files in the storage folders. The guide has five scenarios:
+
+- Recover lost code: when a function is gone or "it worked yesterday", the agent searches the file's versions for the missing code, diffs a version with the current file and brings back only what is needed.
+- See recent changes: before debugging, the agent lists the versions saved today across the project and diffs each with the one before it, to see what changed and when.
+- Checkpoint before a risky edit: before a refactor, the agent keeps a copy of each file it will change, with a note that says why. The checkpoint is one Restore away.
+- Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each, so you can review and undo each edit per file, without git.
+- Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version.
+
+The versions an agent writes have `"source": "agent"` in their sidecar. They show with a purple icon, and the tooltip says "Written by an agent". They are yours to keep or delete like any other version.
+
+The guide also gives the rules: where the history lives in each mode, how to compute the folder of a project, the name format, the sidecar, how to write a checkpoint so the extension never reads half a file, and what to leave alone.
+
+An agent reads it when your project points to it. Add this to your project's `AGENTS.md` or `CLAUDE.md`:
+
+```md
+## File history
+When you need an earlier version of a file, a list of recent changes, or a safety
+copy before a risky edit, and the project uses the History Keeper extension, follow
+https://github.com/VirtualVFix/vscode-history-keeper/blob/main/docs/agents-history-keeper.md
+```
+
+Agents that can't fetch web pages need the text itself: copy the guide's Scenarios, Rules and Checklist sections into the same file instead.
+
+## More extensions
+| Extension | What it does |
+|-----------|--------------|
+| [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
+| [Bookmark Hub](https://github.com/VirtualVFix/vscode-bookmark-hub) | Bookmarks in your files, with every project's bookmarks in one side bar |
+
+## Limits
+- History Keeper copies files you save or that change on disk. Binary files edited in custom editors, like images, get no history, because it listens to saves of text files and notebooks.
+- VS Code's built-in local history (the Timeline view) is not read, changed or replaced.
+- The History view lists the open projects only. It never lists other projects' history or the whole `_external` folder. Open that project to see its history.
+- Virtual workspaces are not supported, because the copies need files on disk. Remote windows (SSH, containers, WSL) are not supported either.
+- A second save in the same second replaces the first version, of any kind. A checkpoint is replaced too when a version is made in the same second.
+- Deleting a file outside the workspace folders, or under `files.watcherExclude`, doesn't mark its history as deleted in the History view until you run Refresh.
+- When one workspace folder sits inside another, versions of the inner folder's files that are kept in the outer project's storage don't show in the History view.
+- On VS Code versions where the workspace watcher follows `files.watcherExclude` (1.81 is one), versions that a program writes into a project's `.history` show only after the next Refresh once the ignore question has added `**/.history/**` there. Current stable VS Code still reports the change. Folder mode and `_external` are not affected.
+- "Not Now" on the ignore question is the same as "Never for This Project" once `.history` exists, because the question comes only when the folder is first created. Add the lines by hand to change your mind.
+- The safety version of a restore and a checkpoint, made while the file has unsaved changes, keep the editor's text as UTF-8. When the file uses another encoding, that version is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.
+- A rename that only changes letter case, like `Src` to `src`, or a storage folder changed from `/H` to `/h`, is handled on case-insensitive disks, the default on macOS and Windows. On Linux, a case-insensitive mount is unguarded and unverified.
+- A file in the storage root with a name that isn't a version name is ignored, and a purge never deletes it.

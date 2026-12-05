@@ -1,7 +1,12 @@
 # Cuts a release by hand: Actions > Release > Run workflow.
-# Runs CI, bumps the version, turns the "## Unreleased" CHANGELOG section into the new version,
-# commits and tags on main, attaches the .vsix to a GitHub Release, and can publish to the
-# VS Code Marketplace through Trusted Publishing. Steps: docs/release-history-keeper.md
+# ci tests the commit this run started from. build bumps the version on that same commit, turns the
+# "## Unreleased" CHANGELOG section into the new version and packages the .vsix, with read access only.
+# release commits the three changed files on top of the tested commit, tags it, pushes both in one
+# atomic push and attaches the .vsix to a GitHub Release. publish can then send the same .vsix to the
+# VS Code Marketplace through Trusted Publishing. build records the .vsix name and SHA-256 in
+# release-asset.json, and scripts/release-github.mjs (plain node, no npm) uses it in the release job: the tag
+# check of an earlier attempt, and the GitHub Release, which goes public only once its asset is that .vsix.
+# Steps and retries: docs/release-history-keeper.md
 name: Release
 
 on:
@@ -32,11 +37,11 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  release:
+  build:
     needs: ci
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:
@@ -46,12 +51,21 @@ jobs:
           echo "Run the release from main." >&2
           exit 1
 
-      - uses: actions/checkout@v7
+      # The commit CI tested, not whatever main points to by now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - name: Check that HEAD is the tested commit
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "HEAD is $head, CI tested $GITHUB_SHA." >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -64,32 +78,139 @@ jobs:
           BUMP: ${{ inputs.bump }}
         run: |
           npm version "$BUMP" --no-git-tag-version
-          version=$(node -p "require('./package.json').version")
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "Tag v$version already exists." >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Move Unreleased into the new version
         env:
           VERSION: ${{ steps.bump.outputs.version }}
-        run: node scripts/release-changelog.mjs "$VERSION" "$RUNNER_TEMP/release-notes.md"
+        run: node scripts/release-changelog.mjs "$VERSION" release-notes.md
 
       - name: Build the .vsix
         run: npm run package
 
-      # Its own name: the CI job of this run uploads a `vsix` artifact too, and publish must get this one.
-      - uses: actions/upload-artifact@v7
+      # The release job checks the .vsix it publishes against this record.
+      - name: Record the .vsix
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: node scripts/release-github.mjs record "vscode-history-keeper-$VERSION.vsix" release-asset.json
+
+      # Its own name: the CI job of this run uploads a `vsix` artifact too.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-vsix
           path: "*.vsix"
           if-no-files-found: error
 
-      - name: Commit, tag and push
-        if: ${{ !inputs.dry_run }}
+      # What the release job commits, plus the notes for the GitHub Release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            package.json
+            package-lock.json
+            CHANGELOG.md
+            release-notes.md
+            release-asset.json
+          if-no-files-found: error
+
+      - name: Summary
         env:
           VERSION: ${{ steps.bump.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            if [ "$DRY_RUN" = "true" ]; then echo "### Dry run for $VERSION: nothing is pushed"; else echo "### Building $VERSION"; fi
+            echo
+            echo "Tested commit: \`$GITHUB_SHA\`"
+            echo "Parent of the bump: \`$(git rev-parse HEAD)\`"
+            echo
+            node -e 'const r = JSON.parse(require("fs").readFileSync("release-asset.json", "utf8")); console.log("Asset: `" + r.name + "`, SHA-256 `" + r.sha256 + "`")'
+            echo
+            cat release-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    # The only job that can write. It runs no npm, so no package script or dependency sees the token.
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          # All history and tags, to find the tag of an earlier attempt.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that HEAD is the tested commit
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "HEAD is $head, CI tested $GITHUB_SHA." >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-vsix
+
+      - name: Check the versions and an earlier attempt
+        id: check
+        run: |
+          fail() { echo "$1" >&2; exit 1; }
+          vsix_version=$(unzip -p "vscode-history-keeper-$VERSION.vsix" extension/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          own_version=$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")
+          [ "$vsix_version" = "$VERSION" ] || fail "The .vsix is version $vsix_version, not $VERSION."
+          [ "$own_version" = "$VERSION" ] || fail "package.json is version $own_version, not $VERSION."
+          # Only the three files the build job changed may differ from the tested commit.
+          other=$(git diff --name-only | grep -vxE 'package\.json|package-lock\.json|CHANGELOG\.md' || true)
+          [ -z "$other" ] || fail "The artifact changed other files: $other"
+          # Beyond the version bump, package.json and package-lock.json must be what the tested commit has, or a
+          # build step could slip in a script or a dependency nobody tested. Compared as JSON, so key order is free.
+          tested=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tested.XXXXXX")
+          git show HEAD:package.json > "$tested/package.json"
+          git show HEAD:package-lock.json > "$tested/package-lock.json"
+          node -e '
+            const fs = require("fs");
+            const canonical = (value) => {
+              if (Array.isArray(value)) return value.map(canonical);
+              if (value !== null && typeof value === "object") {
+                return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]));
+              }
+              return value;
+            };
+            const withoutVersion = (file, json) => {
+              delete json.version;
+              if (file === "package-lock.json" && json.packages && json.packages[""]) delete json.packages[""].version;
+              return JSON.stringify(canonical(json));
+            };
+            const changed = [];
+            for (const file of ["package.json", "package-lock.json"]) {
+              const tested = JSON.parse(fs.readFileSync(process.argv[1] + "/" + file, "utf8"));
+              const built = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (withoutVersion(file, tested) !== withoutVersion(file, built)) changed.push(file);
+            }
+            if (changed.length > 0) {
+              console.error("The artifact changes more than the version in: " + changed.join(", "));
+              process.exit(1);
+            }
+          ' "$tested" || fail "package.json and package-lock.json may differ from the tested commit only in the version fields."
+          # The .vsix is the recorded one. A tag already on the remote means an earlier attempt pushed and then
+          # failed: it is ours only if it sits right on top of the tested commit and holds the build's files.
+          # Then the push is skipped (tagged=true). No token here.
+          node scripts/release-github.mjs check-tag "$VERSION"
+
+      - name: Commit and tag
+        if: steps.check.outputs.tagged != 'true'
+        env:
           OWNER: ${{ github.repository_owner }}
           OWNER_ID: ${{ github.repository_owner_id }}
           # Kept apart from the address so the identity check doesn't flag this file as holding an email.
@@ -100,43 +221,49 @@ jobs:
           git add package.json package-lock.json CHANGELOG.md
           git commit -m "Release $VERSION"
           git tag -a "v$VERSION" -m "Release $VERSION"
-          git push origin HEAD:main "v$VERSION"
 
-      - name: Create the GitHub Release
-        if: ${{ !inputs.dry_run }}
+      # main and the tag move together or not at all. The token lives in this step only.
+      - name: Push main and the tag
+        if: steps.check.outputs.tagged != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.bump.outputs.version }}
-        run: gh release create "v$VERSION" "vscode-history-keeper-$VERSION.vsix" --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
-
-      - name: Summary
-        env:
-          VERSION: ${{ steps.bump.outputs.version }}
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          {
-            if [ "$DRY_RUN" = "true" ]; then echo "### Dry run for $VERSION: nothing was pushed"; else echo "### Released $VERSION"; fi
-            echo
-            cat "$RUNNER_TEMP/release-notes.md"
-          } >> "$GITHUB_STEP_SUMMARY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A re-run finds the release an earlier attempt left: a draft, or a release with a wrong .vsix. The script
+        # makes the asset the recorded one before the release goes public.
+        run: node scripts/release-github.mjs github-release "$VERSION"
 
   publish:
-    needs: release
+    needs: [build, release]
     if: ${{ inputs.publish && !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      # Only for the locked vsce: the lockfile pins it, and no install script runs next to the OIDC token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-vsix
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
+      - run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-vsix
+
       - name: Publish to the VS Code Marketplace
         env:
-          VERSION: ${{ needs.release.outputs.version }}
-        run: npx --yes @vscode/vsce@4 publish --packagePath "vscode-history-keeper-$VERSION.vsix" --oidc --skip-duplicate
+          VERSION: ${{ needs.build.outputs.version }}
+        run: npm exec --no -- vsce publish --packagePath "vscode-history-keeper-$VERSION.vsix" --oidc --skip-duplicate
