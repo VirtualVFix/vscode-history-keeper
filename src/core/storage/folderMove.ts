@@ -142,17 +142,26 @@ async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise
  * this call uses, without overwrite. What is at the staged name can no longer be replaced by anyone else, and the check
  * and the delete work on it:
  *
+ * - Before the claim, `label` is looked at: when it does not hold `written` (nothing there, a folder, other bytes), it is
+ *   not the move's copy and belongs to someone, so it is left in place, with no claim and no warning. This look is only
+ *   advisory: a look that fails goes on to the claim, and a swap after the look still ends parked, as below.
  * - Nothing could be claimed (the rename fails): when the label's folder lists nothing at `label`, nothing more happens.
  *   A copy that could not be claimed stays where it is, with a warning.
  * - The claimed file holds `written`: it is the move's own copy, and is deleted under the staged name.
- * - Anything else (including a file that can't be read) is another label, and is put back, again without overwrite.
- * - A put-back that fails (for any reason: another entry, even a folder, may have taken the name meanwhile) leaves the
- *   entry at the staged name, with a warning that names both paths, so nothing is lost.
+ * - Anything else (another label, a folder, a file that can't be read) is not the move's own copy, and stays parked at
+ *   the staged name, with one warning that names both paths. It is not renamed back onto `label`: on the host a
+ *   no-overwrite rename checks first and renames after, so putting it back could overwrite a label that arrives in
+ *   between. Parking loses nothing, since the entry is still there under a temp name in the same folder.
  *
  * Best effort: the caller is already reporting a failure or a clash.
  */
 async function takeBackLabelCopy(deps: FolderDeps, label: string, written: Uint8Array): Promise<void> {
   const { fs, path } = deps;
+  // A label that is not our copy is someone's: leave it be rather than claim it. A look that fails goes on to the claim,
+  // which decides.
+  if (!(await holdsBytes(deps, label, written).catch(() => true))) {
+    return;
+  }
   const claimed = path.join(path.dirname(label), tempFileName(path.basename(label), randomBytes(4).toString('hex')));
   try {
     await fs.rename(label, claimed, false);
@@ -170,11 +179,7 @@ async function takeBackLabelCopy(deps: FolderDeps, label: string, written: Uint8
     await fs.deleteFile(claimed).catch(() => undefined);
     return;
   }
-  try {
-    await fs.rename(claimed, label, false);
-  } catch {
-    deps.log.warn(`Kept the entry that was at ${label} as ${claimed}: it could not be put back.`);
-  }
+  deps.log.warn(`Kept the entry that was at ${label} as ${claimed}: it is not, or could not be read as, the move's own label copy.`);
 }
 
 /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
@@ -223,8 +228,9 @@ export async function existingAt(
  *
  * - Nothing at `to`: the sidecar is copied to its new name first (never replacing a label that is there), so the
  *   version never shows up without its label, then the version moves, then the source sidecar goes. A failed move
- *   takes the copy back (see `takeBackLabelCopy`: it claims the name by a rename, deletes the claimed file only when it
- *   holds the bytes this move wrote, and puts any other label back) and rethrows, so a retry finds the source pair whole.
+ *   takes the copy back and rethrows, so a retry finds the source pair whole. See `takeBackLabelCopy`: it leaves a label
+ *   that does not hold the bytes this move wrote where it is, else claims the name by a rename, deletes the claimed file
+ *   only when it holds those bytes, and parks any other entry under the temp name with a warning.
  * - A version without a sidecar onto a label with no version: the version stays, the label is someone's.
  * - A version at `to` with the same bytes, and a sidecar with the same bytes (or none on both sides): the source pair
  *   is dropped, the destination already has it.
@@ -232,8 +238,8 @@ export async function existingAt(
  *   added to `ctx.left`.
  * - A folder or a link where the version or its sidecar would go: the pair stays, as above.
  * - Something arrives at the version's new name after the destination was listed: the move finds it taken, takes its
- *   sidecar copy back (it would label what arrived; a different label that replaced the copy stays), and the pair stays,
- *   as above.
+ *   sidecar copy back (it would label what arrived), and the pair stays, as above. A different label already there when
+ *   the rollback looks stays where it is; one that arrives after the look is parked under a temp name with a warning.
  * - `to` is `from` under another case on a case-insensitive disk: renamed, like any rename that only changes case.
  */
 export async function moveVersionPair(deps: FolderDeps, from: string, to: string, hints: PairHints, ctx: MergeContext): Promise<PairOutcome> {
