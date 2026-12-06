@@ -4,6 +4,7 @@
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
+import { DEFAULT_BURST } from '../../../src/core/rules/burst';
 import { AGENT_SCENARIOS, docCodeBlocks, docLinks, headingTexts, inOrder, isExternalLink, readDoc, repoRoot, sectionText } from './docText';
 
 const GUIDE_PATH = 'docs/agents-history-keeper.md';
@@ -150,6 +151,15 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
   describe('facts from the plan', () => {
     it('says files outside the workspace keep history under _external', () => {
       assert.ok(guide().includes('_external'));
+    });
+
+    it('HK-17: says a disk version is kept about one burst window after the last change, not after one quiet second', () => {
+      const text = guide();
+      const seconds = DEFAULT_BURST.windowMs / 1000;
+      assert.ok(text.includes(`about ${seconds} seconds after`), `no word that a disk version comes about ${seconds} seconds after the change`);
+      for (const stale of [/quiet for one second, it keeps/, /after a second without another change/, /after two seconds/i, /Wait two seconds/]) {
+        assert.doesNotMatch(text, stale);
+      }
     });
 
     it('names the sidecar file .meta.json', () => {
