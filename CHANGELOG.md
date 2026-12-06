@@ -9,7 +9,7 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
-## Unreleased
+## 0.1.1
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.
 - Fixed the History view's row menus showing on rows of other extensions' views that use the same item type.
 
