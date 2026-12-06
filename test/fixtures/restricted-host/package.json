@@ -1,0 +1,11 @@
+{
+  "name": "history-keeper-restricted-host",
+  "displayName": "Restricted test host",
+  "description": "An empty development extension the restricted integration tests run next to. History Keeper itself is installed from its .vsix.",
+  "version": "0.0.0",
+  "publisher": "history-keeper-tests",
+  "private": true,
+  "engines": {
+    "vscode": "^1.81.0"
+  }
+}

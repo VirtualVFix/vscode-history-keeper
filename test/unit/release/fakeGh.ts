@@ -13,8 +13,11 @@ export interface FakeAsset {
   name: string;
   /** The stored bytes, base64. */
   content: string;
-  /** `uploaded` once complete; `starter` is an upload that never finished and can't be downloaded. */
-  state?: 'uploaded' | 'starter';
+  /**
+   * `uploaded` once complete. GitHub also reports `starter` and `open` for an upload that never finished; such an
+   * asset can't be downloaded.
+   */
+  state?: 'uploaded' | 'starter' | 'open';
 }
 
 /** The one GitHub Release the fake knows. */
@@ -38,6 +41,16 @@ export interface FakeGhState {
   uploadMode: UploadMode;
   /** How a notes edit behaves. Defaults to `ok`. */
   notesEditMode?: NotesEditMode;
+  /**
+   * How many of the next `gh release download` calls fail with a network error before they reach the release, as
+   * when GitHub is briefly unreachable. Each failure counts it down; -1 fails every download. Defaults to none.
+   */
+  downloadFailures?: number;
+  /**
+   * How many of the next downloads of an uploaded asset write half of its bytes to the destination and then fail, as
+   * when the connection drops mid-body. Counted like `downloadFailures`; -1 for all. Defaults to none.
+   */
+  partialDownloadFailures?: number;
 }
 
 /** A fake gh installed in a folder. */
@@ -176,6 +189,15 @@ switch (command) {
     break;
   }
   case 'download': {
+    // A network failure: it says nothing about the asset, whatever its state.
+    const failures = typeof state.downloadFailures === 'number' ? state.downloadFailures : 0;
+    if (failures !== 0) {
+      if (failures > 0) {
+        state.downloadFailures = failures - 1;
+        save();
+      }
+      fail('HTTP 502: Bad Gateway (https://api.github.com/repos/owner/repo/releases/assets/1)');
+    }
     if (!found) fail('release not found');
     const matching = found.assets.filter((a) => patterns.length === 0 || patterns.some((p) => globToRegExp(p).test(a.name)));
     if (matching.length === 0) fail('no assets match the file pattern');
@@ -192,6 +214,16 @@ switch (command) {
         if (!bool('--clobber')) fail(dest + ' already exists');
       }
       fs.mkdirSync(path.dirname(path.resolve(dest)), { recursive: true });
+      const partial = typeof state.partialDownloadFailures === 'number' ? state.partialDownloadFailures : 0;
+      if (partial !== 0) {
+        if (partial > 0) {
+          state.partialDownloadFailures = partial - 1;
+          save();
+        }
+        const bytes = bytesOf(a);
+        fs.writeFileSync(dest, bytes.subarray(0, Math.floor(bytes.length / 2)));
+        fail('unexpected EOF while downloading ' + a.name);
+      }
       fs.writeFileSync(dest, bytesOf(a));
     }
     break;
@@ -218,7 +250,7 @@ switch (command) {
 `;
 
 /** Quotes a value for sh. */
-function shQuote(value: string): string {
+export function shQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 

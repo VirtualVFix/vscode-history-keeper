@@ -1,0 +1,30 @@
+{
+  "name": "history-keeper-restricted-canary",
+  "displayName": "Restricted test canary",
+  "description": "Installed next to History Keeper in the restricted test window. It declares no Restricted Mode support, so VS Code must keep it out of an untrusted window: that proves the trust gate is in force.",
+  "version": "0.0.1",
+  "publisher": "history-keeper-tests",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/VirtualVFix/vscode-history-keeper",
+    "directory": "test/fixtures/restricted-canary"
+  },
+  "engines": {
+    "vscode": "^1.81.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "files": [
+    "extension.js",
+    "LICENSE"
+  ]
+}

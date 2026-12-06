@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeGhState, type FakeRelease, type NotesEditMode, type UploadMode } from './fakeGh';
+import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, shQuote, type FakeAsset, type FakeGhState, type FakeRelease, type NotesEditMode, type UploadMode } from './fakeGh';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 
@@ -66,6 +66,13 @@ function writeJson(file: string, value: unknown): void {
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** The non-empty lines of a log file. */
+function logLines(file: string): string[] {
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '');
+}
+
 const VERSION = '0.4.0';
 const TAG = `v${VERSION}`;
 const VSIX = `vscode-history-keeper-${VERSION}.vsix`;
@@ -78,6 +85,9 @@ const OTHER_BYTES = Buffer.from('not the release candidate\n');
 
 /** The record the build job writes for VSIX_BYTES. */
 const RECORD = { name: VSIX, sha256: sha256(VSIX_BYTES) };
+
+/** A second .vsix of an older version, as a wildcard upload or a stray file would bring it. */
+const EXTRA = 'vscode-history-keeper-0.3.9.vsix';
 
 /**
  * Recorded names that check-tag and github-release refuse: not a plain .vsix file name of letters, digits, `_`, `.`
@@ -190,12 +200,16 @@ describe('scripts/release-github.mjs', function () {
       githubSha?: 'tested' | 'unset';
       /** What GITHUB_OUTPUT holds before the run. */
       outputBefore?: string;
+      /** The name of a second .vsix (with other bytes) next to the recorded one, or none. */
+      extraVsix?: string;
     }
 
     /** What a check-tag run did. */
     interface TagRun extends ScriptResult {
       /** GITHUB_OUTPUT after the run. */
       output: string;
+      /** The arguments of every git call the script made, one string per call. */
+      gitCalls: string[];
     }
 
     function runCheckTag(scenario: TagScenario = {}): TagRun {
@@ -253,6 +267,9 @@ describe('scripts/release-github.mjs', function () {
         if (localVsix !== null) {
           writeFileSync(path.join(repo, vsixName), localVsix);
         }
+        if (scenario.extraVsix !== undefined) {
+          writeFileSync(path.join(repo, scenario.extraVsix), OTHER_BYTES);
+        }
         const record = scenario.record === undefined ? `${JSON.stringify({ ...RECORD, name: vsixName }, null, 2)}\n` : scenario.record;
         if (record !== null) {
           writeFileSync(path.join(repo, 'release-asset.json'), record);
@@ -260,12 +277,21 @@ describe('scripts/release-github.mjs', function () {
         const outputFile = path.join(root, 'github-output');
         writeFileSync(outputFile, scenario.outputBefore ?? '');
 
-        const runEnv: Record<string, string> = { ...env, GITHUB_OUTPUT: outputFile };
+        // A git first on PATH that logs each call and hands it to the real git, so a test can tell whether the
+        // script reached git at all.
+        const gitLog = path.join(root, 'git-calls.log');
+        const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', env }).trim();
+        const wrapperBin = path.join(root, 'git-bin');
+        mkdirSync(wrapperBin);
+        writeFileSync(path.join(wrapperBin, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shQuote(gitLog)}\nexec ${shQuote(realGit)} "$@"\n`, { mode: 0o755 });
+        writeFileSync(gitLog, '');
+
+        const runEnv: Record<string, string> = { ...env, GITHUB_OUTPUT: outputFile, PATH: `${wrapperBin}${path.delimiter}${env.PATH ?? ''}` };
         if ((scenario.githubSha ?? 'tested') === 'tested') {
           runEnv.GITHUB_SHA = sha;
         }
         const result = runScript(repo, ['check-tag', VERSION], runEnv);
-        return { ...result, output: readFileSync(outputFile, 'utf8') };
+        return { ...result, output: readFileSync(outputFile, 'utf8'), gitCalls: logLines(gitLog) };
       });
     }
 
@@ -393,6 +419,38 @@ describe('scripts/release-github.mjs', function () {
       assertFailed(run, 'release-asset.json');
       assert.deepEqual(taggedLines(run.output), []);
     });
+
+    // check-tag runs the same check as `verify` before anything else: one .vsix, named <name>-<version>.vsix after
+    // package.json and the version, with the recorded SHA-256.
+    describe('HK-30 (63a7ee6): check-tag checks the one recorded .vsix first', () => {
+      it('HK-30 (63a7ee6): check-tag fails when a second .vsix sits next to the recorded one', () => {
+        assertFailed(runCheckTag({ extraVsix: EXTRA }));
+      });
+
+      it('HK-30 (63a7ee6): check-tag names the second .vsix, or says how many there are, when it fails on it', () => {
+        const run = runCheckTag({ extraVsix: EXTRA });
+        assertFailed(run);
+        assert.ok(run.stderr.includes(EXTRA) || /\b(2|two)\b/i.test(run.stderr), `the message names neither ${EXTRA} nor the count:\n${run.stderr}`);
+      });
+
+      it('HK-30 (63a7ee6): check-tag runs no git when a second .vsix sits next to the recorded one', () => {
+        const run = runCheckTag({ tag: 'on-tested', extraVsix: EXTRA });
+        assertFailed(run);
+        assert.deepEqual(run.gitCalls, [], 'check-tag ran git before it checked the .vsix files');
+      });
+
+      it('HK-30 (63a7ee6): check-tag on our own tag writes no tagged= line when a second .vsix sits next to the recorded one', () => {
+        const run = runCheckTag({ tag: 'on-tested', extraVsix: EXTRA });
+        assertFailed(run);
+        assert.deepEqual(taggedLines(run.output), []);
+      });
+
+      it('HK-30 (63a7ee6): check-tag fails naming release-asset.json when the recorded name has another version than <version>', () => {
+        const run = runCheckTag({ vsixName: EXTRA });
+        assertFailed(run, 'release-asset.json');
+        assert.deepEqual(run.gitCalls, [], 'check-tag ran git before it checked the recorded name');
+      });
+    });
   });
 
   // ---------------------------------------------------------------------------------------------
@@ -412,8 +470,14 @@ describe('scripts/release-github.mjs', function () {
       /** The release an earlier attempt left. Defaults to none. */
       release?: FakeRelease | null;
       uploadMode?: UploadMode;
-      /** The local .vsix. Defaults to VSIX_BYTES, the bytes the record names. */
-      localVsix?: Buffer;
+      /** The local .vsix, or null for none. Defaults to VSIX_BYTES, the bytes the record names. */
+      localVsix?: Buffer | null;
+      /** The name of a second .vsix (with other bytes) next to the recorded one, or none. */
+      extraVsix?: string;
+      /** How many downloads the fake gh fails with a network error; -1 for all. Defaults to none. */
+      downloadFailures?: number;
+      /** How many downloads the fake gh breaks off after half the bytes, leaving a partial file; -1 for all. Defaults to none. */
+      partialDownloadFailures?: number;
       /** The file name of the local .vsix, and the name the default record gives. Defaults to VSIX. */
       vsixName?: string;
       /** release-asset.json, or null for none. */
@@ -444,7 +508,15 @@ describe('scripts/release-github.mjs', function () {
         mkdirSync(cwd);
         mkdirSync(tmp);
         const vsixName = scenario.vsixName ?? VSIX;
-        writeFileSync(path.join(cwd, vsixName), scenario.localVsix ?? VSIX_BYTES);
+        const localVsix = scenario.localVsix === undefined ? VSIX_BYTES : scenario.localVsix;
+        if (localVsix !== null) {
+          writeFileSync(path.join(cwd, vsixName), localVsix);
+        }
+        if (scenario.extraVsix !== undefined) {
+          writeFileSync(path.join(cwd, scenario.extraVsix), OTHER_BYTES);
+        }
+        // The release job's package.json, as release-files brings it: its name and the version name the .vsix.
+        writeJson(path.join(cwd, 'package.json'), { name: 'vscode-history-keeper', displayName: 'History Keeper', version: VERSION });
         writeFileSync(path.join(cwd, 'release-notes.md'), scenario.notesFile ?? NOTES);
         const record = scenario.record === undefined ? { ...RECORD, name: vsixName } : scenario.record;
         if (record !== null) {
@@ -454,6 +526,8 @@ describe('scripts/release-github.mjs', function () {
           release: scenario.release ?? null,
           uploadMode: scenario.uploadMode ?? 'ok',
           notesEditMode: scenario.notesEditMode ?? 'ok',
+          ...(scenario.downloadFailures === undefined ? {} : { downloadFailures: scenario.downloadFailures }),
+          ...(scenario.partialDownloadFailures === undefined ? {} : { partialDownloadFailures: scenario.partialDownloadFailures }),
         });
         const filesBefore = filesOf(cwd);
         const env: Record<string, string> = {
@@ -857,11 +931,292 @@ describe('scripts/release-github.mjs', function () {
         });
       }
 
+      // HK-30 (63a7ee6): a recorded name other than <name>-<version>.vsix now fails on the name, so the .vsix is left
+      // out instead, to keep this test about a missing file.
       it('HK-16: github-release fails without touching the release when the recorded .vsix is not in the working directory', () => {
-        const run = runGithubRelease({ release: release(true, []), record: { name: 'vscode-history-keeper-9.9.9.vsix', sha256: RECORD.sha256 } });
-        assertFailed(run, 'vscode-history-keeper-9.9.9.vsix');
+        const run = runGithubRelease({ release: release(true, []), localVsix: null });
+        assertFailed(run, VSIX);
         assert.deepEqual(publishes(run), [], `the draft was published: ${JSON.stringify(run.calls)}`);
       });
     });
+
+    // github-release runs the same check as `verify` before any gh call: one .vsix, named <name>-<version>.vsix after
+    // package.json and the version, with the recorded SHA-256.
+    describe('HK-30 (63a7ee6): github-release checks the one recorded .vsix first', () => {
+      it('HK-30 (63a7ee6): github-release fails before any gh call when a second .vsix sits next to the recorded one', () => {
+        const run = runGithubRelease({ release: release(true, []), extraVsix: EXTRA });
+        assertFailed(run);
+        assert.deepEqual(run.calls, [], `gh was called: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-30 (63a7ee6): github-release fails before any gh call when a second .vsix holds the same bytes under another name', () => {
+        const run = runGithubRelease({ release: release(false, [fakeAsset(VSIX, OTHER_BYTES)]), extraVsix: `${VSIX}.copy.vsix` });
+        assertFailed(run);
+        assert.deepEqual(run.calls, [], `gh was called: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-30 (63a7ee6): github-release fails naming release-asset.json before any gh call when the recorded name has another version than <version>', () => {
+        const run = runGithubRelease({ release: release(true, []), vsixName: EXTRA });
+        assertFailed(run, 'release-asset.json');
+        assert.deepEqual(run.calls, [], `gh was called: ${JSON.stringify(run.calls)}`);
+      });
+    });
+
+    // A download can fail for reasons that say nothing about the asset. Only a missing asset, an unfinished upload
+    // (`starter` or `open`) or bytes downloaded and found wrong are a mismatch that an upload with --clobber repairs.
+    // A listed, uploaded asset whose download fails is retried (3 attempts, pauses of 1 s and 2 s), then the run stops
+    // without replacing the asset or publishing.
+    describe('HK-26 (63a7ee6): a failed download is not a mismatch', function () {
+      // A run whose downloads keep failing waits about 3 s between its attempts.
+      this.timeout(30_000);
+
+      /** A published release holding the recorded .vsix, as a finished earlier attempt left it. */
+      const healthyPublished = (): FakeRelease => release(false, [fakeAsset(VSIX, VSIX_BYTES)]);
+
+      it('HK-26 (63a7ee6): github-release on a published release with the right .vsix fails, saying the download failed, when every download fails', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: -1 });
+        assertFailed(run);
+        assert.match(run.stderr, /download/i, `the message does not say the download failed:\n${run.stderr}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release tells the user to re-run when every download fails', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: -1 });
+        assertFailed(run);
+        assert.match(run.stderr, /\bre-?run/i, `the message does not say to re-run:\n${run.stderr}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release tells the user to delete the asset on the release page when every download of a listed asset fails', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: -1 });
+        assertFailed(run);
+        assert.match(run.stderr, /delete the asset/i, `the message does not say to delete the asset:\n${run.stderr}`);
+        assert.match(run.stderr, /was not replaced/i, `the message does not say the asset was not replaced:\n${run.stderr}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release leaves a published release with the right .vsix untouched when every download fails: no upload, no edit, same bytes', () => {
+        const before = healthyPublished();
+        const run = runGithubRelease({ release: before, downloadFailures: -1 });
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(indexesOf(run, 'edit'), [], `gh release edit was called: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(run.state.release, before, 'the release changed');
+      });
+
+      it('HK-26 (63a7ee6): github-release tries the download 3 times before it gives up', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: -1 });
+        assertFailed(run);
+        assert.equal(indexesOf(run, 'download').length, 3, `gh calls: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release leaves a draft with the right uploaded .vsix an untouched draft when every download fails', () => {
+        const before = release(true, [fakeAsset(VSIX, VSIX_BYTES)]);
+        const run = runGithubRelease({ release: before, downloadFailures: -1 });
+        assertFailed(run);
+        assert.match(run.stderr, /download/i, `the message does not say the download failed:\n${run.stderr}`);
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(publishes(run), [], `the draft was published: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(run.state.release, before, 'the release changed');
+      });
+
+      it('HK-26 (63a7ee6): github-release passes without uploading when the first download fails and the second works', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: 1 });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+        assert.ok(indexesOf(run, 'download').length <= 2, `more downloads than needed: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release passes without uploading when the first two downloads fail and the third works', () => {
+        const run = runGithubRelease({ release: healthyPublished(), downloadFailures: 2 });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release publishes a draft with the right .vsix without uploading when the first download fails', () => {
+        const run = runGithubRelease({ release: release(true, [fakeAsset(VSIX, VSIX_BYTES)]), downloadFailures: 1 });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release uploads over a starter asset on a draft without trying to download it first', () => {
+        const run = runGithubRelease({ release: release(true, [fakeAsset(VSIX, TRUNCATED, 'starter')]) });
+        assertPublishedWithVsix(run);
+        const upload = clobberUploads(run)[0];
+        assert.ok(upload !== undefined, `no upload with --clobber: ${JSON.stringify(run.calls)}`);
+        assert.ok(indexesOf(run, 'download').every((at) => at > upload), `the starter asset was downloaded before the upload: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release uploads over an open (unfinished) asset on a draft without trying to download it first', () => {
+        const run = runGithubRelease({ release: release(true, [fakeAsset(VSIX, TRUNCATED, 'open')]) });
+        assertPublishedWithVsix(run);
+        const upload = clobberUploads(run)[0];
+        assert.ok(upload !== undefined, `no upload with --clobber: ${JSON.stringify(run.calls)}`);
+        assert.ok(indexesOf(run, 'download').every((at) => at > upload), `the open asset was downloaded before the upload: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('HK-26 (63a7ee6): github-release passes without uploading when the first download breaks off and leaves a partial file', () => {
+        const run = runGithubRelease({ release: healthyPublished(), partialDownloadFailures: 1 });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(indexesOf(run, 'upload'), [], `gh release upload was called: ${JSON.stringify(run.calls)}`);
+        assert.ok(indexesOf(run, 'download').length <= 2, `more downloads than needed: ${JSON.stringify(run.calls)}`);
+      });
+
+      // A draft without the asset is not downloaded before the upload, so the failing downloads are all after it.
+      it('HK-26 (63a7ee6): github-release stops without publishing when the check download after its upload keeps failing', () => {
+        const run = runGithubRelease({ release: release(true, []), downloadFailures: -1 });
+        assertFailed(run);
+        assert.equal(clobberUploads(run).length, 1, `expected one upload with --clobber: ${JSON.stringify(run.calls)}`);
+        assert.equal(indexesOf(run, 'upload').length, 1, `more than one upload: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(publishes(run), [], `the draft was published: ${JSON.stringify(run.calls)}`);
+        assert.equal(run.state.release?.isDraft, true, 'the release is no longer a draft');
+        assert.match(run.stderr, /uploaded/i, `the message does not say the asset was uploaded:\n${run.stderr}`);
+        assert.match(run.stderr, /couldn't be checked/i, `the message does not say the asset couldn't be checked:\n${run.stderr}`);
+        assert.match(run.stderr, /\bre-?run/i, `the message does not say to re-run:\n${run.stderr}`);
+      });
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+
+  // `verify <version> [<record>]` is the check both the release job and the publish job run on the .vsix they got:
+  // the record names <package.json name>-<version>.vsix, that is the only .vsix in the working directory, and its
+  // SHA-256 is the recorded one. It runs no git and no gh.
+  describe('HK-30 (63a7ee6): verify', () => {
+    interface VerifyScenario {
+      /** The .vsix files in the working directory, by name. Defaults to VSIX holding VSIX_BYTES. */
+      vsixFiles?: Record<string, Buffer>;
+      /** The record, or null for none. Defaults to RECORD. */
+      record?: unknown;
+      /** Where the record is and the path verify gets for it. Defaults to release-asset.json, not passed. */
+      recordPath?: string;
+      /** The name in ./package.json, or null for no package.json. Defaults to vscode-history-keeper. */
+      packageName?: string | null;
+      /** The arguments after `verify`. Defaults to the version, then recordPath when that is set. */
+      args?: string[];
+    }
+
+    interface VerifyRun extends ScriptResult {
+      /** Every git or gh call the script made, as `<program> <args>`. */
+      toolCalls: string[];
+    }
+
+    function runVerify(scenario: VerifyScenario = {}): VerifyRun {
+      return withTempDir('history-keeper-verify-', (root) => {
+        const cwd = path.join(root, 'work');
+        mkdirSync(cwd);
+        for (const [name, bytes] of Object.entries(scenario.vsixFiles ?? { [VSIX]: VSIX_BYTES })) {
+          writeFileSync(path.join(cwd, name), bytes);
+        }
+        const recordPath = scenario.recordPath ?? 'release-asset.json';
+        const record = scenario.record === undefined ? RECORD : scenario.record;
+        if (record !== null) {
+          mkdirSync(path.dirname(path.join(cwd, recordPath)), { recursive: true });
+          writeJson(path.join(cwd, recordPath), record);
+        }
+        const packageName = scenario.packageName === undefined ? 'vscode-history-keeper' : scenario.packageName;
+        if (packageName !== null) {
+          writeJson(path.join(cwd, 'package.json'), { name: packageName, displayName: 'History Keeper', version: VERSION });
+        }
+        // git and gh first on PATH that only log and fail, so any call shows up and reaches nothing real.
+        const log = path.join(root, 'tool-calls.log');
+        writeFileSync(log, '');
+        const bin = path.join(root, 'bin');
+        mkdirSync(bin);
+        for (const tool of ['git', 'gh']) {
+          writeFileSync(path.join(bin, tool), `#!/bin/sh\nprintf '%s\\n' "${tool} $*" >> ${shQuote(log)}\nexit 1\n`, { mode: 0o755 });
+        }
+        const env = { ...cleanEnvironment(), PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}` };
+        const args = scenario.args ?? (scenario.recordPath === undefined ? [VERSION] : [VERSION, scenario.recordPath]);
+        const result = runScript(cwd, ['verify', ...args], env);
+        return { ...result, toolCalls: logLines(log) };
+      });
+    }
+
+    it('HK-30 (63a7ee6): verify passes when the one .vsix here is <name>-<version>.vsix with the recorded SHA-256', () => {
+      assertPassed(runVerify());
+    });
+
+    it('HK-30 (63a7ee6): verify prints one short line when it passes', () => {
+      const run = runVerify();
+      assertPassed(run);
+      const lines = run.stdout.split('\n').filter((line) => line.trim() !== '');
+      assert.equal(lines.length, 1, `stdout:\n${run.stdout}`);
+    });
+
+    it('HK-30 (63a7ee6): verify runs neither git nor gh', () => {
+      const run = runVerify();
+      assertPassed(run);
+      assert.deepEqual(run.toolCalls, []);
+    });
+
+    it('HK-30 (63a7ee6): verify reads the record from the path given as its second argument', () => {
+      assertPassed(runVerify({ recordPath: path.join('release-files', 'release-asset.json') }));
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the record file when the record at the given path is missing', () => {
+      const recordPath = path.join('release-files', 'release-asset.json');
+      assertFailed(runVerify({ recordPath, record: null }), recordPath);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming release-asset.json when the default record is missing', () => {
+      assertFailed(runVerify({ record: null }), 'release-asset.json');
+    });
+
+    it('HK-30 (63a7ee6): verify without a version fails with a usage message', () => {
+      const run = runVerify({ args: [] });
+      assertFailed(run);
+      assert.match(run.stderr, /usage: verify\b/i);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the second .vsix, or saying how many there are, when the folder holds two', () => {
+      const run = runVerify({ vsixFiles: { [VSIX]: VSIX_BYTES, [EXTRA]: OTHER_BYTES } });
+      assertFailed(run);
+      assert.ok(run.stderr.includes(EXTRA) || /\b(2|two)\b/i.test(run.stderr), `the message names neither ${EXTRA} nor the count:\n${run.stderr}`);
+    });
+
+    it('HK-30 (63a7ee6): verify fails when a second .vsix holds the same bytes under another name', () => {
+      const copy = 'history keeper copy ✓.vsix';
+      const run = runVerify({ vsixFiles: { [VSIX]: VSIX_BYTES, [copy]: VSIX_BYTES } });
+      assertFailed(run);
+      assert.ok(run.stderr.includes(copy) || /\b(2|two)\b/i.test(run.stderr), `the message names neither ${copy} nor the count:\n${run.stderr}`);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming release-asset.json when the recorded name has another version than <version>', () => {
+      const run = runVerify({ vsixFiles: { [EXTRA]: VSIX_BYTES }, record: { name: EXTRA, sha256: RECORD.sha256 } });
+      assertFailed(run, 'release-asset.json');
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming release-asset.json when the recorded name has another package name than package.json', () => {
+      assertFailed(runVerify({ packageName: 'another-extension' }), 'release-asset.json');
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the version it was given when the record is for another version', () => {
+      const run = runVerify({ args: ['0.4.1'] });
+      assertFailed(run, 'release-asset.json');
+      assert.ok(run.stderr.includes('0.4.1'), `the message does not name version 0.4.1:\n${run.stderr}`);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming package.json when there is none', () => {
+      assertFailed(runVerify({ packageName: null }), 'package.json');
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the .vsix when its SHA-256 is not the recorded one', () => {
+      assertFailed(runVerify({ vsixFiles: { [VSIX]: TRUNCATED } }), VSIX);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the recorded .vsix when the one .vsix here has another name', () => {
+      assertFailed(runVerify({ vsixFiles: { 'other.vsix': VSIX_BYTES } }), VSIX);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming the recorded .vsix when there is no .vsix', () => {
+      assertFailed(runVerify({ vsixFiles: {} }), VSIX);
+    });
+
+    it('HK-30 (63a7ee6): verify fails naming release-asset.json when the record has no sha256', () => {
+      assertFailed(runVerify({ record: { name: VSIX } }), 'release-asset.json');
+    });
+
+    for (const [name, what] of BAD_RECORD_NAMES) {
+      it(`HK-30 (63a7ee6): verify fails naming release-asset.json when the recorded name ${what}`, () => {
+        assertFailed(runVerify({ vsixFiles: { [name]: VSIX_BYTES }, record: { name, sha256: RECORD.sha256 } }), 'release-asset.json');
+      });
+    }
   });
 });
