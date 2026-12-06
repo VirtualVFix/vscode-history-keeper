@@ -1851,14 +1851,80 @@ describe('ci.yml', () => {
       assert.ok(versions.has('1.81.0'), `versions: ${[...versions].join(', ')}`);
     });
 
-    it('HK-27: neither integration run may continue on error', () => {
-      for (const run of requiredRuns()) {
-        for (const [where, entry] of [
-          ['job', run.job.fields.get('continue-on-error')],
-          ['step', run.step.fields.get('continue-on-error')],
-        ] as const) {
-          const value = scalar(entry);
-          assert.ok(value === '' || value === 'false', `${run.version} run: ${where} continue-on-error: ${value}`);
+    /** A run's job-level and step-level `continue-on-error`, with its matrix row filled in. */
+    function continueOnError(run: IntegrationRun): { job: string; step: string } {
+      return {
+        job: withMatrix(scalar(run.job.fields.get('continue-on-error')), run.row),
+        step: withMatrix(scalar(run.step.fields.get('continue-on-error')), run.row),
+      };
+    }
+
+    /**
+     * Whether a step with this `if:` runs in the given matrix row, after earlier steps passed or one failed. Knows
+     * `failure()`, `success()`, `always()`, `matrix.<key>`, `true`, `false`, `!` and `&&`; anything else fails the test.
+     */
+    function stepRuns(condition: string, row: ReadonlyMap<string, string>, failed: boolean): boolean {
+      const expression = (condition.trim().replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim() || 'success()')
+        .replace(/\bfailure\(\)/g, String(failed))
+        .replace(/\bsuccess\(\)/g, String(!failed))
+        .replace(/\balways\(\)/g, 'true')
+        .replace(/\bmatrix\.([\w-]+)/g, (_whole, key: string) => row.get(key) ?? 'false');
+      const terms = expression.split('&&').map((t) => t.trim());
+      return terms.every((term) => {
+        const negated = term.startsWith('!');
+        const value = negated ? term.slice(1).trim() : term;
+        assert.ok(value === 'true' || value === 'false', `unsupported if: expression ${condition} (term ${term})`);
+        return (value === 'true') !== negated;
+      });
+    }
+
+    /** The steps after the run's own step in its job that print a `::warning` when that step failed. */
+    function warningsOnFailure(run: IntegrationRun): string[] {
+      const env = (step: Step) => new Map([...run.job.env, ...step.env].map(([k, v]) => [k, withMatrix(v, run.row)] as const));
+      return run.job.steps
+        .filter((step) => step.index > run.step.index && stepRuns(scalar(step.fields.get('if')), run.row, true))
+        .map((step) => withEnv(withMatrix(step.run, run.row), env(step)))
+        .filter((text) => text.includes('::warning'));
+    }
+
+    it('HK-27: the stable integration run never continues on error, at job or step level', () => {
+      const stable = requiredRuns().find((r) => r.version === 'stable');
+      assert.ok(stable);
+      const { job: atJob, step: atStep } = continueOnError(stable);
+      assert.ok(atJob === '' || atJob === 'false', `stable run: job continue-on-error: ${atJob}`);
+      assert.ok(atStep === '' || atStep === 'false', `stable run: step continue-on-error: ${atStep}`);
+    });
+
+    it('HK-27: only the 1.81.0 integration run continues on error, set at job level from a matrix field', () => {
+      for (const run of integrationRuns()) {
+        const raw = scalar(run.job.fields.get('continue-on-error'));
+        const { job: atJob, step: atStep } = continueOnError(run);
+        assert.ok(atStep === '' || atStep === 'false', `${run.version} run: step continue-on-error: ${atStep}`);
+        assert.equal(atJob === 'true', run.version === '1.81.0', `${run.version} run: job continue-on-error: ${atJob || 'not set'}`);
+        if (run.version === '1.81.0') {
+          assert.ok(run.fromMatrix && usesMatrix(raw), `1.81.0 run: continue-on-error must come from the matrix row, got ${raw}`);
+        }
+      }
+    });
+
+    it('HK-27: a failed 1.81.0 run leaves a warning that names its job and points at the local 1.81.0 run', () => {
+      const old = requiredRuns().find((r) => r.version === '1.81.0');
+      assert.ok(old);
+      const warnings = warningsOnFailure(old);
+      assert.ok(warnings.length > 0, 'no step after the 1.81.0 integration step prints a ::warning when it failed');
+      const named = warnings.filter((w) => w.includes('integration (1.81.0)') && w.includes('npm run test:integration -- --code-version 1.81.0'));
+      assert.ok(named.length > 0, `the warning must name integration (1.81.0) and the local command: ${warnings.join('\n')}`);
+    });
+
+    it('HK-27: the warning step stays quiet when the 1.81.0 run passed, and never runs for stable', () => {
+      const runs = requiredRuns();
+      for (const run of runs) {
+        for (const step of run.job.steps.filter((s) => s.index > run.step.index && s.run.includes('::warning'))) {
+          const condition = scalar(step.fields.get('if'));
+          assert.equal(stepRuns(condition, run.row, false), false, `${run.version} run: warning step ${step.index} runs after a pass`);
+          if (run.version === 'stable') {
+            assert.equal(stepRuns(condition, run.row, true), false, `stable run: warning step ${step.index} runs after a failure`);
+          }
         }
       }
     });
@@ -1909,8 +1975,14 @@ describe('ci.yml', () => {
 
       it('HK-30: ci.yml runs the integration tests only through ci-integration.mjs, never with a bare npm run test:integration', () => {
         assert.ok(integrationRuns().length > 0, 'no step in ci.yml runs node scripts/ci-integration.mjs');
+        const command = /npm run test:integration\b/;
+        // A quoted command is only text, like the local command a warning gives, unless a shell or eval runs it.
+        const runs = (line: string): boolean => {
+          const unquoted = line.replace(/"[^"]*"|'[^']*'/g, '""');
+          return command.test(unquoted) || (command.test(line) && /\b(sh|bash|zsh|eval|exec|xargs)\b/.test(unquoted));
+        };
         for (const { job: j, step } of allSteps(ci())) {
-          const bare = logicalLines(step.run).filter((line) => !line.trimStart().startsWith('#') && /npm run test:integration\b/.test(line));
+          const bare = logicalLines(step.run).filter((line) => !line.trimStart().startsWith('#') && runs(line));
           assert.deepEqual(bare, [], `${j.name} step ${step.index} runs the integration tests without the time limit`);
         }
       });
