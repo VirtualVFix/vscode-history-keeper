@@ -31,6 +31,17 @@ interface DiskSnapshot {
 interface SavedRevision {
   readonly content: Uint8Array;
   readonly time: number;
+  /** The file's modification time (ms) and size from the stat before the read. */
+  readonly mtime: number;
+  readonly size: number;
+  /** Whether a stat after the read gave the same modification time and size: the file didn't change during the read. */
+  readonly stable: boolean;
+}
+
+/** A save event of a path that is not kept yet: its number and its read of the file. */
+interface PendingRevision {
+  readonly sequence: number;
+  readonly revision: Promise<SavedRevision | undefined>;
 }
 
 /** Listens to saves of `file:` documents and keeps their history. Never rejects a save. */
@@ -41,6 +52,10 @@ export class SaveHooks implements Disposable {
   private readonly hasVersions = new Set<string>();
   /** Paths whose saves aren't recorded, counted in case a restore overlaps another. */
   private readonly unrecorded = new Map<string, number>();
+  /** Counts save events as they arrive, so a job can tell which saves of its path came later. */
+  private saveCount = 0;
+  /** The save events of each path whose version isn't settled yet, in the order they came. */
+  private readonly pendingRevisions = new Map<string, PendingRevision[]>();
   private readonly subscriptions: Disposable[];
 
   constructor(private readonly deps: SaveHooksDeps) {
@@ -130,12 +145,54 @@ export class SaveHooks implements Disposable {
       return;
     }
     this.deps.expectedWrites.expect(path, Date.now());
+    // The number is taken here, in the event, before any await: it orders the saves of a path as they happened.
+    this.saveCount += 1;
+    const sequence = this.saveCount;
     const revision = this.deps.track(this.readSavedRevision(path));
+    const pending = this.pendingRevisions.get(path) ?? [];
+    pending.push({ sequence, revision });
+    this.pendingRevisions.set(path, pending);
     void this.deps.track(
       this.enqueue(path, 'keep a version', async () => {
-        await this.keepVersion(path, await revision);
+        try {
+          await this.keepVersion(path, await revision, sequence);
+        } finally {
+          this.settle(path, sequence);
+        }
       }),
     );
+  }
+
+  /** The unsettled save events of `path` that came after the one numbered `sequence`. */
+  private savesAfter(path: string, sequence: number): PendingRevision[] {
+    return (this.pendingRevisions.get(path) ?? []).filter((pending) => pending.sequence > sequence);
+  }
+
+  /** Forgets the save events of `path` up to `sequence`: their versions are settled. */
+  private settle(path: string, sequence: number): void {
+    const rest = this.savesAfter(path, sequence);
+    if (rest.length > 0) {
+      this.pendingRevisions.set(path, rest);
+    } else {
+      this.pendingRevisions.delete(path);
+    }
+  }
+
+  /**
+   * Whether the bytes of `revision` are the bytes of its own save. Not when the file changed during the read, and not
+   * when a later save of the path was already on disk before the read: that save's own read shows the same stat.
+   */
+  private async ownsItsBytes(path: string, sequence: number, revision: SavedRevision): Promise<boolean> {
+    if (!revision.stable) {
+      return false;
+    }
+    for (const pending of this.savesAfter(path, sequence)) {
+      const laterRevision = await pending.revision;
+      if (laterRevision !== undefined && laterRevision.mtime === revision.mtime && laterRevision.size === revision.size) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -157,7 +214,11 @@ export class SaveHooks implements Disposable {
         this.deps.log.info(`${path} is bigger than the size limit, so no version was kept.`);
         return undefined;
       }
-      return { content: await readBytes(path), time };
+      const content = await readBytes(path);
+      // A second stat shows whether a later write landed between the first stat and the end of the read.
+      const after = await statPath(path);
+      const stable = after !== undefined && after.mtime === stat.mtime && after.size === stat.size;
+      return { content, time, mtime: stat.mtime, size: stat.size, stable };
     } catch (error) {
       this.deps.log.error(`Couldn't read ${path} after the save: ${errorText(error)}`);
       return undefined;
@@ -243,9 +304,19 @@ export class SaveHooks implements Disposable {
   }
 
   /** After VS Code wrote: keeps the saved file as a version. */
-  private async keepVersion(path: string, revision: SavedRevision | undefined): Promise<void> {
+  private async keepVersion(path: string, revision: SavedRevision | undefined, sequence: number): Promise<void> {
     const { store, log } = this.deps;
     if (revision === undefined || !this.wants(path, readSettings())) {
+      return;
+    }
+    // Bytes of a later save under this save's time would be a version that never was on disk, so it is dropped.
+    if (!(await this.ownsItsBytes(path, sequence, revision))) {
+      // Without a later save pending, the file was changed by something else while it was read.
+      if (this.savesAfter(path, sequence).length > 0) {
+        log.info(`Kept no version for an earlier save of ${path}: a later save changed the file before its bytes were read.`);
+      } else {
+        log.info(`Kept no version for a save of ${path}: the file changed again before its bytes were read.`);
+      }
       return;
     }
     const outcome = await store.saveVersion(path, { kind: 'save', content: revision.content, time: revision.time });

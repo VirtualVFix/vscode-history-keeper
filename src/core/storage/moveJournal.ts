@@ -24,10 +24,22 @@ export interface MoveJournal {
   /** The ids of the roots that already sit at `next`: project roots and `EXTERNAL_ID`. */
   readonly done: readonly string[];
   /**
+   * The ids of the roots whose move began and is not done. The journal says so before the root's first entry moves, so a
+   * move that stops inside a root leaves its history in two places that are both known: `placeOf` and `next`. A journal
+   * written before this field existed has none.
+   */
+  readonly started: readonly string[];
+  /**
    * Roots that sit at neither place, by id. A move that goes to a third folder while another is pending starts from
    * roots in two places, and these are the ones that are not at `previous`.
    */
   readonly elsewhere: Readonly<Record<string, StorageTarget>>;
+  /**
+   * Places besides `placeOf` and `next` where a root that is not done still holds history, by id. A move to a third
+   * folder starts from a root that a stopped move left in two places: the one it sat at and the old `next`. Reads cover
+   * these places until the root is done. A journal written before this field existed has none.
+   */
+  readonly leftover: Readonly<Record<string, readonly StorageTarget[]>>;
 }
 
 /** The id of the root of `project`, or of `_external` for `undefined`. */
@@ -40,10 +52,35 @@ export function placeOf(journal: MoveJournal, id: string): StorageTarget {
   return journal.done.includes(id) ? journal.next : (journal.elsewhere[id] ?? journal.previous);
 }
 
-/** `journal` with the root `id` moved to `next`: listed in `done`, and no longer in `elsewhere`. */
+/** `journal` with the root `id` moved to `next`: listed in `done`, no longer in `started`, `elsewhere` or `leftover`. */
 export function markDone(journal: MoveJournal, id: string): MoveJournal {
-  const elsewhere = Object.fromEntries(Object.entries(journal.elsewhere).filter(([other]) => other !== id));
-  return { ...journal, done: [...journal.done, id], elsewhere };
+  return {
+    ...journal,
+    done: [...journal.done, id],
+    started: journal.started.filter((other) => other !== id),
+    elsewhere: withoutKey(journal.elsewhere, id),
+    leftover: withoutKey(journal.leftover, id),
+  };
+}
+
+function withoutKey<T>(record: Readonly<Record<string, T>>, key: string): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([other]) => other !== key));
+}
+
+/** `journal` with the move of the root `id` begun: listed in `started` once. */
+export function markStarted(journal: MoveJournal, id: string): MoveJournal {
+  return journal.started.includes(id) ? journal : { ...journal, started: [...journal.started, id] };
+}
+
+/**
+ * The places besides `placeOf` where the root `id` may hold history: `next` once its move has begun, then the `leftover`
+ * places. Empty without a journal and for a root that is done or not touched yet.
+ */
+export function extraPlaces(journal: MoveJournal | undefined, id: string): readonly StorageTarget[] {
+  if (journal === undefined) {
+    return [];
+  }
+  return [...(journal.started.includes(id) ? [journal.next] : []), ...(journal.leftover[id] ?? [])];
 }
 
 /** Whether two targets are the same place. */
@@ -59,7 +96,9 @@ export function parseJournal(value: unknown, path: PlatformPath): MoveJournal | 
   const previous = parseTarget(value['previous'], path);
   const next = parseTarget(value['next'], path);
   const done = value['done'];
-  if (previous === undefined || next === undefined || !Array.isArray(done) || !done.every((id): id is string => typeof id === 'string')) {
+  // A journal written before `started` existed has none.
+  const started = value['started'] ?? [];
+  if (previous === undefined || next === undefined || !isStringArray(done) || !isStringArray(started)) {
     return undefined;
   }
   const elsewhere: Record<string, StorageTarget> = {};
@@ -71,7 +110,23 @@ export function parseJournal(value: unknown, path: PlatformPath): MoveJournal | 
     }
     elsewhere[id] = target;
   }
-  return { previous, next, done, elsewhere };
+  const leftover: Record<string, StorageTarget[]> = {};
+  const leftList = value['leftover'];
+  for (const [id, places] of isRecord(leftList) ? Object.entries(leftList) : []) {
+    if (!Array.isArray(places)) {
+      return undefined;
+    }
+    const targets = places.map((place: unknown) => parseTarget(place, path));
+    if (!targets.every((target): target is StorageTarget => target !== undefined)) {
+      return undefined;
+    }
+    leftover[id] = targets;
+  }
+  return { previous, next, done, started, elsewhere, leftover };
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
 function parseTarget(value: unknown, path: PlatformPath): StorageTarget | undefined {

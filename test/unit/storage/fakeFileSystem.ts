@@ -52,6 +52,12 @@ interface Failure {
   readonly match: (call: FsCall) => boolean;
 }
 
+/** A write that stops part way, used once. */
+interface PartialWrite {
+  readonly match: (filePath: string, data: Uint8Array) => boolean;
+  readonly before: (() => void) | undefined;
+}
+
 /** An outside change that runs once, right before the first call it matches. */
 interface Interleave {
   readonly ops: readonly FsOperation[];
@@ -94,6 +100,7 @@ export class FakeFileSystem implements HistoryFileSystem {
   private readonly folders = new Map<string, string>([['/', '/']]);
   private readonly failures: Failure[] = [];
   private readonly interleaves: Interleave[] = [];
+  private readonly partialWrites: PartialWrite[] = [];
   /** Matchers for renames that delete their target, then fail. Each is used once. */
   private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
   /** Symbolic links to folders, keyed by `fold(link)`. */
@@ -209,6 +216,15 @@ export class FakeFileSystem implements HistoryFileSystem {
   }
 
   /**
+   * Makes the next `writeFile` that `match` accepts, by path and bytes, stop part way, as a write to a full or lost disk
+   * does: `before` runs first (an outside change, like `onNext`), then the first half of the bytes lands at the path and
+   * the call rejects. Those bytes stay. Matching by bytes finds a payload whatever name the code writes it under.
+   */
+  failWritePartWay(match: (filePath: string, data: Uint8Array) => boolean, before?: () => void): void {
+    this.partialWrites.push({ match, before });
+  }
+
+  /**
    * Runs `action` once, right before the next call of one of `ops` that `match` accepts does its work: the call is
    * logged, then `action` changes the disk, then the call runs on the changed disk. For races with another window or
    * program, like a file written into a folder between the check that it is empty and its deletion. `action` should
@@ -240,12 +256,19 @@ export class FakeFileSystem implements HistoryFileSystem {
 
   async writeFile(filePath: string, data: Uint8Array): Promise<void> {
     this.log({ op: 'writeFile', path: filePath });
+    const partialIndex = this.partialWrites.findIndex((entry) => entry.match(filePath, data));
+    const [partial] = partialIndex >= 0 ? this.partialWrites.splice(partialIndex, 1) : [];
+    partial?.before?.();
     if (this.isFolder(filePath)) {
       throw new Error(`EISDIR: is a folder: ${filePath}`);
     }
     this.addFolder(path.posix.dirname(filePath));
     const existing = this.files.get(this.key(filePath));
-    this.files.set(this.key(filePath), { data: new Uint8Array(data), mtime: this.tick(), name: existing?.name ?? this.real(filePath) });
+    const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
+    this.files.set(this.key(filePath), { data: written, mtime: this.tick(), name: existing?.name ?? this.real(filePath) });
+    if (partial !== undefined) {
+      throw new Error(`EIO: injected write failure part way: ${filePath}`);
+    }
   }
 
   async rename(fromPath: string, toPath: string, overwrite = true): Promise<void> {
@@ -519,6 +542,11 @@ export class RecordingLog implements Log {
   readonly infos: string[] = [];
   readonly warnings: string[] = [];
   readonly errors: string[] = [];
+  readonly debugs: string[] = [];
+
+  debug(message: string): void {
+    this.debugs.push(message);
+  }
 
   info(message: string): void {
     this.infos.push(message);

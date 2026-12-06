@@ -22,12 +22,19 @@ All notable changes to History Keeper are listed here, newest first.
 - Fixed the agents guide's deleted-file example replacing a file that appears after its check.
 - Fixed the description of `historyKeeper.daysLimit`, in the settings, the README and the agents guide. `0` turns off deletion by age only, and `maxVersionsPerFile` still deletes the oldest versions beyond its count.
 - Fixed a saved version holding what was on disk when the queue got to it. A version now keeps the bytes as they were when the file was saved, and the time of the save.
+- Fixed a save whose bytes a later save replaced before they were read: the later bytes are no longer kept under the earlier time. The Output channel notes that no version was kept for the earlier save.
 - Fixed storage following links out of a storage folder. A link inside a storage root that leads elsewhere is refused and logged, and delete, purge and retention remove one file at a time, never a folder with something in it.
+- Fixed storage following links that can't be resolved. A link to nothing, a link loop or a lookup that is denied inside a storage folder is refused and logged too, and nothing is read, written or deleted there.
+- Fixed a folder that appears where a version is being saved being deleted. The folder stays, and that save fails.
 - Changed how a storage move (`historyKeeper.storage.mode` or `historyKeeper.storage.folder`) treats a clash. Identical versions merge. An entry that clashes with a different one stays in place and is named in the Output channel, and a message says how many stayed.
 - Fixed a storage move that stops part way losing track of itself. It is kept, and the next window asks "Finish moving the history?" to resume it.
+- Fixed an interrupted storage move hiding versions. Every version stays findable while the move waits, before and after a reload. A move whose progress can't be written down doesn't start that step, and the error says so.
+- Fixed a version and its label that arrive during a storage move being deleted or relabeled. They stay as they are, and the entry that clashed stays at the old place.
+- Fixed a storage move to another disk that stops part way leaving a partial file. Nothing partial is left, and the retry finishes with the version's note and kind.
 - Fixed Relocate Project... dropping clashing entries. They stay in the old folder, the message says how many, and the command can be run again. It lists only storage folders whose name matches their `project.json`.
 - Fixed a storage root with a folder named `project.json`: the folder is left alone and warned about once, and `project.json` files are never merged into one another.
 - Fixed changes made outside VS Code. A version is kept about 3 seconds after the last change, once no burst has started, so a burst that shows itself late no longer leaves versions. Edits 2 seconds apart both get a version.
+- Fixed a burst of changes on disk whose notices arrive late or bunched together: it is now recognised by the files' own change times too, so its files get no versions.
 - Fixed the size limit being checked after the file was read. It is checked first, for saves and for changes made outside VS Code.
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
 

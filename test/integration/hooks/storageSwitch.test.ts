@@ -275,7 +275,7 @@ describe('storage switch with a move that stopped part way (M3, M4, L5)', () => 
         errors.push(message);
       },
     };
-    const log: Log = { info: () => undefined, warn: () => undefined, error: () => undefined };
+    const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const storageSwitch = new StorageSwitch({
       store: standIn as unknown as HistoryStore,
       ui,

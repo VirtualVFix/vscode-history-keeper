@@ -58,7 +58,8 @@ export interface HistoryFileSystem {
   createDirectory(path: string): Promise<void>;
   /**
    * The path with every symbolic link in it resolved. For a path that doesn't exist yet, its nearest existing parent is
-   * resolved and the rest kept. The path itself when nothing can be resolved.
+   * resolved and the rest kept. The path itself when every part of it is missing. Rejects with an `UnresolvedPathError`
+   * (see `realPath.ts`) when a part exists but can't be resolved: a link loop, a dangling link, a denied lookup.
    */
   realPath(path: string): Promise<string>;
 }

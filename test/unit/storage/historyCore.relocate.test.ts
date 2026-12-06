@@ -5,7 +5,7 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { folderRootName } from '../../../src/core/storage/layout';
 import type { ProjectInfo } from '../../../src/model';
-import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, harness, plain, sidecarText, type Harness } from './helpers';
+import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, harness, isStagedCopyOf, plain, sidecarText, type Harness } from './helpers';
 
 const T1 = '20261201090000';
 const T2 = '20261202090000';
@@ -89,7 +89,7 @@ describe('HistoryCore.relocate: a new root whose rename fails and whose entry by
     h.fs.failNext('rename', (call) => call.path === OLD_ROOT);
     h.fs.failNext('rename', (call) => call.path === `${OLD_ROOT}/src`);
     h.fs.failNext('rename', (call) => call.path === `${OLD_ROOT}/src/main_${T1}.ts`);
-    h.fs.failNext('writeFile', (call) => call.path === `${ALPHA_ROOT}/src/main_${T1}.ts`);
+    h.fs.failNext('writeFile', isStagedCopyOf(`${ALPHA_ROOT}/src/main_${T1}.ts`));
   }
 
   it("HK-13 keeps the old root's project.json when a fallback move stops after the root rename failed", async () => {

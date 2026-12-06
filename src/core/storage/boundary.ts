@@ -16,11 +16,11 @@ export interface BoundaryDeps {
   roots(): readonly string[];
 }
 
-/** A path that leaves its root: the folder or file that does it, where it really is, and the root it left. */
+/** A path that can't be used: the folder or file at fault, the root it is in, and where it really is (undefined when it can't be resolved). */
 interface Refusal {
   readonly path: string;
-  readonly real: string;
   readonly root: string;
+  readonly real: string | undefined;
 }
 
 type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
@@ -130,7 +130,13 @@ export class BoundaryFileSystem implements HistoryFileSystem {
     const refusal = await this.folderRefusal(followLeaf && !this.plainFiles.has(path) ? path : this.deps.path.dirname(path), root);
     if (refusal !== undefined && !this.warned.has(refusal.path)) {
       this.warned.add(refusal.path);
-      this.deps.log.warn(`Refused to ${action} ${refusal.path}: it resolves to ${refusal.real}, outside the storage root ${refusal.root}.`);
+      // The messages are literals here, not built by `refusalText`, so the README's Output channel table can be checked
+      // against them.
+      if (refusal.real === undefined) {
+        this.deps.log.warn(`Refused to ${action} ${refusal.path}: it can't be resolved, so it isn't known where it leads.`);
+      } else {
+        this.deps.log.warn(`Refused to ${action} ${refusal.path}: it resolves to ${refusal.real}, outside the storage root ${refusal.root}.`);
+      }
     }
     return refusal;
   }
@@ -174,8 +180,21 @@ export class BoundaryFileSystem implements HistoryFileSystem {
     if (above !== undefined) {
       return above;
     }
-    const real = await this.deps.fs.realPath(target);
-    return isInside(real, await this.realRoot(root), this.deps.path) ? undefined : { path: target, real, root };
+    let real: string;
+    try {
+      real = await this.deps.fs.realPath(target);
+    } catch {
+      // Something is at the path but where it leads is unknown (a dangling link, a loop), so a write could land anywhere.
+      return { path: target, root, real: undefined };
+    }
+    let realRoot: string;
+    try {
+      realRoot = await this.realRoot(root);
+    } catch {
+      // A root that can't be resolved (a `.history` that is a dangling link) has no boundary to check against.
+      return { path: root, root, real: undefined };
+    }
+    return isInside(real, realRoot, this.deps.path) ? undefined : { path: target, root, real };
   }
 
   /** The real path of a root, resolved once per operation. A root that doesn't exist yet resolves through its parent. */
@@ -191,5 +210,8 @@ export class BoundaryFileSystem implements HistoryFileSystem {
 
 /** The error a refused write, read or move throws. The same words as the warning `refusal` logs. */
 function refusalText(action: Action, refusal: Refusal): string {
+  if (refusal.real === undefined) {
+    return `Refused to ${action} ${refusal.path}: it can't be resolved, so it isn't known where it leads.`;
+  }
   return `Refused to ${action} ${refusal.path}: it resolves to ${refusal.real}, outside the storage root ${refusal.root}.`;
 }

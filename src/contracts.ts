@@ -5,6 +5,8 @@ import type { FileHistory, FileLocation, ProjectInfo, StorageMode, Version, Vers
 
 /** Where sections write warnings: the "History Keeper" output channel. A `LogOutputChannel` fits. */
 export interface Log {
+  /** Detail for diagnosing timing and ordering: shown in the channel at debug level, not a user-facing message. */
+  debug(message: string): void;
   info(message: string): void;
   warn(message: string): void;
   error(message: string): void;

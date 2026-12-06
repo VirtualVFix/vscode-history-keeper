@@ -10,57 +10,182 @@ export interface BurstOptions {
 /** More than 20 files within 3 s. */
 export const DEFAULT_BURST: BurstOptions = { limit: 20, windowMs: 3000 };
 
+/** The two times of a change on disk, in ms. */
+export interface ChangeTimes {
+  /** When the file changed: its modification time, or the arrival when the disk gave none or one in the future. */
+  readonly changed: number;
+  /** When the event for the change reached us. */
+  readonly arrived: number;
+}
+
+/** What is known of a burst: the span of its changes on each clock, and when it last got a change. */
+interface Burst {
+  changedMin: number;
+  changedMax: number;
+  arrivedMin: number;
+  arrivedMax: number;
+  lastArrival: number;
+}
+
+/** A path with the times of its latest change. */
+type Entry = readonly [path: string, times: ChangeTimes];
+
 /**
- * Counts distinct paths changed within a sliding window. Once more than `limit` paths changed within `windowMs`, a
- * burst runs until `windowMs` passes without any change.
+ * Counts distinct paths changed within a sliding window, once by when the files changed (events can come late and out
+ * of order) and once by when the events arrived (an archive keeps old modification times). More than `limit` paths
+ * within `windowMs` on either clock start a burst. A burst keeps going while new changes fall within `windowMs` of its
+ * last one on the same clock.
  */
 export class BurstDetector {
-  /** Last change time per path, oldest first: a path that changes again moves to the end. */
-  private readonly recent = new Map<string, number>();
-  private bursting = false;
-  private lastChange = Number.NEGATIVE_INFINITY;
-  private lastStart = Number.NEGATIVE_INFINITY;
+  /** The latest change of each path that isn't part of a burst. Dropped when older than a couple of windows. */
+  private readonly recent = new Map<string, ChangeTimes>();
+  private bursts: Burst[] = [];
+  private newestChanged = Number.NEGATIVE_INFINITY;
+  private newestArrived = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly options: BurstOptions = DEFAULT_BURST) {}
 
-  /** Records a change of `path` at `now` (ms). True only for the change that starts a burst. */
-  record(path: string, now: number): boolean {
-    if (this.inBurst(now)) {
-      this.lastChange = now;
+  /**
+   * Records a change of `path`. True only for the change that starts a burst. `arrived` is when the event came, `changed`
+   * when the file changed; both are ms, and `arrived` is `changed` when omitted.
+   */
+  record(path: string, changed: number, arrived: number = changed): boolean {
+    const times: ChangeTimes = { changed, arrived };
+    this.newestChanged = Math.max(this.newestChanged, changed);
+    this.newestArrived = Math.max(this.newestArrived, arrived);
+    this.prune();
+    if (this.join(times)) {
+      // Paths are not tracked during a burst, so a huge install does not grow the map.
+      this.recent.delete(path);
       return false;
     }
-    this.bursting = false;
-    this.lastChange = now;
-
-    this.recent.delete(path);
-    this.recent.set(path, now);
-    for (const [oldPath, time] of this.recent) {
-      if (now - time <= this.options.windowMs) {
-        break;
-      }
-      this.recent.delete(oldPath);
-    }
-
-    if (this.recent.size <= this.options.limit) {
+    this.recent.set(path, times);
+    const members = this.denseWindow('changed', times) ?? this.denseWindow('arrived', times);
+    if (members === undefined) {
       return false;
     }
-    // Paths are not tracked during a burst, so a huge install does not grow the map.
-    this.recent.clear();
-    this.bursting = true;
-    this.lastStart = now;
+    for (const [memberPath] of members) {
+      this.recent.delete(memberPath);
+    }
+    this.bursts.push(burstOf(members, arrived));
     return true;
   }
 
-  /**
-   * Whether a burst started at or after `time`. Stays true once the burst ended. A file that was quiet before a rolling
-   * burst showed itself asks this with its last change time, so it can tell its change belonged to the burst.
-   */
-  startedSince(time: number): boolean {
-    return this.lastStart >= time;
+  /** Whether a burst runs at `now`: it got a change less than a window ago. */
+  inBurst(now: number): boolean {
+    return this.bursts.some((burst) => now - burst.lastArrival < this.options.windowMs);
   }
 
-  /** Whether a burst runs at `now`. */
-  inBurst(now: number): boolean {
-    return this.bursting && now - this.lastChange < this.options.windowMs;
+  /**
+   * Whether a burst includes a change made and reported at `times`: on either clock it falls inside the burst, or within
+   * a window before it. Stays true once the burst ended. A file that was quiet before a rolling burst showed itself, or
+   * whose event came late, asks this to tell its change belonged to the burst.
+   */
+  covers(times: ChangeTimes): boolean {
+    const { windowMs } = this.options;
+    return this.bursts.some(
+      (burst) =>
+        (times.changed >= burst.changedMin - windowMs && times.changed <= burst.changedMax) ||
+        (times.arrived >= burst.arrivedMin - windowMs && times.arrived <= burst.arrivedMax),
+    );
   }
+
+  /**
+   * The time (ms) before which a capture of a change at `times` must not be kept: a window after the later of its
+   * two times, and a window after the arrival of every change the detector saw whose change time lies within a window of
+   * this one's. A burst can still show itself through such a change, so the capture asks again when its deadline passes.
+   */
+  holdUntil(times: ChangeTimes): number {
+    const { windowMs } = this.options;
+    let until = Math.max(times.changed, times.arrived) + windowMs;
+    for (const seen of this.recent.values()) {
+      if (Math.abs(seen.changed - times.changed) <= windowMs) {
+        until = Math.max(until, seen.arrived + windowMs);
+      }
+    }
+    return until;
+  }
+
+  /** Adds the change to every burst it belongs to, by arrival or by change time. True when it belongs to one. */
+  private join(times: ChangeTimes): boolean {
+    const { windowMs } = this.options;
+    let joined = false;
+    for (const burst of this.bursts) {
+      const byArrival = times.arrived - burst.lastArrival < windowMs && burst.arrivedMin - times.arrived < windowMs;
+      const byChange = times.changed - burst.changedMax < windowMs && burst.changedMin - times.changed < windowMs;
+      if (!byArrival && !byChange) {
+        continue;
+      }
+      joined = true;
+      burst.lastArrival = Math.max(burst.lastArrival, times.arrived);
+      if (byArrival) {
+        burst.arrivedMin = Math.min(burst.arrivedMin, times.arrived);
+        burst.arrivedMax = Math.max(burst.arrivedMax, times.arrived);
+        // Events recorded during a burst carry `changed = arrived` (they are not stat-ed), so a burst found on the arrival
+        // clock would never grow on the change clock; a straggler with a real mtime inside its activity would escape.
+        // Forward only: a change that arrived late with an old mtime must not stretch the span back.
+        burst.changedMax = Math.max(burst.changedMax, times.changed);
+      }
+      if (byChange) {
+        burst.changedMin = Math.min(burst.changedMin, times.changed);
+        burst.changedMax = Math.max(burst.changedMax, times.changed);
+      }
+    }
+    return joined;
+  }
+
+  /**
+   * The paths of a window of `windowMs` on one clock that holds more than `limit` paths and the change `around`, or
+   * undefined. Every window containing the change counts: events come out of order.
+   */
+  private denseWindow(clock: keyof ChangeTimes, around: ChangeTimes): Entry[] | undefined {
+    const { limit, windowMs } = this.options;
+    const centre = around[clock];
+    const near = [...this.recent.entries()]
+      .filter(([, times]) => Math.abs(times[clock] - centre) <= windowMs)
+      .sort((a, b) => a[1][clock] - b[1][clock]);
+    const values = near.map(([, times]) => times[clock]);
+    let end = 0;
+    for (let start = 0; start < values.length; start++) {
+      const first = values[start] ?? Number.POSITIVE_INFINITY;
+      // Later starts can't hold the change any more.
+      if (first > centre) {
+        break;
+      }
+      end = Math.max(end, start);
+      while (end + 1 < values.length && (values[end + 1] ?? Number.POSITIVE_INFINITY) - first <= windowMs) {
+        end += 1;
+      }
+      if (end - start + 1 > limit && (values[end] ?? Number.NEGATIVE_INFINITY) >= centre) {
+        return near.slice(start, end + 1);
+      }
+    }
+    return undefined;
+  }
+
+  /** Forgets what is older than a couple of windows on both clocks, so a long run doesn't grow the detector. */
+  private prune(): void {
+    const keep = 2 * this.options.windowMs;
+    for (const [path, times] of this.recent) {
+      if (times.arrived < this.newestArrived - keep && times.changed < this.newestChanged - keep) {
+        this.recent.delete(path);
+      }
+    }
+    this.bursts = this.bursts.filter(
+      (burst) => burst.lastArrival >= this.newestArrived - keep || burst.changedMax >= this.newestChanged - keep,
+    );
+  }
+}
+
+/** A new burst made of `members`, whose latest change arrived at `lastArrival`. */
+function burstOf(members: readonly Entry[], lastArrival: number): Burst {
+  const changed = members.map(([, times]) => times.changed);
+  const arrived = members.map(([, times]) => times.arrived);
+  return {
+    changedMin: Math.min(...changed),
+    changedMax: Math.max(...changed),
+    arrivedMin: Math.min(...arrived),
+    arrivedMax: Math.max(...arrived),
+    lastArrival,
+  };
 }
