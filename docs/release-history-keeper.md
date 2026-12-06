@@ -25,13 +25,15 @@ How History Keeper is checked, versioned and released. Two GitHub Actions workfl
 3. The identity check, see below
 4. `npm run package`, with the `.vsix` kept as the `vsix` artifact of the run
 
-`integration` runs one job on the newest VS Code (`stable`) and one on `1.81.0`, the oldest version History Keeper supports. Each job runs `npm run test:integration`. Both integration jobs must pass. One failing doesn't cancel the other, so each result shows. Each run covers all three test setups: the multi-root workspace, the single folder and the empty window with no folder.
+`integration` runs one job on the newest VS Code (`stable`) and one on `1.81.0`, the oldest version History Keeper supports. Each job runs `npm run test:integration`. The `stable` job must pass: when it fails, the workflow fails and blocks a release. One failing doesn't cancel the other, so each result shows. Each run covers all three test setups: the multi-root workspace, the single folder and the empty window with no folder.
 
 The job starts the tests through `scripts/ci-integration.mjs`, which runs `npm run test:integration` for one VS Code version. Each attempt has a time limit of 15 minutes. Normal runs take 3 to 7 minutes. A run that hits the limit froze, so the script kills it with VS Code and all its helper processes, and the run fails. The job has a 40-minute timeout as a backstop, in case the script itself hangs.
 
 On `1.81.0` only, the script runs the tests once more when an attempt failed or froze and VS Code's own log shows that its file watcher process crashed. It reruns only once. VS Code 1.81's file watcher crashes now and then on GitHub's macOS runners, and the watcher tests then wait for events that never come. The `stable` run never reruns, because a failure there is a real one. A failure without the crash fails at once.
 
 A rerun shows as a warning on the run, in its summary, and the warning names the crash. The last line of the log says how many attempts ran and how each ended. A warning with a green result means the rerun passed, and nothing needs doing. Repeated warnings mean the 1.81 file watcher problem is getting worse, and they are worth a look.
+
+The `1.81.0` job reports but doesn't block a release. When it fails, the job shows as failed, a warning in the run's summary names `integration (1.81.0)` and points at the local check, and the workflow still succeeds, so the release goes on. The reason: on GitHub's macOS runners both attempts on 1.81.0 froze after a file watcher crash, in release runs and with the code of 0.1.0 alike, while the same tests pass on 1.81.0 on a local machine. So before each release the maintainer runs `npm run test:integration -- --code-version 1.81.0` locally and records the result. This reverses, for this repo, the part of the Task Bar audit's V-01 that made the 1.81.0 result required in CI.
 
 Every action in both workflows is pinned to a full commit SHA, with its version in a comment.
 

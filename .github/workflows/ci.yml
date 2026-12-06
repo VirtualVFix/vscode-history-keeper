@@ -1,7 +1,7 @@
 # Checks every push to main and every pull request: types, lint, unit tests, integration tests on the
 # newest VS Code and on the oldest one the extension supports (with a time limit, and one rerun after a
-# file watcher crash on the oldest), the commit identity rules, and a .vsix build. The release workflow
-# runs it as its first job.
+# file watcher crash on the oldest), the commit identity rules, and a .vsix build. A failure on the oldest
+# VS Code leaves a warning and doesn't fail the workflow. The release workflow runs it as its first job.
 name: CI
 
 on:
@@ -66,18 +66,25 @@ jobs:
     # Two 15-minute attempts of the script plus checkout and npm ci. A backstop for the case that the
     # script itself hangs; the script's own time limit per attempt is what normally ends a frozen run.
     timeout-minutes: 40
+    # A failed 1.81.0 run leaves a warning and doesn't fail the workflow, so it doesn't block a release.
+    # Stable always blocks.
+    continue-on-error: ${{ matrix.report-only }}
     strategy:
       # One version failing must not hide the result of the other.
       fail-fast: false
       matrix:
         include:
-          # Never reruns: a failure on the newest VS Code is real.
+          # Never reruns and always blocks: a failure on the newest VS Code is real.
           - vscode: stable
             rerun: ''
+            report-only: false
           # VS Code 1.81's file watcher process crashes on GitHub's macOS runners and the watcher tests then
-          # wait in vain, so a crash there gets one more attempt.
+          # wait in vain, so a crash there gets one more attempt. Both attempts froze in release runs while
+          # the same tests pass locally on 1.81.0, so this run reports instead of blocking; the maintainer
+          # runs 1.81.0 locally before each release (docs/release-history-keeper.md, CI).
           - vscode: 1.81.0
             rerun: --rerun-on-watcher-crash
+            report-only: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,3 +104,11 @@ jobs:
           CODE_VERSION: ${{ matrix.vscode }}
           RERUN: ${{ matrix.rerun }}
         run: node scripts/ci-integration.mjs --code-version "$CODE_VERSION" $RERUN
+
+      - name: Report the failure without blocking
+        # The job still shows as failed, and the warning appears in the run's summary.
+        if: failure() && matrix.report-only
+        env:
+          CODE_VERSION: ${{ matrix.vscode }}
+        run: |
+          echo "::warning title=integration ($CODE_VERSION) failed but does not block::The integration tests failed on VS Code $CODE_VERSION. This job reports and doesn't block a release. Before releasing, run npm run test:integration -- --code-version $CODE_VERSION locally (see the CI section of docs/release-history-keeper.md)."

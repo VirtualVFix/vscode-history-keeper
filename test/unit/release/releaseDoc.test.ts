@@ -204,11 +204,33 @@ describe('release guide (docs/release-history-keeper.md)', () => {
       assert.ok(found.length > 0, 'no paragraph names both `stable` and `1.81.0` for the integration tests');
     });
 
-    it('HK-27: says both integration runs must pass', () => {
-      const found = sentences(region(/\bCI\b/)).filter(
-        (s) => /\bboth\b/i.test(s) && /\bpass\b/i.test(s) && /\b(runs?|versions?|integration)\b/i.test(s),
+    it('HK-27: says the stable run must pass and blocks a release when it fails', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bstable\b/.test(s) && /\b(must pass|blocks?)\b/i.test(s) && !/\b(doesn't|does not|never) block/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say the stable run must pass or blocks a release');
+    });
+
+    it("HK-27: says the 1.81.0 job reports a failure as a warning but doesn't block a release, and why", () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          /\b1\.81\.0\b/.test(block) &&
+          /\b(doesn't|does not|never) block\w*/i.test(block) &&
+          /\brelease\b/i.test(block) &&
+          /\bwarning\b/i.test(block) &&
+          /\b(froze|freez\w*|frozen)\b/i.test(block),
       );
-      assert.ok(found.length > 0, 'the CI section must say both integration runs must pass');
+      assert.ok(found.length > 0, "no paragraph of the CI section says the 1.81.0 job warns, doesn't block a release, and that it froze on the runners");
+    });
+
+    it('HK-27: says the maintainer runs the 1.81.0 integration tests locally before each release', () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) => block.includes('npm run test:integration -- --code-version 1.81.0') && /\blocal\w*/i.test(block) && /\bbefore\b[^.]*\brelease/i.test(block),
+      );
+      assert.ok(found.length > 0, 'the CI section must give `npm run test:integration -- --code-version 1.81.0` as the local run before each release');
+    });
+
+    it("HK-27: says in one line that this reverses part of the Task Bar audit's V-01", () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bV-01\b/.test(s) && /\brevers\w*/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say this reverses part of V-01');
     });
 
     it('HK-27: says each run covers the multi-root, single-folder and empty-window setups', () => {
