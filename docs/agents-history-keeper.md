@@ -24,7 +24,7 @@ mode=project                       # historyKeeper.storage.mode: project or fold
 folder=                            # historyKeeper.storage.folder, empty when it is empty
 ```
 
-Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and two helpers: `versions` lists the versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file:
+Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and three helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file:
 
 <!-- sh: locate -->
 ```sh
@@ -53,12 +53,13 @@ case $base in
 esac
 if [ -z "$name" ]; then name=$base; ext=; fi
 
+# ${root%/} is the root without a trailing slash, so a project at / works: "$root"/ would be //
 case $file in
-  "$root"/*)
-    rel=${file#"$root"/}
+  "${root%/}"/*)
+    rel=${file#"${root%/}"/}
     case $rel in */*) sub=/${rel%/*} ;; *) sub= ;; esac
     if [ "$mode" = project ]; then
-      hist="$root/.history"
+      hist="${root%/}/.history"
     else
       pname=$(basename "$root" | LC_ALL=C sed 's/[^A-Za-z0-9._-][^A-Za-z0-9._-]*/-/g' | cut -c1-50)
       if [ "$root" = / ]; then pname=; fi
@@ -74,15 +75,40 @@ case $file in
     ;;
 esac
 
+only_versions() {   # reads paths on stdin, prints those whose file name is a version name the extension reads
+  LC_ALL=C awk '
+    function valid(s,   p, ts, rest, y, m, d, last, name) {
+      # the last "_" plus 14 digits that leaves nothing, or "." and an extension without a dot, after it
+      for (p = length(s) - 14; p >= 2; p--) {
+        ts = substr(s, p + 1, 14)
+        rest = substr(s, p + 15)
+        if (substr(s, p, 1) == "_" && ts ~ /^[0-9]+$/ && (rest == "" || rest ~ /^\.[^.]*$/)) break
+      }
+      if (p < 2) return 0
+      # the timestamp: month 1-12, a day the month has (leap years included), hour 0-23, minute and second 0-59
+      y = substr(ts, 1, 4) + 0; m = substr(ts, 5, 2) + 0; d = substr(ts, 7, 2) + 0
+      if (m < 1 || m > 12 || d < 1 || substr(ts, 9, 2) + 0 > 23 || substr(ts, 11, 2) + 0 > 59 || substr(ts, 13, 2) + 0 > 59) return 0
+      last = (m == 2) ? ((y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 29 : 28) : (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31
+      if (d > last) return 0
+      # name and extension must split back at the last dot, and a dot that starts the name is not an extension
+      name = substr(s, 1, p - 1)
+      if (rest == "") return !(name != ".." && index(substr(name, 2), ".") > 0)
+      return !(name == "." && rest == ".")
+    }
+    { base = $0; sub(/^.*\//, "", base) }
+    valid(base)
+  '
+}
+
 versions() {   # the version files of $file, newest first
   for v in "$vdir/$name"_$d14"$ext"; do
     [ -f "$v" ] && printf '%s\n' "$v"
-  done | LC_ALL=C sort -r
+  done | only_versions | LC_ALL=C sort -r
 }
 
-source_of() {   # the source file of a version file, for a file inside the project
+source_of() {   # the source file of a version file of a project file, for a name only_versions lets through
   s=$(printf '%s\n' "$1" | sed 's/^\(.*\)_[0-9]\{14\}\(\.[^./]*\)\{0,1\}$/\1\2/')
-  printf '%s\n' "$root${s#"$hist"}"
+  printf '%s\n' "${root%/}${s#"$hist"}"
 }
 
 printf '%s\n' "$vdir"
@@ -95,34 +121,37 @@ Use it when the user says "it worked yesterday", or a function or a block is gon
 2. List the versions of the file, newest first. When the folder has none, the file has no history. Search the project's other history folders (step 4), or tell the user.
 3. Find the newest version that contains the missing text.
 4. When you don't know which file held it, search every version in the project.
-5. Diff that version with the current file, and read the difference.
-6. Bring back only what is needed: edit the current file and paste the missing part. Replace the whole file only when the user asks, and write a checkpoint of the current content first (scenario 3), so the replacement can be undone.
+5. Diff that version, the newest one that contains the text, with the current file, and read the difference. When no version contains the text, there is nothing to diff.
+6. Bring back only what is needed: edit the current file and paste the missing part. Replace the whole file with that same version only when the user asks, and write a checkpoint of the current content first (scenario 3), so the replacement can be undone.
 7. Tell the user which version you used, by its time.
 
-Steps 2, 3 and 5:
+Steps 2, 3 and 5. The block sets `v` to the newest version that contains the text, and leaves it empty when none does:
 
 <!-- sh: recover -->
 ```sh
 # needs: set, locate
 text='parseConfig'                       # the code you are looking for
 versions                                 # step 2: every version, newest first
-versions | while IFS= read -r v; do      # step 3: the versions that contain the text, newest first
+matches=$(versions | while IFS= read -r v; do   # step 3: the versions that contain the text, newest first
   grep -qF -e "$text" "$v" && printf '%s\n' "$v"
-done
-v=$(versions | sed -n 1p)                # step 5: the newest version; sed -n 2p is the one before it
-diff -u "$v" "$file"                     # exit status 1 only means "they differ"
+done)
+if [ -n "$matches" ]; then printf '%s\n' "$matches"; fi
+v=$(printf '%s\n' "$matches" | sed -n 1p)       # the newest of them; sed -n 2p is the one before it
+if [ -n "$v" ]; then diff -u "$v" "$file"; fi   # step 5. Exit status 1 only means "they differ"
 ```
 
-Step 4, over the project's whole history. It lists the versions, not the sidecars:
+Step 4, over the project's whole history. It lists the versions that contain the text, and skips sidecars, temp files, `project.json` and every other file the extension doesn't read as a version:
 
 <!-- sh: recover-project -->
 ```sh
 # needs: set, locate
 text='parseConfig'
-find "$hist" -type f ! -name '*.meta.json' ! -name '*.hk-tmp' -exec grep -lF -e "$text" {} +
+find "$hist" -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do
+  grep -qF -e "$text" "$v" && printf '%s\n' "$v"
+done
 ```
 
-To replace the whole file with a version (step 6, only when asked, after a checkpoint):
+To replace the whole file with the version `v` (step 6, only when asked, after a checkpoint):
 
 <!-- sh: recover-replace -->
 ```sh
@@ -144,10 +173,11 @@ Steps 2 and 3:
 ```sh
 # needs: set, locate
 today=$(date +%Y%m%d)
-find "$hist" -type f -name "*_$d14*" ! -name '*.meta.json' ! -name '*.hk-tmp' |
+find "$hist" -type f -name "*_$d14*" |
   sed -n 's/^.*_\('"$today"'[0-9]\{6\}\)\(\.[^./]*\)\{0,1\}$/\1 &/p' |
   LC_ALL=C sort -r |
-  cut -d' ' -f2-
+  cut -d' ' -f2- |
+  only_versions   # only names the extension reads
 
 # one file: each version against the one before it, newest pair first
 versions | { prev=; while IFS= read -r v; do
@@ -228,7 +258,7 @@ Use it when a file is gone, deleted by a command, a branch switch or a mistake, 
 2. List the files that have history but no source. This works for files inside the project. A file outside it has its history under `$folder/_external`.
 3. Pick the file. Ask the user when several look right.
 4. Set `file` to the deleted file's path, and find the folder again. The newest version is the last content.
-5. Recreate the file from it. Create the folder first when it is gone too. The block restores nothing when the file exists again or has no version, and says so.
+5. Recreate the file from it. Create the folder first when it is gone too. The block creates the file only when it is absent: it restores nothing, and says so, when the file exists or has no version. That holds also for a file that another process or the user creates between the check and the write, which the block never replaces.
 6. Tell the user which file you brought back, and which version you used, by its time. The History view lists the file again, without "deleted".
 
 Steps 2, 4 and 5:
@@ -236,7 +266,7 @@ Steps 2, 4 and 5:
 <!-- sh: deleted -->
 ```sh
 # needs: set, locate
-find "$hist" -type f -name "*_$d14*" ! -name '*.meta.json' ! -name '*.hk-tmp' | while IFS= read -r v; do
+find "$hist" -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # sidecars, temp files and other names drop out
   s=$(source_of "$v")
   [ -e "$s" ] || printf '%s\n' "$s"
 done | LC_ALL=C sort -u
@@ -251,7 +281,11 @@ if [ -e "$file" ] || [ -L "$file" ]; then
 elif [ -z "$newest" ]; then
   echo "no version found, nothing restored: $file"
 else
-  mkdir -p "${file%/*}" && cp -- "$newest" "$file"
+  mkdir -p "${file%/*}/"
+  # noclobber: the write fails and changes nothing when a file has appeared since the check
+  if ! ( set -C; cat -- "$newest" > "$file" ) 2>/dev/null; then
+    echo "the file exists or can't be written, nothing restored: $file"
+  fi
 fi
 ```
 
@@ -348,7 +382,7 @@ fi
     - `historyKeeper.enabled` `never`: write nothing.
     - A file bigger than `historyKeeper.maxFileSizeMB` (5 by default, `0` means no limit): write no checkpoint.
     - Never write a checkpoint of a file that is itself inside a storage root, a `.history` folder included.
-    - `historyKeeper.exclude` doesn't stop Save Checkpoint, so it doesn't stop yours. A copy of a secret is still a copy: leave `.env` and key files out unless the user asks.
+    - `historyKeeper.exclude` doesn't stop Save Checkpoint, so it doesn't stop yours. But it says the user wants no history of those files, so skip a file the globs match unless the user asks. A copy of a secret is still a copy: leave `.env` and key files out unless the user asks.
 13. Clean up only what you made. A version is yours when its sidecar has `"source": "agent"`. Delete a checkpoint of yours when you made it in this session and don't need it, or when the user asks. Delete its version and its sidecar together. Leave `disk` versions alone, since they carry no `source`, and leave everything else that Rule 1 calls the user's data.
 
     <!-- sh: cleanup -->
@@ -374,9 +408,9 @@ Read these before you write. They decide where the history is and what the exten
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode and of `_external`. Empty means the global storage folder (Rule 5) |
 | `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Whether your edits on disk get a `disk` version (scenario 4) |
 | `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Write no checkpoint of a bigger file. `0` means no limit |
-| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Versions older than this are purged. `0` keeps everything |
-| `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | The oldest versions beyond this are purged. `0` means no limit |
-| `historyKeeper.exclude` | Array of globs | see the README | Files the extension keeps no history of. It doesn't stop a checkpoint |
+| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Versions older than this many days are purged. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically |
+| `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | The oldest versions beyond this are purged. `0` means no limit by count |
+| `historyKeeper.exclude` | Array of globs | see the README | Files the extension keeps no history of. It doesn't stop a checkpoint, and Restore asks the user whether to keep a copy |
 
 Leave these alone unless the user asks. They are the user's habits, not the project's:
 

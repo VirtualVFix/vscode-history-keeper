@@ -26,6 +26,7 @@ import {
   type FileLocation,
   type ProjectInfo,
   type StorageMode,
+  type Version,
   type VersionKind,
   type VersionMeta,
 } from '../../../src/model';
@@ -328,6 +329,77 @@ async function keep(core: HistoryCore, sourcePath: string, time: number, content
 /** A local time on 20 November 2026, `minute` minutes after 09:00. */
 function past(minute: number): number {
   return localTime(2026, 11, 20, 9, minute, 0);
+}
+
+/** A local time today. */
+function todayAt(hour: number, minute: number, second: number): number {
+  const today = new Date();
+  return new Date(today.getFullYear(), today.getMonth(), today.getDate(), hour, minute, second).getTime();
+}
+
+/** The search text of the recover blocks. */
+const SEARCH_TEXT = 'parseConfig';
+
+/** A storage root with versions made by the code and files the store doesn't read as versions, all with the text. */
+interface MessyStore {
+  /** A project file with no history, for the locate block. */
+  readonly file: string;
+  /** The storage root of the project. */
+  readonly hist: string;
+  /** The files in the storage root that are not versions to the store, each with the search text. */
+  readonly strays: readonly string[];
+}
+
+/**
+ * Valid versions made by the code, today's and older ones, a deleted source among them, plus files that hold the search
+ * text but are not versions to the store: a README, notes, a `project.json`, names with an out-of-range timestamp
+ * (today's date with hour 99, month 13, 30 February, 29 February of a year that has none), names whose name and
+ * extension don't split back (`a.b_<ts>`), and one whose timestamp is not at the end.
+ */
+async function messyStore(box: Box, options: CoreOptions): Promise<MessyStore> {
+  const core = coreFor(box, options);
+  const kept = path.join(box.root, 'src', 'a.ts');
+  writeFile(kept, 'nothing\n');
+  await keep(core, kept, past(0), `${SEARCH_TEXT}();\n`, { kind: 'checkpoint', note: `${SEARCH_TEXT} here` });
+  await keep(core, kept, localTime(2024, 2, 29, 12, 0, 0), `${SEARCH_TEXT} on a leap day\n`);
+  await keep(core, kept, todayAt(0, 0, 5), 'nothing\n');
+  await keep(core, kept, todayAt(0, 0, 9), `${SEARCH_TEXT} today\n`);
+  await keep(core, path.join(box.root, 'lib dir', 'gone.ts'), todayAt(0, 0, 7), `x = ${SEARCH_TEXT}\n`);
+  await keep(core, path.join(box.root, 'notes.md'), past(5), 'no text\n');
+  const loc = codeLocation(box, kept, options);
+  const hist = loc.storageRoot;
+  const sub = loc.versionDir;
+  const today = formatTimestamp(todayAt(12, 0, 0)).slice(0, 8);
+  const strays = [
+    path.join(hist, 'README.md'),
+    path.join(sub, 'notes.txt'),
+    path.join(hist, 'a_20261399000000.ts'),
+    path.join(sub, `b_${today}990000.ts`),
+    path.join(sub, 'y_20260230120000.md'),
+    path.join(sub, 'z_20260229120000.md'),
+    path.join(hist, 'a.b_20261201093000'),
+    path.join(sub, `c.d_${today}093000`),
+    path.join(sub, 'x_20261201093000_extra.txt'),
+  ];
+  for (const stray of strays) {
+    writeFile(stray, `${SEARCH_TEXT}\n`);
+  }
+  const projectJson = path.join(hist, PROJECT_FILE);
+  if (options.mode === 'folder') {
+    assert.ok(fs.existsSync(projectJson), 'the code wrote no project.json in folder mode');
+    assert.ok(fs.readFileSync(projectJson, 'utf8').includes(SEARCH_TEXT), 'the root name should put the text in project.json');
+  } else {
+    writeFile(projectJson, `{ "name": "${SEARCH_TEXT}" }\n`);
+  }
+  for (const stray of [...strays, projectJson]) {
+    assert.equal(parseVersionFileName(posix.basename(stray)), undefined, `the store reads ${stray} as a version`);
+  }
+  return { file: path.join(box.root, 'src', 'none.ts'), hist, strays: [...strays, projectJson] };
+}
+
+/** Every version the store lists for the box's project, by the code. */
+async function storeVersions(box: Box, options: CoreOptions): Promise<Version[]> {
+  return (await coreFor(box, options).listFiles(box.project)).flatMap((history) => history.versions);
 }
 
 /**
@@ -769,6 +841,69 @@ for (const shell of shells()) {
         const box = makeBox();
         assertLocatesLikeCode(box, '/todo.md', { mode: 'project', folder: path.join(box.dir, 'store') });
       });
+
+      // A workspace opened at the file system root. Project mode would put the history in /.history, so these tests
+      // only compare computed paths there; nothing is written outside the box.
+      const rootProject: ProjectInfo = { name: '/', root: '/' };
+      const rootFiles: readonly (readonly [string, (box: Box) => string])[] = [
+        ['a file in a folder with spaces', (box) => path.join(box.dir, 'x dir', 'y file.ts')],
+        ['a file directly in /', () => '/todo.md'],
+      ];
+      for (const mode of ['project', 'folder'] as const) {
+        for (const [what, fileOf] of rootFiles) {
+          it(`finds the code's storage root and version folder for ${what} of a workspace at / in ${mode} mode`, () => {
+            const box = makeBox();
+            const file = fileOf(box);
+            const folder = path.join(box.dir, 'store dir');
+            const expected = codeLocation(box, file, { mode, folder, projects: [rootProject] });
+            const result = run(box, [...setAndLocate({ root: '/', file, mode, folder }), show('hist', 'vdir')], { shell });
+            const values = vars(result);
+            assert.equal(values['hist'], expected.storageRoot, 'hist');
+            assert.equal(values['vdir'], expected.versionDir, 'vdir');
+            assert.equal(cleanStdout(result, 'locate'), `${expected.versionDir}\n`, 'what it prints');
+          });
+
+          it(`gives back the source path exactly from a snapshot path of ${what} of a workspace at / in ${mode} mode`, () => {
+            const box = makeBox();
+            const file = fileOf(box);
+            const folder = path.join(box.dir, 'store dir');
+            const expected = codeLocation(box, file, { mode, folder, projects: [rootProject] });
+            const versionPath = posix.join(expected.versionDir, versionFileName(expected, '20261120090000'));
+            const result = run(box, [...setAndLocate({ root: '/', file, mode, folder }), rawPart('source', `source_of ${shQuote(versionPath)}`)], {
+              shell,
+            });
+            assert.equal(cleanStdout(result, 'source'), `${file}\n`);
+          });
+        }
+      }
+
+      it('lists the versions the code keeps for a file of a workspace at / in folder mode, and source_of gives each back', async () => {
+        const box = makeBox();
+        const folder = path.join(box.dir, 'store dir');
+        const options: CoreOptions = { mode: 'folder', folder, projects: [rootProject] };
+        const file = path.join(box.dir, 'x dir', 'y file.ts');
+        writeFile(file, 'now\n');
+        const core = coreFor(box, options);
+        await keep(core, file, past(0), 'one\n');
+        await keep(core, file, past(1), 'two\n');
+        const expected = (await core.listVersions(file)).map((version) => version.versionPath);
+        assert.equal(expected.length, 2);
+        assert.ok(
+          expected.every((versionPath) => versionPath.startsWith(`${folder}/`)),
+          'the code wrote outside the disposable storage folder',
+        );
+        const result = run(
+          box,
+          [
+            ...setAndLocate({ root: '/', file, mode: 'folder', folder }),
+            rawPart('versions', 'versions'),
+            rawPart('sources', 'versions | while IFS= read -r v; do source_of "$v"; done'),
+          ],
+          { shell },
+        );
+        assert.equal(cleanStdout(result, 'versions'), expected.map((versionPath) => `${versionPath}\n`).join(''));
+        assert.equal(cleanStdout(result, 'sources'), expected.map(() => `${file}\n`).join(''));
+      });
     });
 
     describe('recover', () => {
@@ -798,19 +933,36 @@ for (const shell of shells()) {
         assert.equal(cleanStdout(result, 'versions'), versions.map((v) => `${v}\n`).join(''));
       });
 
-      it('prints the versions, then those with the text, newest first, then the diff of the newest with the file', async () => {
+      it('prints the versions, then those with the text, newest first, then the diff of the newest matching version with the file', async () => {
         const box = makeBox();
         const { file, versions, withText } = await history(box);
+        assert.notEqual(withText[0], versions[0], 'the fixture needs a newest version without the text');
         const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('recover'), show('v')], { shell });
         const recover = output(result, 'recover');
         assert.equal(recover.stderr, '');
-        assert.equal(recover.status, 1, 'diff reports that the newest version and the file differ');
+        assert.equal(recover.status, 1, 'diff reports that the newest matching version and the file differ');
         const listed = [...versions, ...withText].map((v) => `${v}\n`).join('');
         assert.ok(recover.stdout.startsWith(listed), `expected the lists first:\n${recover.stdout}`);
         const diff = recover.stdout.slice(listed.length).split('\n');
-        assert.ok(diff[0]?.startsWith(`--- ${versions[0] ?? ''}`), `expected the newest version as the old side: ${diff[0] ?? ''}`);
+        assert.ok(
+          diff[0]?.startsWith(`--- ${withText[0] ?? ''}`),
+          `expected the newest version with the text as the old side: ${diff[0] ?? ''}`,
+        );
         assert.ok(diff[1]?.startsWith(`+++ ${file}`), `expected the file as the new side: ${diff[1] ?? ''}`);
-        assert.equal(vars(result)['v'], versions[0]);
+        assert.equal(vars(result)['v'], withText[0], 'v is not the newest version with the text');
+      });
+
+      it('sets v empty, diffs nothing and prints no diff when versions exist but none has the text', async () => {
+        const box = makeBox();
+        const { file, versions } = await history(box);
+        const recover = blockWithLine('recover', /^text='parseConfig'.*$/m, "text='notInAnyVersion'");
+        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('recover', recover), show('v')], { shell });
+        const printed = output(result, 'recover');
+        assert.equal(printed.stderr, '', 'the block wrote to stderr, as diff does for a missing version');
+        assert.ok(printed.stdout.startsWith(versions.map((v) => `${v}\n`).join('')), `expected the versions first:\n${printed.stdout}`);
+        const diffLines = linesOf(printed.stdout).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
+        assert.deepEqual(diffLines, [], 'the block diffed the file against a version without the text');
+        assert.equal(vars(result)['v'], '', 'v names a version without the text');
       });
 
       it('finds a text that starts with a dash', async () => {
@@ -831,15 +983,28 @@ for (const shell of shells()) {
         assert.equal(cleanStdout(result, 'versions'), '');
       });
 
-      it('replaces the file with the newest version and leaves the history as it was', async () => {
+      it('replaces the file with the newest version that has the text, not the newest one, and leaves the history as it was', async () => {
         const box = makeBox();
-        const { file, versions } = await history(box);
+        const { file, versions, withText } = await history(box);
         const before = snapshot(path.join(box.root, '.history'));
         const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('recover'), guidePart('recover-replace')], { shell });
         assert.equal(cleanStdout(result, 'recover-replace'), '');
         assert.equal(output(result, 'recover-replace').status, 0);
-        assert.equal(fs.readFileSync(file, 'utf8'), fs.readFileSync(versions[0] ?? '', 'utf8'));
+        assert.deepEqual(fs.readFileSync(file), fs.readFileSync(withText[0] ?? ''), 'the file does not hold the newest matching bytes');
+        assert.notDeepEqual(fs.readFileSync(file), fs.readFileSync(versions[0] ?? ''), 'the file holds the newest version, which lacks the text');
         assert.deepEqual(snapshot(path.join(box.root, '.history')), before);
+      });
+
+      it('leaves the file and the history untouched, and says nothing was copied, when no version has the text', async () => {
+        const box = makeBox();
+        const { file } = await history(box);
+        const fileBefore = fs.readFileSync(file);
+        const historyBefore = snapshot(path.join(box.root, '.history'));
+        const recover = blockWithLine('recover', /^text='parseConfig'.*$/m, "text='notInAnyVersion'");
+        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('recover', recover), guidePart('recover-replace')], { shell });
+        assert.notEqual(cleanStdout(result, 'recover-replace'), '', 'expected a line that says nothing was copied');
+        assert.deepEqual(fs.readFileSync(file), fileBefore, 'the file changed');
+        assert.deepEqual(snapshot(path.join(box.root, '.history')), historyBefore, 'the history changed');
       });
 
       it('refuses to copy, says so and leaves the file alone when no version was found', () => {
@@ -883,6 +1048,26 @@ for (const shell of shells()) {
           for (const versionPath of listed) {
             assert.ok(parseVersionFileName(posix.basename(versionPath)), `not a version name: ${versionPath}`);
           }
+        });
+
+        it(`lists exactly the store's versions with the text, not a README, notes, project.json or a malformed name, in ${mode} mode`, async () => {
+          const box = makeBox(`${SEARCH_TEXT} app`);
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const { file, strays } = await messyStore(box, options);
+          const expected = (await storeVersions(box, options))
+            .map((version) => version.versionPath)
+            .filter((versionPath) => fs.readFileSync(versionPath, 'utf8').includes(SEARCH_TEXT));
+          assert.equal(expected.length, 4, 'the fixture has four versions with the text');
+          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recover-project')], {
+            shell,
+          });
+          const listed = linesOf(cleanStdout(result, 'recover-project'));
+          assert.deepEqual(
+            listed.filter((line) => strays.includes(line)),
+            [],
+            'listed files the store does not read as versions',
+          );
+          assert.deepEqual(byteSorted(listed), byteSorted(expected));
         });
       }
     });
@@ -957,6 +1142,30 @@ for (const shell of shells()) {
           expected,
         );
       });
+
+      for (const mode of ['project', 'folder'] as const) {
+        it(`lists exactly today's versions the store lists, not today's names with a bad hour or a name that doesn't split back, in ${mode} mode`, async () => {
+          const box = makeBox(`${SEARCH_TEXT} app`);
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const { file, strays } = await messyStore(box, options);
+          const todayStamp = formatTimestamp(todayAt(12, 0, 0)).slice(0, 8);
+          const expected = (await storeVersions(box, options))
+            .filter((version) => version.timestamp.startsWith(todayStamp))
+            .sort((a, b) => b.time - a.time)
+            .map((version) => version.versionPath);
+          assert.equal(expected.length, 3, "the fixture has three of today's versions");
+          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recent')], { shell });
+          const recent = output(result, 'recent');
+          assert.equal(recent.stderr, '');
+          const listed = recent.stdout.split('\n').filter((line) => line.startsWith('/'));
+          assert.deepEqual(
+            listed.filter((line) => strays.includes(line)),
+            [],
+            'listed files the store does not read as versions',
+          );
+          assert.deepEqual(listed, expected);
+        });
+      }
     });
 
     describe('checkpoint', () => {
@@ -1368,6 +1577,18 @@ for (const shell of shells()) {
           const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
           assert.deepEqual(linesOf(cleanStdout(result, 'deleted')), expected);
         });
+
+        it(`lists only the sources the store reports as deleted, none from a file the store does not read as a version, in ${mode} mode`, async () => {
+          const box = makeBox(`${SEARCH_TEXT} app`);
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const { file } = await messyStore(box, options);
+          const expected = byteSorted(
+            (await coreFor(box, options).listFiles(box.project)).filter((history) => history.deleted).map((history) => history.sourcePath),
+          );
+          assert.deepEqual(expected, byteSorted([path.join(box.root, 'lib dir', 'gone.ts'), path.join(box.root, 'notes.md')]));
+          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
+          assert.deepEqual(linesOf(cleanStdout(result, 'deleted')), expected);
+        });
       }
 
       it('recreates a deleted file and its folder from the newest version, so the code no longer lists it as deleted', async () => {
@@ -1377,6 +1598,7 @@ for (const shell of shells()) {
         const core = coreFor(box, options);
         await keep(core, path.join(box.root, 'src', 'sub dir', 'lost file.md'), past(9), '# lost, newest\n');
         const file = path.join(box.root, 'src', 'sub dir', 'lost file.md');
+        assert.ok(!fs.existsSync(path.dirname(file)), 'the fixture needs the folder of the deleted file to be gone too');
         const before = snapshot(path.join(box.dir, 'store dir'));
         const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: options.folder ?? '' }), guidePart('deleted-restore')], {
           shell,
@@ -1409,6 +1631,33 @@ for (const shell of shells()) {
         const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('deleted-restore')], { shell });
         assert.notEqual(cleanStdout(result, 'deleted-restore'), '', 'expected a line that says nothing was restored');
         assert.equal(fs.readFileSync(file, 'utf8'), 'new content\n');
+      });
+
+      it('keeps a file another writer recreates after the check and before the copy, says nothing was restored, and leaves the history alone', async () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'gone dir', 'back file.ts');
+        await keep(coreFor(box), file, past(0), 'old content\n');
+        assert.ok(!fs.existsSync(path.dirname(file)), 'the fixture needs the folder of the deleted file to be gone');
+        // A fake mkdir: makes the folder, then, once, writes the other writer's file into it before the block copies.
+        const mark = path.join(box.dir, 'mkdir race.txt');
+        const realMkdir = spawnSync('/bin/sh', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).stdout.trim();
+        fakeCommand(
+          box,
+          'mkdir',
+          [
+            `${shQuote(realMkdir)} "$@" || exit $?`,
+            `if [ ! -e ${shQuote(mark)} ]; then`,
+            `  : > ${shQuote(mark)}`,
+            `  printf '%s' theirs > ${shQuote(file)}`,
+            'fi',
+          ].join('\n'),
+        );
+        const before = snapshot(path.join(box.root, '.history'));
+        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('deleted-restore')], { shell, fakeBin: true });
+        assert.ok(fs.existsSync(mark), 'the block never made the folder with mkdir, so the race never ran');
+        assert.equal(fs.readFileSync(file, 'utf8'), 'theirs', 'the block replaced the file the other writer made');
+        assert.notEqual(output(result, 'deleted-restore').stdout, '', 'expected a line that says nothing was restored');
+        assert.deepEqual(snapshot(path.join(box.root, '.history')), before, 'the history changed');
       });
 
       it('creates neither the file nor its folder, and says so, when the file has no version', () => {

@@ -73,6 +73,67 @@ describe('ExpectedWrites', () => {
   });
 });
 
+describe('ExpectedWrites.forget', () => {
+  it('stops explaining a path marked with expect once it is forgotten', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    writes.forget('/p/a.ts');
+    assert.equal(writes.explains('/p/a.ts', 1100), false);
+  });
+
+  it('keeps explaining other paths marked with expect', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    writes.expect('/p/b.ts', 1000);
+    writes.forget('/p/a.ts');
+    assert.equal(writes.explains('/p/b.ts', 1100), true);
+  });
+
+  it('does nothing for a path that was never expected', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    assert.doesNotThrow(() => writes.forget('/p/never.ts'));
+    assert.equal(writes.explains('/p/a.ts', 1100), true);
+    assert.equal(writes.explains('/p/never.ts', 1100), false);
+  });
+
+  it('does nothing on a fresh instance', () => {
+    const writes = new ExpectedWrites();
+    assert.doesNotThrow(() => writes.forget('/p/a.ts'));
+    assert.equal(writes.explains('/p/a.ts', 1100), false);
+  });
+
+  it('does nothing when the same path is forgotten twice', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    writes.forget('/p/a.ts');
+    assert.doesNotThrow(() => writes.forget('/p/a.ts'));
+    assert.equal(writes.explains('/p/a.ts', 1100), false);
+  });
+
+  it('compares paths as given, so forgetting another case keeps the mark', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    writes.forget('/p/A.ts');
+    assert.equal(writes.explains('/p/a.ts', 1100), true);
+  });
+
+  it('explains the path again after it is expected again', () => {
+    const writes = new ExpectedWrites();
+    writes.expect('/p/a.ts', 1000);
+    writes.forget('/p/a.ts');
+    writes.expect('/p/a.ts', 1200);
+    assert.equal(writes.explains('/p/a.ts', 1300), true);
+  });
+
+  it('leaves a folder marked with expectUnder alone', () => {
+    const writes = new ExpectedWrites();
+    writes.expectUnder('/p/src', 1000);
+    writes.forget('/p/src/a.ts');
+    assert.equal(writes.explains('/p/src/a.ts', 1100), true);
+  });
+});
+
 describe('ExpectedWrites.expectUnder', () => {
   it('explains a file directly under the marked folder', () => {
     const writes = new ExpectedWrites();

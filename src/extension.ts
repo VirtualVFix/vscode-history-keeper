@@ -1,10 +1,14 @@
 // Wires the three sections together: the store first, then the tree, then the hooks and commands, which read the tree's selection.
 import { ExtensionMode, window, type ExtensionContext } from 'vscode';
 import { OUTPUT_CHANNEL } from './constants';
-import type { HistoryKeeperApi } from './contracts';
+import type { HistoryKeeperApi, Log } from './contracts';
+import { settleWithin, SHUTDOWN_BUDGET_MS } from './core/rules/shutdown';
 import { activateHooks } from './hooks';
 import { activateStorage } from './storage';
 import { activateTree } from './tree';
+
+/** What `deactivate` waits for and where it reports, set by `activate`. Undefined before it and when it failed. */
+let shutdown: { readonly whenPersisted: () => Promise<void>; readonly log: Log } | undefined;
 
 /** Starts History Keeper. Returns the store, plus each section's test hooks in test mode. */
 export function activate(context: ExtensionContext): HistoryKeeperApi {
@@ -13,13 +17,29 @@ export function activate(context: ExtensionContext): HistoryKeeperApi {
   const storage = activateStorage(context, log);
   const tree = activateTree(context, storage.store, log);
   const hooks = activateHooks(context, storage.store, tree.selection, log);
+  shutdown = { whenPersisted: hooks.whenPersisted, log };
   if (context.extensionMode !== ExtensionMode.Test) {
     return { store: storage.store };
   }
   return { store: storage.store, test: { storage: storage.testHooks, hooks: hooks.testHooks, tree: tree.testHooks } };
 }
 
-/** Nothing to flush: every store write completes before its call returns. */
-export function deactivate(): void {
-  // Disposables in `context.subscriptions` close the watchers.
+/**
+ * Waits for the history that saves, changes on disk and renames have queued, for at most `SHUTDOWN_BUDGET_MS`, so a
+ * closing window keeps the last versions. It only waits: it disposes nothing and turns no later work away. VS Code
+ * disposes the subscriptions right after calling it, so the log may be closed by the time the budget runs out.
+ */
+export async function deactivate(): Promise<void> {
+  const current = shutdown;
+  if (current === undefined) {
+    return;
+  }
+  const outcome = await settleWithin(current.whenPersisted, SHUTDOWN_BUDGET_MS);
+  if (outcome === 'timedOut') {
+    try {
+      current.log.warn('Closed with history still being written. The last versions may be missing.');
+    } catch {
+      // The channel is already disposed: there is nowhere left to say it.
+    }
+  }
 }

@@ -1,6 +1,9 @@
-// Small file helpers of the commands, all through `workspace.fs`.
+// Small file helpers of the commands. They use `workspace.fs`, and `node:fs` where it has no equivalent: reading a
+// file's bytes for its encoding, and creating a file only when it is absent.
+import * as nodeFs from 'node:fs';
 import * as nodePath from 'node:path';
 import { FileSystemError, Uri, workspace, type NotebookDocument, type TextDocument } from 'vscode';
+import { detectEncoding, encodeText, type TextEncoding } from '../core/rules/encoding';
 import type { FileHistory } from '../model';
 
 /** The base name of a source path, as messages and diff titles show it. */
@@ -23,7 +26,65 @@ export function openNotebook(path: string): NotebookDocument | undefined {
  * the content, which keeps an encoding or a byte order mark that the decoded text would lose.
  */
 export function unsavedBytes(document: TextDocument | undefined): Uint8Array | undefined {
-  return document?.isDirty ? new TextEncoder().encode(document.getText()) : undefined;
+  return unsavedBytesIn(document, 'utf8');
+}
+
+/** The encoding ids of VS Code (`TextDocument.encoding`, newer than the 1.81 typings) that History Keeper can read and write. */
+const HOST_ENCODINGS: Readonly<Record<string, TextEncoding>> = { utf8: 'utf8', utf8bom: 'utf8bom', utf16le: 'utf16le', utf16be: 'utf16be' };
+
+/** The encoding the host reports for `document`: undefined when the host has no such property, and `null` when it has one we can't use. */
+function hostEncoding(document: TextDocument): TextEncoding | undefined | null {
+  const reported = (document as { encoding?: unknown }).encoding;
+  if (typeof reported !== 'string') {
+    return undefined;
+  }
+  return HOST_ENCODINGS[reported] ?? null;
+}
+
+/** The `files.encoding` setting of `document`, with the override of its language. */
+function configuredEncoding(document: TextDocument): string | undefined {
+  return workspace.getConfiguration('files', { uri: document.uri, languageId: document.languageId }).get<string>('encoding');
+}
+
+/**
+ * The encoding `document` is open as, or undefined when it can't be told. Uses `document.encoding` when the host has
+ * it. Otherwise it reads the file's bytes on disk, and a file without a byte order mark counts as unknown when
+ * `files.encoding` is something other than UTF-8: VS Code then decodes it with that setting, not as UTF-8. A file that
+ * is gone from disk has no bytes to read, so `files.encoding` alone decides: UTF-8 (also unset), UTF-8 with BOM, else unknown.
+ */
+export async function documentEncoding(document: TextDocument): Promise<TextEncoding | undefined> {
+  const reported = hostEncoding(document);
+  if (reported !== undefined) {
+    return reported ?? undefined;
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = await nodeFs.promises.readFile(document.uri.fsPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return undefined;
+    }
+    const configured = configuredEncoding(document);
+    if (configured === undefined || configured === 'utf8') {
+      return 'utf8';
+    }
+    return configured === 'utf8bom' ? 'utf8bom' : undefined;
+  }
+  const detected = detectEncoding(bytes);
+  if (detected !== 'utf8') {
+    return detected;
+  }
+  const configured = configuredEncoding(document);
+  return configured === undefined || configured === 'utf8' || configured === 'utf8bom' ? detected : undefined;
+}
+
+/**
+ * The text of `document` as bytes when it has edits that are not on disk, else undefined: the disk bytes are then
+ * the content. Written in `encoding` with its byte order mark, so restoring the safety version gives the same bytes
+ * back; UTF-8 when the encoding is unknown.
+ */
+export function unsavedBytesIn(document: TextDocument | undefined, encoding: TextEncoding | undefined): Uint8Array | undefined {
+  return document?.isDirty ? encodeText(document.getText(), encoding ?? 'utf8') : undefined;
 }
 
 /** Whether `path` exists. Only "not found" counts as missing: any other error (permissions, say) is thrown. */
@@ -43,6 +104,24 @@ export async function fileExists(path: string): Promise<boolean> {
 export async function writeFileWithFolder(path: string, bytes: Uint8Array): Promise<void> {
   await workspace.fs.createDirectory(Uri.file(nodePath.dirname(path)));
   await workspace.fs.writeFile(Uri.file(path), bytes);
+}
+
+/**
+ * Creates the file at `path` with `bytes`, and its folder first, only when no file is there: another writer may have put
+ * one back since the caller looked. False, with nothing written, when the file exists.
+ */
+export async function createFileIfAbsent(path: string, bytes: Uint8Array): Promise<boolean> {
+  await workspace.fs.createDirectory(Uri.file(nodePath.dirname(path)));
+  try {
+    // `wx` fails with EEXIST instead of replacing: `workspace.fs` has no such mode.
+    await nodeFs.promises.writeFile(path, bytes, { flag: 'wx' });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** `folder` relative to `root` with forward slashes, or `''` for the root itself. */

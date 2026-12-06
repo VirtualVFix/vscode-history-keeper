@@ -9,6 +9,19 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Fixed Restore Deleted File writing over a file that came back while you picked a version. It now writes only when the file is still absent, and says so when it isn't.
+- Fixed Restore corrupting an open file that isn't UTF-8: it now reads the version in the file's encoding and keeps its BOM. When the two differ, Restore stops, names both encodings and asks you to close the file and run Restore again, which writes the version's bytes as they are.
+- Fixed History documents and diffs showing UTF-16 versions as garbled text. They now open as text.
+- Fixed Restore replacing text you typed while it kept the safety version. Now it restores nothing and says so.
+- Changed Restore of a file that gets no history, because of `historyKeeper.exclude` or `historyKeeper.enabled`: it now asks "Restore Without a Copy" or "Restore and Keep a Copy" first, and Cancel changes nothing.
+- Changed the safety version that Restore keeps for an unsaved document: it is written in the document's encoding, with its BOM.
+- Fixed closing or reloading a window losing the last versions: it now waits up to 4 seconds for versions still being written, and logs a warning when that time runs out.
+- Fixed the ignore question skipping `.history/` when a later `!` line in `.gitignore` takes the ignore back. The line is now added.
+- Fixed the agents guide: recovering lost code copies the newest version that contains the text, and copies nothing when none does. The project-wide searches list only real versions, and a project at the root `/` finds its history in both storage modes.
+- Fixed the agents guide's deleted-file example replacing a file that appears after its check.
+- Fixed the description of `historyKeeper.daysLimit`, in the settings, the README and the agents guide. `0` turns off deletion by age only, and `maxVersionsPerFile` still deletes the oldest versions beyond its count.
+
 ## 0.1.1
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.
 - Fixed the History view's row menus showing on rows of other extensions' views that use the same item type.

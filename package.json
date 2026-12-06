@@ -502,13 +502,13 @@
             "**/Code/User/**",
             "**/.git/**"
           ],
-          "markdownDescription": "Glob patterns for files that never get history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder."
+          "markdownDescription": "Glob patterns for files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy."
         },
         "historyKeeper.daysLimit": {
           "type": "integer",
           "minimum": 0,
           "default": 30,
-          "markdownDescription": "Delete versions older than this many days. `0` keeps every version."
+          "markdownDescription": "Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically."
         },
         "historyKeeper.maxVersionsPerFile": {
           "type": "integer",

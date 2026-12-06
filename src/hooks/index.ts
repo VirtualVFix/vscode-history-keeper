@@ -1,7 +1,7 @@
 // Section B's entry point: save hooks, changes on disk, renames, the two questions, the history documents and the commands.
 import { env, ExtensionMode } from 'vscode';
 import { registerCommands } from '../commands';
-import type { ActivateHooks, Log, VersionSelection } from '../contracts';
+import type { ActivateHooks, Log, SectionActivation, VersionSelection } from '../contracts';
 import { ExpectedWrites } from '../core/rules/expectedWrites';
 import { resolveLocale } from '../core/rules/timeFormat';
 import { HistoryDocuments } from '../documents/historyDocuments';
@@ -41,8 +41,17 @@ export interface HooksTestHooks {
   overrideSelection(versions: readonly Version[] | undefined): void;
 }
 
+/** What `activateHooks` returns: the shared activation, plus a way to wait for history that is being written. */
+export interface HooksActivation extends SectionActivation {
+  /**
+   * Resolves once no save hook, capture of a change on disk or rename is writing history. Questions, the storage switch
+   * and commands are left out: shutdown waits for writes, never for the user. Waits again if new work starts meanwhile.
+   */
+  whenPersisted(): Promise<void>;
+}
+
 /** Sets up the save hooks, the `historykeeper:` documents and every version and file command. */
-export const activateHooks: ActivateHooks = (context, store, selection, log) => {
+export const activateHooks = ((context, store, selection, log): HooksActivation => {
   const inTest = context.extensionMode === ExtensionMode.Test;
   const ui = createDefaultUi();
   const logged: string[] = [];
@@ -69,16 +78,19 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
 
   const inflight = new InFlight();
   const track = <T>(work: Promise<T>): Promise<T> => inflight.track(work);
+  // Only the work that writes history, for `deactivate` to wait for: a question or a command may wait on the user.
+  const persistence = new InFlight();
+  const trackPersistence = <T>(work: Promise<T>): Promise<T> => persistence.track(track(work));
   const expectedWrites = new ExpectedWrites();
   const compareSelection = new CompareSelectionState(store, recordingLog);
   const ignoreQuestion = new IgnoreQuestion({ store, ui, log: recordingLog, state: context.workspaceState, expectedWrites, track, inTest });
-  const saveHooks = new SaveHooks({ store, log: recordingLog, expectedWrites, track });
+  const saveHooks = new SaveHooks({ store, log: recordingLog, expectedWrites, track: trackPersistence });
   // Test mode only: replaces the History view's selection for Compare Selected from the palette.
   let selectionOverride: readonly Version[] | undefined;
   const hooksSelection: VersionSelection = {
     selected: () => (inTest && selectionOverride !== undefined ? selectionOverride : selection.selected()),
   };
-  const diskCapture = new DiskCapture({ store, log: recordingLog, expectedWrites, track });
+  const diskCapture = new DiskCapture({ store, log: recordingLog, expectedWrites, track: trackPersistence });
   const storageSwitch = new StorageSwitch({
     store,
     ui,
@@ -95,7 +107,7 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
     ignoreQuestion,
     saveHooks,
     diskCapture,
-    new Renames({ store, log: recordingLog, expectedWrites, track }),
+    new Renames({ store, log: recordingLog, expectedWrites, track: trackPersistence }),
     storageSwitch,
     ...registerCommands({
       store,
@@ -110,8 +122,9 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
     }),
   );
 
+  const whenPersisted = (): Promise<void> => persistence.idle();
   if (!inTest) {
-    return {};
+    return { whenPersisted };
   }
   const testHooks: HooksTestHooks = {
     ui,
@@ -128,5 +141,5 @@ export const activateHooks: ActivateHooks = (context, store, selection, log) => 
       selectionOverride = versions;
     },
   };
-  return { testHooks };
-};
+  return { testHooks, whenPersisted };
+}) satisfies ActivateHooks;
