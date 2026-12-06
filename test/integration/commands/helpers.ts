@@ -305,3 +305,82 @@ export function projectFileText(name: string, root: string): string {
 export function sidecarText(kind: VersionKind, note?: string): string {
   return JSON.stringify(note === undefined ? { kind } : { kind, note }, null, 2) + '\n';
 }
+
+/** Writes `<folder>/commands/<name>` with `bytes` as they are. Clean-up deletes it and its history. */
+export function commandFileBytes(cleanup: Cleanup, store: HistoryStore, folder: 'alpha' | 'beta', name: string, bytes: Uint8Array): string {
+  const path = projectPath(folder, 'commands', name);
+  fs.mkdirSync(nodePath.dirname(path), { recursive: true });
+  fs.writeFileSync(path, bytes);
+  cleanup.forget(store, path);
+  return path;
+}
+
+/** Like `addVersions`, with the bytes of each version given as they are. */
+export async function addVersionBytes(store: HistoryStore, sourcePath: string, contents: readonly Uint8Array[], endsAgoMs = 30_000): Promise<Version[]> {
+  const now = Date.now();
+  const versions: Version[] = [];
+  for (const [index, content] of contents.entries()) {
+    const time = now - endsAgoMs - (contents.length - 1 - index) * 30_000;
+    const outcome = await store.saveVersion(sourcePath, { kind: 'save', content, time, force: true });
+    assert.ok(outcome.saved, `setup: version ${index} of ${sourcePath} was not saved`);
+    versions.push(outcome.version);
+  }
+  return versions;
+}
+
+/** `text` as UTF-16 little endian with its byte order mark, FF FE. */
+export function utf16le(text: string): Uint8Array {
+  return new Uint8Array(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]));
+}
+
+/** `text` as UTF-16 big endian with its byte order mark, FE FF. */
+export function utf16be(text: string): Uint8Array {
+  const little = Buffer.from(text, 'utf16le');
+  return new Uint8Array(Buffer.concat([Buffer.from([0xfe, 0xff]), little.swap16()]));
+}
+
+/** `bytes` as hex, so a byte comparison fails with a readable message. */
+export function hex(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('hex');
+}
+
+/** The bytes of the file at `path` on disk, as hex. */
+export function diskHex(path: string): string {
+  return fs.readFileSync(path).toString('hex');
+}
+
+/** Holds `store.saveVersion` calls of one kind until the test lets them go. */
+export interface SaveGate {
+  /** How many held calls have started. */
+  held(): number;
+  /** Waits until a held call has started, or fails after `timeoutMs`. */
+  waitHeld(timeoutMs?: number): Promise<void>;
+  /** Lets every held call, and every later one, go on to the real store. */
+  release(): void;
+}
+
+/**
+ * Makes `store.saveVersion` wait for `release()` on requests of `kind` and pass every other request on at once, until
+ * clean-up. Tests release it in a `finally`: `idle()` in `afterEach` waits for a held call, so a gate left shut would hang.
+ */
+export function gateSaveVersion(cleanup: Cleanup, store: HistoryStore, kind: VersionKind): SaveGate {
+  const saveVersion = store.saveVersion.bind(store);
+  let open: () => void = () => undefined;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let held = 0;
+  cleanup.store(store, 'saveVersion', async (sourcePath: string, request: SaveRequest): Promise<SaveOutcome> => {
+    if (request.kind === kind) {
+      held += 1;
+      await opened;
+    }
+    return saveVersion(sourcePath, request);
+  });
+  cleanup.defer(() => open());
+  return {
+    held: () => held,
+    waitHeld: (timeoutMs = 8000) => waitFor(() => held > 0, `a ${kind} version to reach the store`, timeoutMs),
+    release: () => open(),
+  };
+}

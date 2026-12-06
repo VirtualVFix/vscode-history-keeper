@@ -60,6 +60,7 @@ npm run package
 - Saves a checkpoint of a file with a note, like "Before splitting parse()".
 - Moves a file's history when you rename or move the file or its folder in VS Code.
 - Skips a save when nothing changed, and drops old versions by age, by count and by file size.
+- Waits up to 4 seconds when you close or reload a window, so versions still being written are kept.
 - Offers to keep `.history` out of git and out of search the first time a project gets one.
 - Marks the versions that coding agents write, so you can tell them from your own.
 
@@ -200,14 +201,17 @@ The Filter button in the title bar opens a menu that picks what the view lists. 
 - An empty view says what to do next, with a link to another filter.
 
 ## Comparing and restoring
-- A version opens through a read-only `historykeeper:` document that keeps the file's extension, so syntax highlighting works and a version can't be edited by accident.
+- A version opens through a read-only `historykeeper:` document that keeps the file's extension, so syntax highlighting works and a version can't be edited by accident. A version in UTF-16 or in UTF-8 with a BOM opens and compares as text.
 - Compare with Current Version opens a diff with the version on the left and the file as it is now, editable, on the right. Compare with Previous Version compares a version with the one just before it. The oldest version has none.
 - Two versions: select two rows and run Compare Selected Versions, or run Select for Compare on one row and Compare with Selected on the other. The older one is shown on the left.
 - The diff title names the file and both times, like `main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)`, or `main.ts (29 Nov 11:40:12) ↔ Current`. Times follow `dateLocale`.
 - Compare Active File with Version... lists the active file's versions, newest first, with relative times and kinds. Show All Versions... lists every version in the open projects. Show Current Version, in the editor title of a version, opens the real file.
 - Restore Version... asks first ("Restore main.ts to the version from 29 Nov 11:40:12?"), then keeps the current content as a `beforeRestore` version, then replaces the content. In an open file that is one edit, so Undo brings the old text back, and the file is saved. A file that isn't open is written on disk. When the safety version can't be kept, nothing is restored.
+- An open file is restored only when its version has the same text encoding as the open file. When it doesn't, Restore stops, names both encodings and changes nothing. Close the file and run Restore again, and the version's bytes are written as they are.
 - A restore uses the text in the editor when the file has unsaved changes, so they are kept in the safety version.
-- Restore Deleted File... lists the files whose history is left but whose source is gone, asks for a version, and writes the file at its old path, with its folder if that is gone too. It asks nothing else.
+- When the file changes while Restore keeps the safety version, for example you type in it, nothing is restored and Restore says so.
+- Restore of an excluded file, or of a file that `enabled` keeps out of the history, asks first: "Restore Without a Copy" or "Restore and Keep a Copy". Cancel changes nothing.
+- Restore Deleted File... lists the files whose history is left but whose source is gone, asks for a version, and writes the file at its old path, with its folder if that is gone too. It writes only when the file is still absent. When the file came back meanwhile, it says so and restores nothing. It asks nothing else.
 - Save Checkpoint... asks for a note and keeps the active file's current content as a `checkpoint`, even when it didn't change since the last version. The note is optional. It works on the editor's text when the file has unsaved changes.
 - Delete removes the selected versions and their sidecars without asking. Delete File History asks first, because it can't be undone. Purge Old Versions says how many versions it removed.
 - A notebook with unsaved changes stops Restore and Save Checkpoint. Save it first.
@@ -240,7 +244,7 @@ In `project` mode, the first time a project gets a `.history` folder, History Ke
 
 | Answer | What happens |
 |--------|--------------|
-| Yes | Adds `.history/` to the project's `.gitignore` (the file is created when it is missing, and left alone when a line already ignores `.history`), and `**/.history/**` to `search.exclude` and `files.watcherExclude` in the folder's `.vscode/settings.json` |
+| Yes | Adds `.history/` to the project's `.gitignore` (the file is created when it is missing, and the line is added when no line ignores `.history` or a later `!` line takes it back), and `**/.history/**` to `search.exclude` and `files.watcherExclude` in the folder's `.vscode/settings.json` |
 | Not Now | Doesn't ask again in this session. The question comes only when `.history` is first created, so later sessions don't ask either |
 | Never for This Project | Remembers the answer for this project |
 
@@ -275,8 +279,8 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.enabled` | `never`, `always`, `workspace` | `always` | Which saved files get history. `always`: every file you save on disk, inside or outside the workspace folders. `workspace`: only files inside a workspace folder. `never`: none |
 | `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where versions of project files live: `.history` in each project, or one folder for all projects. See Storage |
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode, and of `_external` in both modes. Empty uses a folder in VS Code's storage for this extension. Machine-scoped |
-| `historyKeeper.exclude` | Array of globs | see below | Files that never get history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path |
-| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` keeps every version |
+| `historyKeeper.exclude` | Array of globs | see below | Files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy |
+| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically |
 | `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
 | `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. The size is checked before the file is read. `0` means no limit |
 | `historyKeeper.mergeWindow` | Seconds, 0 or more | `0` | A save or a change on disk within this time of the newest version of the same kind replaces it. Checkpoints, originals, safety versions, versions with a note and agent versions are never replaced. `0` keeps every save |
@@ -377,6 +381,7 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Warning | `Left <version> where it is: it is a folder, not a file.` | A delete or a purge found a folder where a version or a sidecar should be. It was not deleted |
 | Warning | `Left the versions of <old file> where they are: <new file> reaches the same history through a link.` | A rename found that both files share one history folder through a link |
 | Warning | `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch or an install causes it |
+| Warning | `Closed with history still being written. The last versions may be missing.` | A window closed or reloaded while versions were still being written, and the 4 seconds it waits ran out. The newest saves before closing may have no version. The files themselves are saved |
 | Warning | `Couldn't refresh history documents: <error>` | Close and open the version. Refresh the view |
 | Warning | `Couldn't check the version picked for compare: <error>` | Pick the version again |
 | Warning | `Couldn't set the compare context: <error>` | Only the Compare with Selected menu entry is affected |
@@ -408,7 +413,7 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 - See recent changes: before debugging, the agent lists the versions saved today across the project and diffs each with the one before it, to see what changed and when.
 - Checkpoint before a risky edit: before a refactor, the agent keeps a copy of each file it will change, with a note that says why. The checkpoint is one Restore away.
 - Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each, so you can review and undo each edit per file, without git.
-- Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version.
+- Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version, only when the file is still absent.
 
 The versions an agent writes have `"source": "agent"` in their sidecar. They show with a purple icon, and the tooltip says "Written by an agent". They are yours to keep or delete like any other version.
 
@@ -441,8 +446,11 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - When one workspace folder sits inside another, versions of the inner folder's files that are kept in the outer project's storage don't show in the History view.
 - On VS Code versions where the workspace watcher follows `files.watcherExclude` (1.81 is one), versions that a program writes into a project's `.history` show only after the next Refresh once the ignore question has added `**/.history/**` there. Current stable VS Code still reports the change. Folder mode and `_external` are not affected.
 - "Not Now" on the ignore question is the same as "Never for This Project" once `.history` exists, because the question comes only when the folder is first created. Add the lines by hand to change your mind.
-- The safety version of a restore and a checkpoint, made while the file has unsaved changes, keep the editor's text as UTF-8. When the file uses another encoding, that version is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.
+- The safety version of a restore, made while the file has unsaved changes, is the editor's text in the file's encoding, with its BOM. A checkpoint made while the file has unsaved changes keeps the editor's text as UTF-8. When the file uses another encoding, that checkpoint is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.
+- A change made outside VS Code in the last few seconds before a window closes or reloads gets no version. Closing waits for versions that are already being written, not for changes that wait to be captured.
 - A rename that only changes letter case, like `Src` to `src`, or a storage folder changed from `/H` to `/h`, is handled on case-insensitive disks, the default on macOS and Windows. On Linux, a case-insensitive mount is unguarded and unverified.
+- On VS Code builds from before the editor tells extensions a file's encoding (1.81 is one), Restore reads an open file's encoding from its bytes and `files.encoding`. A file reopened with another encoding, or guessed by `files.autoGuessEncoding`, may be refused or need closing first.
+- A version restored into an open file takes the file's line ending, as pasted text does, so one Undo can bring the old text back. To get a version's line endings as they are, close the file and run Restore again.
 - A file in the storage root with a name that isn't a version name is ignored, and a purge never deletes it.
 - History Keeper reads, writes and deletes inside each storage root only. A link inside a root that leads out of it is refused, and the Output channel says so. The link check resolves each folder once per operation, so a link swapped in during one save or move is caught at the next operation.
 - A storage root that a move merged only half way (a move that stopped) lists only the history on its old side until the move is retried or finished.

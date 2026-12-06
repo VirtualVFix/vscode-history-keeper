@@ -44,6 +44,11 @@ export class ExpectedWrites {
     this.folders.set(withoutTrailingSeparator(folder), now);
   }
 
+  /** Drops the mark `expect` made for `path`, so a later change of it counts as an outside change again. */
+  forget(path: string): void {
+    this.writtenAt.delete(path);
+  }
+
   /** Whether a change of `path` at `now` comes from a write marked within the window. */
   explains(path: string, now: number): boolean {
     const time = this.writtenAt.get(path);

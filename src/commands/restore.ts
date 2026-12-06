@@ -1,27 +1,124 @@
 // Restore Version and Restore Deleted File.
 import { commands, Range, Uri, workspace, WorkspaceEdit, type QuickPickItem, type TextDocument } from 'vscode';
 import { COMMANDS } from '../constants';
+import { decodeText, detectEncoding, encodingLabel, type TextEncoding } from '../core/rules/encoding';
 import { formatVersionTime } from '../core/rules/timeFormat';
+import { historyBlock } from '../hooks/historyAllowed';
 import type { FileHistory, Version } from '../model';
-import { fileExists, fileNameOf, openDocument, openNotebook, placeOf, unsavedBytes, writeFileWithFolder } from './files';
+import { readSettings } from '../shared/settings';
+import {
+  createFileIfAbsent,
+  documentEncoding,
+  fileExists,
+  fileNameOf,
+  openDocument,
+  openNotebook,
+  placeOf,
+  unsavedBytesIn,
+  writeFileWithFolder,
+} from './files';
 import { pickVersionOf } from './pickers';
 import type { CommandDeps } from './index';
 import type { CommandSpec } from './spec';
 import { notSavedText, NO_ACTIVE_FILE, unsavedNotebookText } from './texts';
 import { resolveTarget, sourcePathOf, targetFromArg } from './targets';
 
-/** Replaces the whole text of `document` in one edit, so one undo brings the old text back, then saves it. */
-async function replaceOpenDocument(deps: CommandDeps, document: TextDocument, bytes: Uint8Array): Promise<void> {
+const WITHOUT_COPY = 'Restore Without a Copy';
+const KEEP_COPY = 'Restore and Keep a Copy';
+
+/** The file changed under a running Restore: the safety version took time and the user kept typing, or closed it. */
+function changedWhileRestoringText(file: string): string {
+  return `${file} changed while Restore was running. Nothing was restored.`;
+}
+
+/** The version and the open document are in different encodings (or one is unknown), so the text can't be swapped safely. */
+function encodingMismatchText(file: string, openedAs: TextEncoding | undefined, time: string, versionEncoding: TextEncoding | undefined): string {
+  return (
+    `${file} is open as ${encodingLabel(openedAs)}, and its version from ${time} is ${encodingLabel(versionEncoding)}. ` +
+    `Nothing was restored. Close ${file} and run Restore again to write the version's bytes as they are.`
+  );
+}
+
+/** An open text document read for Restore: the version's text in the document's encoding, and what to keep first. */
+interface OpenTarget {
+  readonly document: TextDocument;
+  readonly text: string;
+  /** `document.version` when `unsaved` was read, so an edit made later is caught before the text is replaced. */
+  readonly expectedVersion: number;
+  readonly unsaved: Uint8Array | undefined;
+}
+
+/** `OpenTarget`, or the two encodings when they differ or one is unknown and the text can't be swapped. */
+type OpenTargetRead =
+  | ({ readonly ok: true } & OpenTarget)
+  | { readonly ok: false; readonly openedAs: TextEncoding | undefined; readonly versionEncoding: TextEncoding | undefined };
+
+/** Reads `document` to take the version `bytes`. VS Code saves the document in its own encoding, so it must match. */
+async function readOpenTarget(document: TextDocument, bytes: Uint8Array): Promise<OpenTargetRead> {
+  const openedAs = await documentEncoding(document);
+  const versionEncoding = detectEncoding(bytes);
+  // An empty version has no bytes to tell an encoding by: it fits any encoding the document is known to be open as.
+  if (openedAs === undefined || (bytes.length > 0 && openedAs !== versionEncoding)) {
+    return { ok: false, openedAs, versionEncoding };
+  }
+  const text = bytes.length === 0 ? '' : decodeText(bytes, openedAs);
+  // Taken right before the safety content, so an edit during the safety version shows up as another version.
+  const expectedVersion = document.version;
+  return { ok: true, document, text, expectedVersion, unsaved: unsavedBytesIn(document, openedAs) };
+}
+
+/**
+ * Replaces the whole text of the target's document in one edit, so one undo brings the old text back, then saves it.
+ * The text takes the document's line ending: a line ending change in the same edit makes VS Code's undo garble the text.
+ * Stops, false, when the document is not the one the caller read (closed, or edited since `expectedVersion`) or when
+ * VS Code refuses the edit because the document changed under it.
+ */
+async function replaceOpenDocument(deps: CommandDeps, { document, text, expectedVersion }: OpenTarget): Promise<boolean> {
+  if (document.isClosed || document.version !== expectedVersion) {
+    return false;
+  }
   const whole = new Range(document.positionAt(0), document.positionAt(document.getText().length));
   const edit = new WorkspaceEdit();
-  edit.replace(document.uri, whole, new TextDecoder().decode(bytes));
+  edit.replace(document.uri, whole, text);
   if (!(await workspace.applyEdit(edit))) {
-    throw new Error('VS Code could not change the document');
+    return false;
   }
   deps.expectedWrites.expect(document.uri.fsPath, Date.now());
   if (!(await deps.saveUnrecorded(document.uri.fsPath, () => document.save()))) {
     throw new Error('the document could not be saved');
   }
+  return true;
+}
+
+/** What Restore asks before it replaces a file that gets no history: undefined is Cancel, else whether to keep a copy. */
+async function askAboutUnrecordedFile(deps: CommandDeps, path: string, block: 'exclude' | 'enabled', time: string): Promise<boolean | undefined> {
+  const answer = await deps.ui.ask(
+    `${fileNameOf(path)} gets no history (historyKeeper.${block}). Restore the version from ${time}?`,
+    true,
+    `${KEEP_COPY} also keeps the current content as a version in ${deps.store.locate(path).versionDir}. ` +
+      `${WITHOUT_COPY} keeps nothing; for an open file, Undo still brings the content back. Cancel changes nothing.`,
+    [WITHOUT_COPY, KEEP_COPY] as const,
+  );
+  return answer === undefined ? undefined : answer === KEEP_COPY;
+}
+
+/**
+ * Asks whether to restore `version` and whether to keep the current content as a version first. Undefined when the
+ * user cancels; false only for a file that gets no history and a user who chose to keep no copy.
+ */
+async function confirmRestore(deps: CommandDeps, version: Version, time: string): Promise<boolean | undefined> {
+  const path = version.sourcePath;
+  const block = historyBlock(deps.store, path, readSettings());
+  // A path inside a storage root keeps the usual question: the store refuses to keep a copy of it and says so.
+  if (block === 'exclude' || block === 'enabled') {
+    return askAboutUnrecordedFile(deps, path, block, time);
+  }
+  const confirmed = await deps.ui.confirm(
+    `Restore ${fileNameOf(path)} to the version from ${time}?`,
+    'The current content is kept as a version first, so you can go back.',
+    'Restore',
+  );
+  return confirmed ? true : undefined;
 }
 
 /** Restores `version` over its source file, after asking and keeping the current content as a version. */
@@ -34,36 +131,49 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
     deps.ui.warn(unsavedNotebookText(fileName, 'restore'));
     return;
   }
-  const confirmed = await deps.ui.confirm(
-    `Restore ${fileName} to the version from ${time}?`,
-    'The current content is kept as a version first, so you can go back.',
-    'Restore',
-  );
-  if (!confirmed) {
+  const keepCopy = await confirmRestore(deps, version, time);
+  if (keepCopy === undefined) {
     return;
   }
   // Read first: the safety version can merge with or replace the one being restored.
   const bytes = await deps.store.readVersion(version);
   const document = openDocument(path);
-  const content = unsavedBytes(document);
-  // A save in the same second is replaced by this safety version (the store's same-timestamp rule); the dirty text is what is kept.
-  const safety = await deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, ...(content === undefined ? {} : { content }) });
-  // A file that is already gone has nothing to keep. Anything else would lose the current content.
-  if (!safety.saved && safety.reason !== 'missing') {
-    deps.ui.warn(`${notSavedText(safety.reason, fileName)} Nothing was restored.`);
-    return;
+  let target: OpenTarget | undefined;
+  if (document !== undefined) {
+    const read = await readOpenTarget(document, bytes);
+    // Stops before any write, the safety version included.
+    if (!read.ok) {
+      deps.ui.warn(encodingMismatchText(fileName, read.openedAs, time, read.versionEncoding));
+      return;
+    }
+    target = read;
+  }
+  const content = target?.unsaved;
+  if (keepCopy) {
+    // A save in the same second is replaced by this safety version (the store's same-timestamp rule); the dirty text is what is kept.
+    const safety = await deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, ...(content === undefined ? {} : { content }) });
+    // A file that is already gone has nothing to keep. Anything else would lose the current content.
+    if (!safety.saved && safety.reason !== 'missing') {
+      deps.ui.warn(`${notSavedText(safety.reason, fileName)} Nothing was restored.`);
+      return;
+    }
   }
   // The user may have edited the notebook while the question and the safety version were under way.
-  if (document === undefined && openNotebook(path)?.isDirty) {
+  if (target === undefined && openNotebook(path)?.isDirty) {
     deps.ui.warn(unsavedNotebookText(fileName, 'restore'));
     return;
   }
-  if (document === undefined) {
+  if (target === undefined) {
+    // The file may have been opened and edited during the safety version: writing over it would drop those edits.
+    if (openDocument(path)?.isDirty) {
+      deps.ui.warn(changedWhileRestoringText(fileName));
+      return;
+    }
     // Also a clean open notebook: its bytes are on disk, and VS Code reloads it after the write.
     deps.expectedWrites.expect(path, Date.now());
     await writeFileWithFolder(path, bytes);
-  } else {
-    await replaceOpenDocument(deps, document, bytes);
+  } else if (!(await replaceOpenDocument(deps, target))) {
+    deps.ui.warn(changedWhileRestoringText(fileName));
   }
 }
 
@@ -129,7 +239,13 @@ async function restoreDeleted(deps: CommandDeps, arg: unknown): Promise<void> {
   }
   const bytes = await deps.store.readVersion(version);
   deps.expectedWrites.expect(path, Date.now());
-  await writeFileWithFolder(path, bytes);
+  // The file may have come back while the version was being picked: create it only when nothing is there.
+  if (!(await createFileIfAbsent(path, bytes))) {
+    // Nothing was written, so the other writer's file is an outside change and must still be captured.
+    deps.expectedWrites.forget(path);
+    deps.ui.warn(`${fileNameOf(path)} exists again. Nothing was restored. Use Restore Version to replace its content.`);
+    return;
+  }
   await commands.executeCommand('vscode.open', Uri.file(path));
 }
 

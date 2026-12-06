@@ -2,6 +2,7 @@
 import { EventEmitter, workspace, type Disposable, type TextDocumentContentProvider, type Uri } from 'vscode';
 import { HISTORY_SCHEME } from '../constants';
 import type { HistoryStore, Log } from '../contracts';
+import { decodeText, detectEncoding } from '../core/rules/encoding';
 import { errorText } from '../hooks/errorText';
 import { versionPathOf } from '../shared/historyUri';
 
@@ -31,7 +32,9 @@ export class HistoryDocuments implements TextDocumentContentProvider, Disposable
     if (!version) {
       throw new Error('This version no longer exists.');
     }
-    return new TextDecoder('utf-8').decode(await this.store.readVersion(version));
+    const bytes = await this.store.readVersion(version);
+    // An unknown encoding falls back to UTF-8 with replacement characters: the document still opens.
+    return decodeText(bytes, detectEncoding(bytes) ?? 'utf8');
   }
 
   /**

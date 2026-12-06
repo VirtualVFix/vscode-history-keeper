@@ -204,11 +204,33 @@ describe('release guide (docs/release-history-keeper.md)', () => {
       assert.ok(found.length > 0, 'no paragraph names both `stable` and `1.81.0` for the integration tests');
     });
 
-    it('HK-27: says both integration runs must pass', () => {
-      const found = sentences(region(/\bCI\b/)).filter(
-        (s) => /\bboth\b/i.test(s) && /\bpass\b/i.test(s) && /\b(runs?|versions?|integration)\b/i.test(s),
+    it('HK-27: says the stable run must pass and blocks a release when it fails', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bstable\b/.test(s) && /\b(must pass|blocks?)\b/i.test(s) && !/\b(doesn't|does not|never) block/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say the stable run must pass or blocks a release');
+    });
+
+    it("HK-27: says the 1.81.0 job reports a failure as a warning but doesn't block a release, and why", () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          /\b1\.81\.0\b/.test(block) &&
+          /\b(doesn't|does not|never) block\w*/i.test(block) &&
+          /\brelease\b/i.test(block) &&
+          /\bwarning\b/i.test(block) &&
+          /\b(froze|freez\w*|frozen)\b/i.test(block),
       );
-      assert.ok(found.length > 0, 'the CI section must say both integration runs must pass');
+      assert.ok(found.length > 0, "no paragraph of the CI section says the 1.81.0 job warns, doesn't block a release, and that it froze on the runners");
+    });
+
+    it('HK-27: says the maintainer runs the 1.81.0 integration tests locally before each release', () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) => block.includes('npm run test:integration -- --code-version 1.81.0') && /\blocal\w*/i.test(block) && /\bbefore\b[^.]*\brelease/i.test(block),
+      );
+      assert.ok(found.length > 0, 'the CI section must give `npm run test:integration -- --code-version 1.81.0` as the local run before each release');
+    });
+
+    it("HK-27: says in one line that this reverses part of the Task Bar audit's V-01", () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bV-01\b/.test(s) && /\brevers\w*/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say this reverses part of V-01');
     });
 
     it('HK-27: says each run covers the multi-root, single-folder and empty-window setups', () => {
@@ -216,6 +238,51 @@ describe('release guide (docs/release-history-keeper.md)', () => {
       assert.match(text, /\bmulti-root\b/i, 'the CI section must name the multi-root setup');
       assert.match(text, /\bsingle[- ]folder\b/i, 'the CI section must name the single-folder setup');
       assert.match(text, /\b(empty[- ]window|no folder)\b/i, 'the CI section must name the empty-window setup');
+    });
+  });
+
+  describe('HK-30: integration time limit and rerun', () => {
+    const FREEZE = /\b(freez\w*|froze|frozen|hangs?|hung|stuck)\b/i;
+    const RERUNS = /\b(re-?runs?|re-?ran|runs? (again|once more)|retr(y|ies|ied))\b/i;
+    const NEGATION = /\b(never|not|no)\b|n't\b/i;
+
+    it('HK-30: says each integration run has a time limit', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\btime limit\b|\blimit of \d+ minutes\b|\b\d+[- ]minute limit\b/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say each integration run has a time limit');
+    });
+
+    it('HK-30: says a frozen run is killed and fails', () => {
+      const text = sentences(region(/\bCI\b/)).filter((s) => FREEZE.test(s));
+      assert.ok(
+        text.some((s) => /\bkill\w*/i.test(s)),
+        'the CI section must say a run that freezes is killed',
+      );
+      assert.ok(
+        text.some((s) => /\bfail\w*/i.test(s)),
+        'the CI section must say a run that freezes fails',
+      );
+    });
+
+    it("HK-30: says the 1.81.0 run reruns once when VS Code's file watcher crashed", () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          /\b1\.81\.0\b/.test(block) &&
+          RERUNS.test(block) &&
+          /\bfile watcher\b/i.test(block) &&
+          /\bcrash\w*/i.test(block) &&
+          /\b(once|one (more )?(time|rerun|re-run|retry|attempt))\b/i.test(block),
+      );
+      assert.ok(found.length > 0, 'no paragraph of the CI section says the 1.81.0 run reruns once after a file watcher crash');
+    });
+
+    it('HK-30: says the stable run never reruns', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bstable\b/.test(s) && RERUNS.test(s) && NEGATION.test(s));
+      assert.ok(found.length > 0, "the CI section must say the stable run doesn't rerun");
+    });
+
+    it('HK-30: says a rerun shows as a warning on the run', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => RERUNS.test(s) && /\bwarning\b/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say a rerun shows as a warning');
     });
   });
 
