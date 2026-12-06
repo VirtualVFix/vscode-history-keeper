@@ -1,8 +1,9 @@
 // Moving storage folders: merging one into another, and removing the folders a delete or a move left empty.
+import { randomBytes } from 'node:crypto';
 import { META_SUFFIX } from '../../model';
 import type { ListedEntryType } from './fileSystem';
 import { isInside } from './layout';
-import { parseVersionFileName } from './names';
+import { parseVersionFileName, tempFileName } from './names';
 import { sameBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
 import type { FolderDeps } from './versionFolder';
@@ -102,9 +103,49 @@ export async function moveFile(deps: FolderDeps, from: string, to: string): Prom
     if ((await listedAt(deps, to)) !== undefined) {
       return false;
     }
-    await fs.writeFile(to, data);
+    // Staged, so a copy that stops part way never sits at `to` where a retry would read it as an independent version.
+    if ((await placeNew(deps, to, data)) === 'taken') {
+      return false;
+    }
     await fs.deleteFile(from);
     return true;
+  }
+}
+
+/**
+ * Puts `data` at `to` without replacing anything: writes it to a staged name that only this call owns (a temp name, which
+ * listings ignore), then renames it into place without overwrite. A failure deletes the staged file and nothing else.
+ * Returns 'taken', with nothing changed at `to`, when something is there after the failure; any other failure is
+ * rethrown.
+ */
+async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise<'placed' | 'taken'> {
+  const { fs, path } = deps;
+  const staged = path.join(path.dirname(to), tempFileName(path.basename(to), randomBytes(4).toString('hex')));
+  try {
+    await fs.writeFile(staged, data);
+    await fs.rename(staged, to, false);
+    return 'placed';
+  } catch (error) {
+    await deleteIfFile(deps, staged).catch(() => undefined);
+    if ((await listedAt(deps, to).catch(() => undefined)) !== undefined) {
+      return 'taken';
+    }
+    throw error;
+  }
+}
+
+/**
+ * Deletes the file at `filePath` when it still holds exactly `written`, the bytes this move put there. Anything else at
+ * the path arrived from elsewhere and stays. Best effort: the caller is already reporting a failure or a clash.
+ */
+async function deleteIfWrittenByUs(deps: FolderDeps, filePath: string, written: Uint8Array): Promise<void> {
+  try {
+    const stat = await deps.fs.stat(filePath);
+    if (stat?.type === 'file' && stat.size === written.byteLength && sameBytes(await deps.fs.readFile(filePath), written)) {
+      await deps.fs.deleteFile(filePath);
+    }
+  } catch {
+    // The label copy stays; the move's own result is what matters.
   }
 }
 
@@ -146,9 +187,11 @@ export async function existingAt(
 /**
  * Moves the version file `from` to `to` together with its sidecar, never replacing a version that is there.
  *
- * - Nothing at `to`: the sidecar is copied to its new name first, so the version never shows up without its label,
- *   then the version moves, then the source sidecar goes. A failed move deletes the copy again (when the version is
- *   not at `to` either) and rethrows, so a retry finds the source pair whole.
+ * - Nothing at `to`: the sidecar is copied to its new name first (never replacing a label that is there), so the
+ *   version never shows up without its label, then the version moves, then the source sidecar goes. A failed move
+ *   deletes the copy again, only while it still holds the bytes this move wrote, and rethrows, so a retry finds the
+ *   source pair whole.
+ * - A version without a sidecar onto a label with no version: the version stays, the label is someone's.
  * - A version at `to` with the same bytes, and a sidecar with the same bytes (or none on both sides): the source pair
  *   is dropped, the destination already has it.
  * - Any other version at `to`: the source pair stays where it is, with a warning that names both paths, and `from` is
@@ -186,29 +229,36 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
     return leave(deps, ctx, from, `${to} holds a different version or label with the same name.`);
   }
   if (!hints.hasSidecar) {
+    // A label at the new name is not one this move wrote, and moving the version there would hand it that label. It is
+    // someone's, so it is never deleted: the version stays.
+    if (hints.existingSidecar === 'file') {
+      return leave(deps, ctx, from, `${to + META_SUFFIX} is a label of another version, and ${from} has none.`);
+    }
     if (!(await moveFile(deps, from, to))) {
       return leave(deps, ctx, from, `${to} was taken meanwhile.`);
     }
-    // A label at the new name belongs to a version that is not there: it must not label this one.
-    if (hints.existingSidecar === 'file') {
-      await fs.deleteFile(to + META_SUFFIX);
-    }
     return 'moved';
   }
-  await fs.writeFile(to + META_SUFFIX, await fs.readFile(from + META_SUFFIX));
+  const label = await fs.readFile(from + META_SUFFIX);
+  if ((await placeNew(deps, to + META_SUFFIX, label)) === 'taken') {
+    // Never replaced: it belongs to a version of another history, which arrived after the destination was listed.
+    return leave(deps, ctx, from, `${to + META_SUFFIX} was taken meanwhile.`);
+  }
   let moved: boolean;
   try {
     moved = await moveFile(deps, from, to);
   } catch (error) {
-    // Best effort: the move's error is the one to report. A version that did arrive keeps the label it came with.
-    if ((await fs.stat(to).catch(() => undefined)) === undefined) {
-      await deleteIfFile(deps, to + META_SUFFIX).catch(() => undefined);
+    // Best effort: the move's error is the one to report. A version at `to` with the source's bytes is this move's own
+    // copy (only the delete of the source failed), and keeps the label it came with.
+    if (!(await sameFileBytes(deps, from, to).catch(() => false))) {
+      await deleteIfWrittenByUs(deps, to + META_SUFFIX, label);
     }
     throw error;
   }
   if (!moved) {
-    // Something else took the version's new name: the label copy would label that, not this version.
-    await deleteIfFile(deps, to + META_SUFFIX).catch(() => undefined);
+    // Something else took the version's new name: the label copy would label that, not this version. A label that
+    // arrived with it is not our copy and stays.
+    await deleteIfWrittenByUs(deps, to + META_SUFFIX, label);
     return leave(deps, ctx, from, `${to} was taken meanwhile.`);
   }
   await deleteIfFile(deps, from + META_SUFFIX);
@@ -293,7 +343,11 @@ async function moveLinkedFolder(deps: FolderDeps, from: string, to: string, exis
   await mergeFolder(deps, from, to, ctx);
 }
 
-/** Whether `to`, links resolved, is `from` or inside it. */
+/**
+ * Whether `to`, links resolved, is `from` or inside it. When either path exists but can't be resolved (a dangling link,
+ * a link loop, a denied lookup), `realPath` rejects and so does this, on purpose: the move stops with that error rather
+ * than guess whether it would delete its own source. Callers must not turn it into "nothing to move".
+ */
 async function reachesInto(deps: FolderDeps, from: string, to: string): Promise<boolean> {
   return isInside(await deps.fs.realPath(to), await deps.fs.realPath(from), deps.path);
 }

@@ -384,3 +384,57 @@ export function gateSaveVersion(cleanup: Cleanup, store: HistoryStore, kind: Ver
     release: () => open(),
   };
 }
+
+/** Holds `store.readVersion` calls of one version until the test lets them go: the same handle as `SaveGate`. */
+export type ReadGate = SaveGate;
+
+/**
+ * Makes `store.readVersion` wait for `release()` when it reads `version` (matched by its version file) and pass every
+ * other read on at once, until clean-up. Tests release it in a `finally`, as with `gateSaveVersion`.
+ */
+export function gateReadVersion(cleanup: Cleanup, store: HistoryStore, version: Version): ReadGate {
+  const readVersion = store.readVersion.bind(store);
+  let open: () => void = () => undefined;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let held = 0;
+  cleanup.store(store, 'readVersion', async (read: Version): Promise<Uint8Array> => {
+    if (read.versionPath === version.versionPath) {
+      held += 1;
+      await opened;
+    }
+    return readVersion(read);
+  });
+  cleanup.defer(() => open());
+  return {
+    held: () => held,
+    waitHeld: (timeoutMs = 8000) => waitFor(() => held > 0, `the read of ${baseName(version.versionPath)} to reach the store`, timeoutMs),
+    release: () => open(),
+  };
+}
+
+/** A new empty folder under the OS temp folder, by its real path. Clean-up deletes it. */
+export function tempFolder(cleanup: Cleanup, prefix: string): string {
+  const folder = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), `hk-${prefix}-`)));
+  cleanup.defer(() => fs.rmSync(folder, { recursive: true, force: true }));
+  return folder;
+}
+
+/**
+ * Makes the store write in `folder` mode in a new temp folder and returns the folder. No setting changes, so no storage
+ * switch question comes, and nothing moves: the window's own history stays where it is, and a storage move the test
+ * starts from here moves only what the test wrote. Clean-up switches the store back to the target it had, without
+ * moving, then deletes the folder. Store calls run in order, so the switch back waits for a move still running.
+ */
+export async function writeToTempFolder(cleanup: Cleanup, store: HistoryStore, hooks: HooksTestHooks, prefix: string): Promise<string> {
+  const folder = tempFolder(cleanup, prefix);
+  const before = { ...store.target };
+  cleanup.defer(async () => {
+    await store.applyStorageSettings(false, before);
+    await hooks.idle();
+  });
+  await store.applyStorageSettings(false, { mode: 'folder', folder });
+  assert.deepEqual({ ...store.target }, { mode: 'folder', folder }, 'setup: the store does not write in the temp folder');
+  return folder;
+}

@@ -121,6 +121,11 @@ export class NodeFileSystem implements HistoryFileSystem {
   }
 
   async realPath(target: string): Promise<string> {
-    return resolveRealPath(target, path, (p) => fsp.realpath(p));
+    return resolveRealPath(
+      target,
+      path,
+      (p) => fsp.realpath(p),
+      (p) => fsp.lstat(p),
+    );
   }
 }

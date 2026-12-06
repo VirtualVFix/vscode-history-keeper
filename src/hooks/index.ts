@@ -62,6 +62,10 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     }
   };
   const recordingLog: Log = {
+    debug: (message) => {
+      log.debug(message);
+      record(message);
+    },
     info: (message) => {
       log.info(message);
       record(message);

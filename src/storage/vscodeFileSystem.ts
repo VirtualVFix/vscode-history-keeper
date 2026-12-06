@@ -121,7 +121,13 @@ export function createVscodeFileSystem(): HistoryFileSystem {
     },
     realPath(path) {
       // Storage folders are local paths, and `workspace.fs` has no way to resolve links.
-      return resolveRealPath(path, nodePath, (target) => nodeFs.realpath(target));
+      // `lstat` lets a dangling link tell itself from a missing name, so it isn't taken for a place to create things.
+      return resolveRealPath(
+        path,
+        nodePath,
+        (target) => nodeFs.realpath(target),
+        (target) => nodeFs.lstat(target),
+      );
     },
   };
 }

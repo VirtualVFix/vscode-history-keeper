@@ -7,11 +7,13 @@ import {
   window,
   workspace,
   type Disposable,
+  type FileStat,
   type FileSystemWatcher,
   type Uri,
 } from 'vscode';
+import * as nodePath from 'node:path';
 import type { HistoryStore, Log } from '../contracts';
-import { BurstDetector, DEFAULT_BURST } from '../core/rules/burst';
+import { burstGroupOf, BurstDetectors, type BurstGroup, type ChangeTimes } from '../core/rules/burst';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { QuietTimer } from '../core/rules/quietTimer';
 import { exceedsSizeLimit, sameBytes } from '../core/storage/rules';
@@ -24,8 +26,11 @@ import { historyAllowed } from './historyAllowed';
 /** How long a file must stay unchanged before its change is captured. */
 const QUIET_MS = 1000;
 
-/** What the log says once when a burst starts. */
-export const BURST_LOG_LINE = 'Skipped a burst of changes on disk: more than 20 files changed within 3 s.';
+/** A change that waits for its quiet time, with the burst group it counts in. */
+interface WaitingChange {
+  readonly times: ChangeTimes;
+  readonly group: BurstGroup;
+}
 
 /** What disk capture needs from the rest of section B. */
 export interface DiskCaptureDeps {
@@ -42,13 +47,19 @@ export class DiskCapture implements Disposable {
   private readonly quiet = new QuietTimer<string>(QUIET_MS, (path) => {
     void this.deps.track(this.capture(path));
   });
-  /** When each path waiting for its quiet time changed last, for the burst check at capture time. */
-  private readonly lastChange = new Map<string, number>();
+  /** When each path waiting for its quiet time changed last and when that was reported, for the burst check at capture time. */
+  private readonly lastChange = new Map<string, WaitingChange>();
   /** How many captures hold bytes they have read, or are reading them. Each one is independent of later changes. */
   private holding = 0;
-  /** The pauses of the captures that hold bytes, so a burst or `dispose` can end them. */
-  private readonly pauses = new Set<{ handle: ReturnType<typeof setTimeout>; end: (completed: boolean) => void }>();
-  private readonly burst = new BurstDetector();
+  /** The pauses of the captures that hold bytes, so a burst of their group or `dispose` can end them. */
+  private readonly pauses = new Set<{ handle: ReturnType<typeof setTimeout>; groupKey: string; end: (completed: boolean) => void }>();
+  /**
+   * One burst detector per workspace folder, and one for the files outside them, so a build in one folder doesn't drop the
+   * changes of another. Kept for the life of the window: there is one per folder ever opened, and each prunes itself.
+   */
+  private readonly bursts = new BurstDetectors();
+  /** Set by `dispose`, so a hold that ends then isn't blamed on a burst in the log. */
+  private disposed = false;
   private watchers: FileSystemWatcher[] = [];
   private readonly foldersSubscription: Disposable;
 
@@ -91,15 +102,28 @@ export class DiskCapture implements Disposable {
       }
       const path = uri.fsPath;
       const settings = readSettings();
-      const now = Date.now();
-      if (!this.passesRules(path, settings, now)) {
+      const arrived = Date.now();
+      if (!this.passesRules(path, settings, arrived)) {
         return;
       }
+      // During a burst the arrival clock already joins the change to it, so the file isn't looked at and nothing is logged
+      // per event: an install can send thousands.
+      const group = this.groupOf(path);
+      const burst = this.bursts.of(group);
+      const duringBurst = burst.inBurst(arrived);
+      // One look at the file serves the change time and the size limit.
+      const stat = duringBurst ? undefined : await statOrUndefined(path);
+      // The disk's own time says when the file changed even when its event came late. Never later than the event.
+      const changed = isFileStat(stat) && stat.mtime <= arrived ? stat.mtime : arrived;
+      const times: ChangeTimes = { changed, arrived };
+      if (!duringBurst) {
+        this.deps.log.debug(`Change on disk ${path}: ${timesText(times)}.`);
+      }
       // Every changed file counts toward a burst, tracked or not: an install touches mostly files without history.
-      const duringBurst = this.burst.inBurst(now);
-      if (this.burst.record(path, now)) {
-        this.clearWaiting();
-        this.deps.log.warn(BURST_LOG_LINE);
+      if (burst.record(path, changed, arrived)) {
+        this.clearWaiting(group);
+        this.deps.log.debug(`Burst started by ${path} in ${group.name}: ${timesText(times)}.`);
+        this.deps.log.warn(`Skipped a burst of changes on disk in ${group.name}: more than 20 files changed within 3 s.`);
         return;
       }
       // A change during a burst keeps it going and keeps nothing.
@@ -108,7 +132,6 @@ export class DiskCapture implements Disposable {
       }
       if (settings.captureExternalChanges === 'tracked') {
         // A file over the limit is never kept, so its history isn't looked up.
-        const stat = await statPath(path);
         if (isFileStat(stat) && exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
           return;
         }
@@ -117,8 +140,9 @@ export class DiskCapture implements Disposable {
         }
       }
       // Another event may have started a burst while this one waited for the version list.
-      if (!this.burst.inBurst(Date.now())) {
-        this.lastChange.set(path, now);
+      if (!this.burstIncludes(group, times, Date.now())) {
+        // The group stays the one this event had, even if workspace folders change while the change waits (rare; at worst one extra version).
+        this.lastChange.set(path, { times, group });
         this.quiet.touch(path);
       }
     } catch (error) {
@@ -126,30 +150,44 @@ export class DiskCapture implements Disposable {
     }
   }
 
-  /** Forgets every change that waits, and ends the holds: a burst keeps none of them. */
-  private clearWaiting(): void {
-    this.quiet.clear();
-    this.lastChange.clear();
-    this.endPauses(false);
+  /** The burst group of `path` among the workspace folders open now. */
+  private groupOf(path: string): BurstGroup {
+    const folders = (workspace.workspaceFolders ?? []).map((folder) => ({ name: folder.name, root: folder.uri.fsPath }));
+    return burstGroupOf(path, folders, nodePath);
   }
 
-  /** Ends every pause of a capture that holds bytes. `completed` tells whether its time was up. */
-  private endPauses(completed: boolean): void {
+  /** Forgets every change that waits in `group`, and ends the holds of its captures: a burst keeps none of them. */
+  private clearWaiting(group: BurstGroup): void {
+    for (const [path, waiting] of [...this.lastChange]) {
+      if (waiting.group.key === group.key) {
+        this.quiet.cancel(path);
+        this.lastChange.delete(path);
+      }
+    }
+    this.endPauses(false, group.key);
+  }
+
+  /** Ends the pauses of captures that hold bytes: those of one group, or all of them. `completed` tells whether the time was up. */
+  private endPauses(completed: boolean, groupKey?: string): void {
     for (const pause of [...this.pauses]) {
+      if (groupKey !== undefined && pause.groupKey !== groupKey) {
+        continue;
+      }
       clearTimeout(pause.handle);
       this.pauses.delete(pause);
       pause.end(completed);
     }
   }
 
-  /** Waits `ms`. Resolves true when the time is up, false when a burst or `dispose` ended the wait. */
-  private pause(ms: number): Promise<boolean> {
+  /** Waits `ms`. Resolves true when the time is up, false when a burst of the group or `dispose` ended the wait. */
+  private pause(ms: number, groupKey: string): Promise<boolean> {
     return new Promise((resolve) => {
       const pause = {
         handle: setTimeout(() => {
           this.pauses.delete(pause);
           resolve(true);
         }, ms),
+        groupKey,
         end: resolve,
       };
       this.pauses.add(pause);
@@ -171,10 +209,11 @@ export class DiskCapture implements Disposable {
   }
 
   /**
-   * Keeps a `disk` version of `path` once it has been quiet: reads its bytes and takes the time then, holds them until a
-   * burst window has passed since the change (a rolling burst only shows itself with its 21st file, long after the
-   * first ones were quiet), then saves them unless a burst started since or they are the newest version's. A later
-   * change of the file starts its own capture and leaves this one alone, so two changes a few seconds apart both keep.
+   * Keeps a `disk` version of `path` once it has been quiet: reads its bytes and takes the time then, holds them until
+   * the burst detector's deadline (a rolling burst only shows itself with its 21st file, and a late event can show it
+   * later still, long after the first files were quiet), then saves them unless a burst includes the change or they are
+   * the newest version's. A later change of the file starts its own capture and leaves this one alone, so two changes a
+   * few seconds apart both keep.
    */
   private async capture(path: string): Promise<void> {
     this.holding += 1;
@@ -182,10 +221,13 @@ export class DiskCapture implements Disposable {
       const { store } = this.deps;
       const settings = readSettings();
       const now = Date.now();
-      const changedAt = this.lastChange.get(path) ?? now;
+      const waiting = this.lastChange.get(path);
+      const times = waiting?.times ?? { changed: now, arrived: now };
+      const group = waiting?.group ?? this.groupOf(path);
       this.lastChange.delete(path);
-      // A burst that started after this file's last change includes it, even when the file was quiet for a second before.
-      if (this.burst.inBurst(now) || this.burst.startedSince(changedAt) || !this.passesRules(path, settings, now)) {
+      // A burst of the file's group that includes its change drops it, even when the file was quiet for a second before.
+      if (this.burstIncludes(group, times, now) || !this.passesRules(path, settings, now)) {
+        this.logDecision(path, times, 'dropped before reading');
         return;
       }
       const stat = await statPath(path);
@@ -199,17 +241,26 @@ export class DiskCapture implements Disposable {
       if (exceedsSizeLimit(content.byteLength, settings.maxFileSizeMB)) {
         return;
       }
-      if (!(await this.pause(changedAt + DEFAULT_BURST.windowMs - time))) {
+      const { deadline, completed } = await this.holdForBurst(group, times);
+      if (!completed) {
+        // A burst clears the holds, `dispose` ends them too.
+        this.logDecision(path, times, this.disposed ? 'hold ended (dispose)' : 'dropped by a burst', deadline);
         return;
       }
       const later = Date.now();
-      if (this.burst.inBurst(later) || this.burst.startedSince(changedAt) || !this.passesRules(path, readSettings(), later)) {
+      if (this.burstIncludes(group, times, later)) {
+        this.logDecision(path, times, 'dropped by a burst', deadline);
+        return;
+      }
+      if (!this.passesRules(path, readSettings(), later)) {
+        this.logDecision(path, times, 'dropped by the rules', deadline);
         return;
       }
       const [newest] = await store.listVersions(path);
       if (newest && (await sameAsVersion(store, newest, content))) {
         return;
       }
+      this.logDecision(path, times, 'kept', deadline);
       await store.saveVersion(path, { kind: 'disk', content, time });
     } catch (error) {
       this.deps.log.error(`Couldn't keep a version of the change on disk in ${path}: ${errorText(error)}`);
@@ -218,11 +269,63 @@ export class DiskCapture implements Disposable {
     }
   }
 
+  /** Whether a burst of `group` runs at `now` or includes the change at `times`. */
+  private burstIncludes(group: BurstGroup, times: ChangeTimes, now: number): boolean {
+    const burst = this.bursts.of(group);
+    return burst.inBurst(now) || burst.covers(times);
+  }
+
+  /**
+   * Waits until the deadline of the burst detector of `group` for the change at `times`. `completed` is false when a burst
+   * of the group or `dispose` ended the wait; `deadline` is the last one waited for.
+   */
+  private async holdForBurst(group: BurstGroup, times: ChangeTimes): Promise<{ deadline: number; completed: boolean }> {
+    const burst = this.bursts.of(group);
+    // A related event that comes while the capture waits moves the deadline, so wait again until it stops moving.
+    let deadline = burst.holdUntil(times);
+    for (;;) {
+      if (deadline > Date.now() && !(await this.pause(deadline - Date.now(), group.key))) {
+        return { deadline, completed: false };
+      }
+      const moved = burst.holdUntil(times);
+      if (moved <= deadline) {
+        return { deadline, completed: true };
+      }
+      deadline = moved;
+    }
+  }
+
+  /** Says at debug level what became of a capture, with the times that decided it. */
+  private logDecision(path: string, times: ChangeTimes, outcome: string, deadline?: number): void {
+    const until = deadline === undefined ? '' : `, held until ${clock(deadline)}`;
+    this.deps.log.debug(`Capture of ${path} ${outcome}: ${timesText(times)}${until}.`);
+  }
+
   dispose(): void {
+    this.disposed = true;
     this.quiet.dispose();
     this.endPauses(false);
     this.disposeWatchers();
     this.foldersSubscription.dispose();
+  }
+}
+
+/** Wall-clock time of day (UTC, to the millisecond) of `ms`, for the debug lines. */
+function clock(ms: number): string {
+  return new Date(ms).toISOString().slice(11, 23);
+}
+
+/** The two times of a change, for the debug lines. */
+function timesText(times: ChangeTimes): string {
+  return `changed ${clock(times.changed)}, arrived ${clock(times.arrived)}`;
+}
+
+/** What `workspace.fs.stat` says about `path`, or undefined when it can't be read. */
+async function statOrUndefined(path: string): Promise<FileStat | undefined> {
+  try {
+    return await statPath(path);
+  } catch {
+    return undefined;
   }
 }
 

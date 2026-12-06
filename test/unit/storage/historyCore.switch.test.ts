@@ -9,7 +9,7 @@ import type { MoveReport, PendingMove } from '../../../src/contracts';
 import type { StoreSettings } from '../../../src/core/storage/historyCore';
 import type { ProjectInfo } from '../../../src/model';
 import type { FakeFileSystem } from './fakeFileSystem';
-import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, harness, sidecarText, utf8, type Harness } from './helpers';
+import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, harness, isStagedCopyOf, sidecarText, utf8, type Harness } from './helpers';
 
 const T1 = '20261201090000';
 const NEXT = '/data2';
@@ -70,7 +70,7 @@ function failBetaMove(h: Harness, to: string): void {
   // The folder rename, then the rename of its version and the copy the move falls back to.
   h.fs.failNext('rename', (call) => call.path === from);
   h.fs.failNext('rename', (call) => call.path === `${from}/util_${T1}.ts`);
-  h.fs.failNext('writeFile', (call) => call.path === `${target}/util_${T1}.ts`);
+  h.fs.failNext('writeFile', isStagedCopyOf(`${target}/util_${T1}.ts`));
 }
 
 /** Starts a window in folder mode under /data, then switches to /data2 with Move, which fails on beta. */

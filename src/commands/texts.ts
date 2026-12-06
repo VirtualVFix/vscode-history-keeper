@@ -30,5 +30,7 @@ export function notSavedText(reason: SkipReason, file: string): string {
       return `${file} no longer exists, so no version was kept.`;
     case 'unchanged':
       return `${file} has not changed since its last version.`;
+    case 'moved':
+      return `The history folder of ${file} changed, so no version was kept.`;
   }
 }

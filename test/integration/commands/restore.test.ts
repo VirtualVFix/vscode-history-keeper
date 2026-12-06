@@ -2,13 +2,16 @@
 // edit or write a closed file on disk, and bring back a deleted file at its path. An open notebook must be saved first.
 // A file that comes back during Restore Deleted File and an edit made during the safety version are left alone, and so
 // is a closed file opened, saved or rewritten on disk during it. A file that gets no history asks before anything is
-// kept, and asks again when its history settings or the copy's version folder change before the write.
+// kept, and asks again when its history settings or the copy's version folder change before the write. The safety save
+// names the version folder the question was about, and when the store says that folder moved, Restore asks again and
+// reads the version from where the move put it. A question asked again because the version folder changed starts its
+// detail with that reason; one asked again because only the history settings changed doesn't.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { commands, Range, Uri, window, workspace, WorkspaceEdit, type TextDocument } from 'vscode';
 import { COMMANDS, CONFIG_SECTION } from '../../../src/constants';
-import type { HistoryStore } from '../../../src/contracts';
+import type { HistoryStore, MoveReport, SaveOutcome, SaveRequest } from '../../../src/contracts';
 import { formatVersionTime } from '../../../src/core/rules/timeFormat';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { HooksUi } from '../../../src/hooks/ui';
@@ -24,13 +27,16 @@ import {
   gateSaveVersion,
   itemText,
   makeNotebookDirty,
+  readFiles,
   showNotebook,
   stubConfirm,
   stubPick,
   stubTooLarge,
+  tempFolder,
   TEST_LOCALE,
   uniqueName,
   versionTarget,
+  writeToTempFolder,
   type ConfirmCall,
 } from './helpers';
 
@@ -41,6 +47,15 @@ const SECOND = 'second\n';
 const THEIRS = 'theirs, written by another tool ✓\n';
 /** What the user types while the safety version is being written. */
 const NEWER_EDIT = 'newer edit\n';
+/** The detail of the usual restore question, for a file that gets history. */
+const USUAL_DETAIL = 'The current content is kept as a version first, so you can go back.';
+/** The part of the folder-changed reason that no other detail has, to check that a question doesn't carry it. */
+const FOLDER_CHANGED = 'changed while Restore was waiting';
+
+/** The sentence a question asked again because the version folder of `path` changed starts its detail with. */
+function movedReason(path: string): string {
+  return `The history folder of ${baseName(path)} ${FOLDER_CHANGED}, so it asks again.`;
+}
 
 describe('restore commands', () => {
   const cleanup = new Cleanup();
@@ -262,6 +277,328 @@ describe('restore commands', () => {
       await hooks.idle();
 
       assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
+    });
+  });
+
+  // A storage move queued or running when the user answers runs before the safety save. The store then keeps nothing
+  // and says `moved` if the file's version folder is no longer the one Restore asked about, so Restore must tell it
+  // that folder, write nothing on that turn and ask again.
+  describe('Restore Version... when the store says the version folder moved (HK-11 store side)', () => {
+    const KEEP_COPY = 'Restore and Keep a Copy';
+
+    /** Wraps `store.saveVersion` until clean-up: records every safety save request and passes it on to the store. */
+    function recordSafetyRequests(): SaveRequest[] {
+      const saveVersion = store.saveVersion.bind(store);
+      const requests: SaveRequest[] = [];
+      cleanup.store(store, 'saveVersion', (sourcePath: string, request: SaveRequest): Promise<SaveOutcome> => {
+        if (request.kind === 'beforeRestore') {
+          requests.push(request);
+        }
+        return saveVersion(sourcePath, request);
+      });
+      return requests;
+    }
+
+    it('HK-11 store side: Restore passes the folder named in its question with the safety save', async () => {
+      const { path, older } = await fileWithVersions('hk11-store-folder');
+      const requests = recordSafetyRequests();
+      const foldersAtQuestion: string[] = [];
+      cleanup.ui(hooks, 'confirm', () => {
+        foldersAtQuestion.push(store.locate(path).versionDir);
+        return Promise.resolve(true);
+      });
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(foldersAtQuestion.length, 1, 'setup: the restore question was not asked once');
+      assert.equal(requests.length, 1, `no single safety save: ${JSON.stringify(requests.map((request) => request.versionDir))}`);
+      assert.equal(requests[0]?.versionDir, foldersAtQuestion[0], 'the safety save does not name the version folder of the question');
+    });
+
+    /** Adds the base name of `path` to `exclude` until clean-up, so Restore asks its no-history question about it. */
+    async function excludeFromHistory(path: string): Promise<void> {
+      const excluded = workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? [];
+      await cleanup.setting('exclude', [...excluded, `**/${baseName(path)}`]);
+      await waitFor(
+        () => (workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
+        'the exclude setting to reach this window',
+        5000,
+      );
+    }
+
+    it('HK-11 store side: Restore passes the folder its no-history question names with the safety save', async () => {
+      const { path, older } = await fileWithVersions('hk11-store-folder-excluded');
+      await excludeFromHistory(path);
+      const requests = recordSafetyRequests();
+      const asks = recordAsk(cleanup, hooks, KEEP_COPY);
+      const named = store.locate(path).versionDir;
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(asks.length, 1, 'setup: the no-history question was not asked once');
+      assert.ok(asks[0]?.detail?.includes(named), `setup: the question doesn't name ${named}: ${asks[0]?.detail}`);
+      assert.equal(requests.length, 1, 'no single safety save');
+      assert.equal(requests[0]?.versionDir, named, 'the safety save does not name the version folder of the question');
+    });
+
+    /** A file, its open document if any, and its history, as they are at one moment. */
+    interface FileState {
+      readonly disk: string;
+      readonly text: string | undefined;
+      readonly dirty: boolean | undefined;
+      readonly versions: readonly string[];
+    }
+
+    /** The state of `path`, of `document` when given, and of the history of `path`, now. */
+    async function fileState(path: string, document: TextDocument | undefined): Promise<FileState> {
+      return {
+        disk: fs.readFileSync(path, 'utf8'),
+        text: document?.getText(),
+        dirty: document?.isDirty,
+        versions: (await store.listVersions(path)).map((version) => version.versionPath),
+      };
+    }
+
+    /** What `restoreMovedOnce` leaves for the assertions. */
+    interface MovedOnceRun {
+      readonly path: string;
+      readonly document: TextDocument | undefined;
+      readonly confirms: ConfirmCall[];
+      /** The file and its history when the second question was asked; undefined when there was none. */
+      readonly atSecondQuestion: FileState | undefined;
+      readonly before: FileState;
+    }
+
+    /** Wraps `store.saveVersion` until clean-up: answers the first safety save with `moved`, the real store takes the rest. */
+    function answerMovedOnce(): void {
+      const saveVersion = store.saveVersion.bind(store);
+      let movedAnswers = 0;
+      cleanup.store(store, 'saveVersion', (sourcePath: string, request: SaveRequest): Promise<SaveOutcome> => {
+        if (request.kind === 'beforeRestore' && movedAnswers === 0) {
+          movedAnswers += 1;
+          return Promise.resolve<SaveOutcome>({ saved: false, reason: 'moved' });
+        }
+        return saveVersion(sourcePath, request);
+      });
+    }
+
+    /**
+     * Restores the older version of a file, open or not. The first question is answered Restore, and the store answers
+     * the safety save that follows with `moved`, once; the real store takes every later save. A second question gets
+     * `secondAnswer`, and any later one is cancelled, so a Restore that kept asking can't hang the test.
+     */
+    async function restoreMovedOnce(prefix: string, open: boolean, secondAnswer: boolean): Promise<MovedOnceRun> {
+      const { path, older, document } = open ? await openFileWithVersions(prefix) : { ...(await fileWithVersions(prefix)), document: undefined };
+      const before = await fileState(path, document);
+      answerMovedOnce();
+      const confirms: ConfirmCall[] = [];
+      let atSecondQuestion: FileState | undefined;
+      cleanup.ui(hooks, 'confirm', async (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        if (confirms.length === 1) {
+          return true;
+        }
+        if (confirms.length === 2) {
+          atSecondQuestion = await fileState(path, document);
+          return secondAnswer;
+        }
+        return false;
+      });
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+      return { path, document, confirms, atSecondQuestion, before };
+    }
+
+    for (const open of [true, false]) {
+      const state = open ? 'open' : 'closed';
+
+      it(`HK-11 store side: has changed neither the ${state} file nor its history when it asks again after the store said the version folder moved`, async () => {
+        const { atSecondQuestion, before } = await restoreMovedOnce(`hk11-store-moved-nothing-${state}`, open, false);
+
+        assert.ok(atSecondQuestion, 'the restore question was not asked a second time');
+        assert.deepEqual(atSecondQuestion, before, 'something was written on the turn the store said the version folder moved');
+      });
+
+      it(`HK-11 store side: restores the ${state} file with one safety version after the second answer once the store said the version folder moved`, async () => {
+        const { path, document, confirms } = await restoreMovedOnce(`hk11-store-moved-restore-${state}`, open, true);
+
+        assert.equal(confirms.length, 2, `the restore question was not asked a second time: ${JSON.stringify(confirms)}`);
+        assert.equal(fs.readFileSync(path, 'utf8'), FIRST);
+        if (document !== undefined) {
+          assert.equal(document.getText(), FIRST);
+          assert.equal(document.isDirty, false, 'the document is left unsaved');
+        }
+        const safety = await beforeRestoreVersions(path);
+        assert.equal(safety.length, 1, 'no single beforeRestore version');
+        const [kept] = safety;
+        assert.ok(kept);
+        assert.equal(await versionText(store, kept), CURRENT);
+        assert.deepEqual(warnings(), [], 'Restore warned');
+      });
+
+      it(`HK-11 store side: leaves the ${state} file and its history unchanged and shows no warning when the second answer after a moved version folder is Cancel`, async () => {
+        const { path, document, confirms, before } = await restoreMovedOnce(`hk11-store-moved-cancel-${state}`, open, false);
+
+        assert.equal(confirms.length, 2, `the restore question was not asked a second time: ${JSON.stringify(confirms)}`);
+        assert.deepEqual(await fileState(path, document), before, 'the file or its history changed');
+        assert.deepEqual(warnings(), [], 'Restore warned');
+      });
+    }
+
+    it('HK-11 store side: the second question after a moved version folder starts its detail with the reason and keeps the usual detail, and the first has no reason', async () => {
+      const usual = 'The current content is kept as a version first, so you can go back.';
+      const { path, confirms } = await restoreMovedOnce('hk11-store-moved-reason', false, false);
+
+      assert.equal(confirms.length, 2, `the restore question was not asked a second time: ${JSON.stringify(confirms)}`);
+      assert.equal(confirms[0]?.detail, usual, 'the first question does not carry the usual detail alone');
+      assert.equal(confirms[1]?.detail, `${movedReason(path)} ${usual}`, 'the second question does not start with the reason followed by the usual detail');
+    });
+
+    it('HK-11 store side: the second no-history question after a moved version folder starts its detail with the reason and still names the version folder', async () => {
+      const { path, older } = await fileWithVersions('hk11-store-moved-reason-excluded');
+      await excludeFromHistory(path);
+      answerMovedOnce();
+      const named = store.locate(path).versionDir;
+      const asks: AskCall[] = [];
+      // Restore and Keep a Copy first, then Cancel, so a Restore that kept asking can't hang the test.
+      const ask: HooksUi['ask'] = <T extends string>(message: string, modal: boolean, detail: string | undefined, actions: readonly T[]) => {
+        asks.push({ message, modal, detail, actions: [...actions] });
+        return Promise.resolve(asks.length === 1 ? actions.find((action) => action === KEEP_COPY) : undefined);
+      };
+      cleanup.ui(hooks, 'ask', ask);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(asks.length, 2, `the no-history question was not asked a second time: ${JSON.stringify(asks)}`);
+      const first = asks[0]?.detail ?? '';
+      const second = asks[1]?.detail ?? '';
+      assert.ok(first.includes(named), `setup: the first question doesn't name ${named}: ${first}`);
+      assert.ok(!first.includes(movedReason(path)), `the first question carries the reason: ${first}`);
+      assert.equal(second, `${movedReason(path)} ${first}`, 'the second question does not start with the reason followed by the usual detail');
+      assert.ok(second.includes(named), `the second question doesn't name ${named}: ${second}`);
+    });
+
+    // A storage move that finishes while the question is open: the check before the write finds another version folder
+    // than the one the question was about. `store.locate` stands in for the move, as in the no-history tests below.
+    it('asks the usual restore question again, its detail starting with the folder-changed reason, when the version folder changes while the question is open', async () => {
+      const { path, older } = await fileWithVersions('folder-changed-while-open-reason');
+      const realDir = store.locate(path).versionDir;
+      const movedDir = nodePath.join(nodePath.dirname(realDir), `moved-${baseName(realDir)}`);
+      cleanup.defer(() => fs.rmSync(movedDir, { recursive: true, force: true }));
+      const locate = store.locate.bind(store);
+      const confirms: ConfirmCall[] = [];
+      // Restore first, with the folder changed before the answer; any later question is cancelled.
+      cleanup.ui(hooks, 'confirm', (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        if (confirms.length === 1) {
+          cleanup.store(store, 'locate', (sourcePath: string) => {
+            const location = locate(sourcePath);
+            return sourcePath === path ? { ...location, versionDir: movedDir } : location;
+          });
+          return Promise.resolve(true);
+        }
+        return Promise.resolve(false);
+      });
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(confirms.length, 2, `the restore question was not asked a second time: ${JSON.stringify(confirms)}`);
+      assert.equal(confirms[0]?.detail, USUAL_DETAIL, 'the first question does not carry the usual detail alone');
+      assert.equal(
+        confirms[1]?.detail,
+        `${movedReason(path)} ${USUAL_DETAIL}`,
+        'the second question does not start with the reason followed by the usual detail',
+      );
+    });
+
+    // The real case behind the stubbed `moved` answers above: a storage move that runs between the answer and the safety
+    // save takes the version being restored to a new folder too, so the second turn must read it from there. The store
+    // writes in a temp folder for this test and the move goes to another one, so the window's own history never moves.
+    it('HK-11 store side: restores the version from its new folder and keeps one safety version there when a real storage move runs between the answer and the safety save', async () => {
+      await writeToTempFolder(cleanup, store, hooks, 'hk11-real-move-from');
+      // Made before the file, so clean-up deletes it only after the file's history, which waits for the move.
+      const destination = tempFolder(cleanup, 'hk11-real-move-to');
+      const { path, older } = await fileWithVersions('hk11-store-real-move');
+      const oldDir = store.locate(path).versionDir;
+      const confirms: ConfirmCall[] = [];
+      // Restore and Restore again; any later question is cancelled, so a Restore that kept asking can't hang the test.
+      cleanup.ui(hooks, 'confirm', (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        return Promise.resolve(confirms.length <= 2);
+      });
+      const gate = gateSaveVersion(cleanup, store, 'beforeRestore');
+
+      const running = commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      let moving: Promise<MoveReport> | undefined;
+      try {
+        await gate.waitHeld();
+        // Queued in the store right away, so it runs before the held safety save, which reaches the store only once released.
+        moving = store.applyStorageSettings(true, { mode: 'folder', folder: destination });
+      } finally {
+        gate.release();
+      }
+      const report = await moving;
+      await running;
+      await hooks.idle();
+
+      assert.deepEqual(report?.left, [], 'setup: the move left entries behind');
+      const newDir = store.locate(path).versionDir;
+      assert.ok(newDir.startsWith(destination + nodePath.sep), `setup: the version folder ${newDir} is not under ${destination}`);
+      assert.equal(confirms.length, 2, `the restore question was not asked a second time: ${JSON.stringify(confirms)}`);
+      assert.equal(
+        confirms[1]?.detail,
+        `${movedReason(path)} ${USUAL_DETAIL}`,
+        'the second question does not start with the folder-changed reason followed by the usual detail',
+      );
+      assert.deepEqual(
+        messages.filter((call) => call.method === 'warn' || call.method === 'error'),
+        [],
+        'Restore warned or failed',
+      );
+      assert.equal(fs.readFileSync(path, 'utf8'), FIRST, 'the file does not hold the restored version');
+      const safety = await beforeRestoreVersions(path);
+      assert.equal(safety.length, 1, `no single beforeRestore version: ${JSON.stringify(safety.map((version) => version.versionPath))}`);
+      const [kept] = safety;
+      assert.ok(kept);
+      assert.equal(nodePath.dirname(kept.versionPath), newDir, 'the safety version is not in the new version folder');
+      assert.equal(await versionText(store, kept), CURRENT);
+      assert.deepEqual(readFiles(oldDir), {}, 'something of this restore sits in the old version folder');
+    });
+
+    it('HK-11 store side: warns that the version is gone and writes nothing when it was deleted while the question was open', async () => {
+      const { path, older } = await fileWithVersions('hk11-store-version-gone');
+      const confirms: ConfirmCall[] = [];
+      // The user (or another window) deletes the version while the question is open, then answers Restore.
+      cleanup.ui(hooks, 'confirm', async (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        if (confirms.length === 1) {
+          await store.deleteVersions([older]);
+          return true;
+        }
+        return false;
+      });
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(confirms.length, 1, `the restore question was not asked once: ${JSON.stringify(confirms)}`);
+      assert.deepEqual(
+        messages.filter((call) => call.method === 'error'),
+        [],
+        'Restore failed',
+      );
+      assert.equal(warnings().length, 1, `no single warning: ${JSON.stringify(messages)}`);
+      const warning = warnings()[0] ?? '';
+      assert.ok(warning.includes(baseName(path)), `the warning doesn't name the file: ${warning}`);
+      assert.ok(warning.includes(formatVersionTime(older.time, TEST_LOCALE)), `the warning doesn't name the version time: ${warning}`);
+      assert.ok(warning.endsWith(' is gone. Nothing was restored.'), `the warning doesn't end with "is gone. Nothing was restored.": ${warning}`);
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the file was written');
+      assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept');
     });
   });
 
@@ -602,6 +939,46 @@ describe('restore commands', () => {
       assert.equal(asks[0]?.message, expectedQuestion(path, older, 'exclude'));
     });
 
+    it('gives the excluded-file question asked after the usual one no folder-changed reason when only the exclude setting changed', async () => {
+      const { asks } = await restoreExcludedDuringConfirm('excluded-during-confirm-no-reason', undefined);
+
+      assert.equal(asks.length, 1, `setup: the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+      const detail = asks[0]?.detail ?? '';
+      assert.ok(!detail.includes(FOLDER_CHANGED), `the question carries the folder-changed reason: ${detail}`);
+    });
+
+    it('gives the usual restore question asked after the excluded-file one no folder-changed reason when the file gets history again while it is open', async () => {
+      const { path, older } = await fileWithVersions('history-again-no-reason');
+      const included = workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? [];
+      await excludeAndWait(path);
+      const confirms: ConfirmCall[] = [];
+      // Any usual question is cancelled, so nothing is written whatever Restore does.
+      cleanup.ui(hooks, 'confirm', (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        return Promise.resolve(false);
+      });
+      // The first answer is Restore and Keep a Copy, given after the file gets history again; any later one is Cancel.
+      const asks = scriptAsk(async (call) => {
+        if (call > 0) {
+          return undefined;
+        }
+        await cleanup.setting('exclude', included);
+        await waitFor(
+          () => !(workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
+          'the exclude setting without the file to reach this window',
+          5000,
+        );
+        return KEEP_COPY;
+      });
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+
+      assert.equal(asks.length, 1, `setup: the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+      assert.equal(confirms.length, 1, `the usual restore question was not asked after the file got history again: ${JSON.stringify(confirms)}`);
+      assert.equal(confirms[0]?.detail, USUAL_DETAIL, 'the usual question does not carry the usual detail alone');
+    });
+
     it('leaves the file alone when the file is excluded while the usual restore question is open and the next question is cancelled', async () => {
       const { path } = await restoreExcludedDuringConfirm('excluded-during-confirm-cancel', undefined);
 
@@ -665,6 +1042,20 @@ describe('restore commands', () => {
         assert.equal(asks.length, 2, `the question was not asked a second time: ${JSON.stringify(asks)}`);
         assert.ok(asks[0]?.detail?.includes(realDir), `setup: the first question doesn't name ${realDir}: ${asks[0]?.detail}`);
         assert.ok(asks[1]?.detail?.includes(movedDir), `the second question doesn't name ${movedDir}: ${asks[1]?.detail}`);
+      });
+
+      it('asks again, the detail starting with the folder-changed reason followed by the usual detail naming the new folder, and the first question has no reason', async () => {
+        const { path, asks, movedDir } = await restoreWithMovedDestination('excluded-moved-reason');
+
+        assert.equal(asks.length, 2, `the question was not asked a second time: ${JSON.stringify(asks)}`);
+        const first = asks[0]?.detail ?? '';
+        assert.ok(!first.includes(FOLDER_CHANGED), `the first question carries the folder-changed reason: ${first}`);
+        assert.equal(
+          asks[1]?.detail,
+          `${movedReason(path)} Restore and Keep a Copy also keeps the current content as a version in ${movedDir}. ` +
+            'Restore Without a Copy keeps nothing; for an open file, Undo still brings the content back. Cancel changes nothing.',
+          'the second question does not start with the reason followed by the usual detail',
+        );
       });
 
       it('leaves the file alone when the version folder changed and the second question is cancelled', async () => {

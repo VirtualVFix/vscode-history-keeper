@@ -3,7 +3,7 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { commands, ConfigurationTarget, extensions, Range, TabInputTextDiff, Uri, window, workspace } from 'vscode';
+import { commands, ConfigurationTarget, extensions, Range, TabInputTextDiff, Uri, window, workspace, type FileSystem } from 'vscode';
 import { CONFIG_SECTION, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryKeeperApi, HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
@@ -138,6 +138,28 @@ export function recordMessages(cleanup: Cleanup, hooks: HooksTestHooks): UiCall[
     });
   }
   return calls;
+}
+
+/**
+ * Replaces methods of `workspace.fs` with the ones `override` returns for the real file system, and puts the real one
+ * back on clean-up. The extension and its tests share one `vscode` API object, so the extension's file access goes
+ * through the replacement too. The file system object itself is frozen, so the `fs` getter of `workspace` is redefined.
+ */
+export function replaceWorkspaceFs(cleanup: Cleanup, override: (real: FileSystem) => Partial<FileSystem>): void {
+  const target = workspace as object;
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'fs');
+  assert.ok(descriptor?.configurable === true, "setup: workspace.fs can't be replaced in this VS Code");
+  const real = workspace.fs;
+  const fields: PropertyDescriptorMap = {};
+  for (const [key, value] of Object.entries(override(real))) {
+    fields[key] = { value, enumerable: true };
+  }
+  const replaced = Object.create(real, fields) as FileSystem;
+  Object.defineProperty(target, 'fs', { configurable: true, enumerable: descriptor.enumerable, get: () => replaced });
+  cleanup.defer(() => {
+    Object.defineProperty(target, 'fs', descriptor);
+  });
+  assert.equal(workspace.fs, replaced, 'setup: workspace.fs was not replaced');
 }
 
 /** Polls `condition` every 50 ms until it's true, or fails after `timeoutMs` with `what`. */

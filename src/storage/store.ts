@@ -199,9 +199,14 @@ export class VscodeHistoryStore implements HistoryStore {
     }
   }
 
-  /** The roots that sit behind a symbolic link, with their real paths. */
+  /**
+   * The roots that sit behind a symbolic link, with their real paths. A root that can't be resolved (a dangling link, a
+   * loop) has no alias and doesn't stop the others: the storage guard refuses it and logs that.
+   */
   private async resolveAliases(roots: readonly string[]): Promise<RootAlias[]> {
-    const resolved = await Promise.all(roots.map(async (root) => ({ root, real: await this.fs.realPath(root) })));
+    const resolved = await Promise.all(
+      roots.map(async (root) => ({ root, real: await this.fs.realPath(root).catch(() => root) })),
+    );
     return resolved.filter(({ root, real }) => real !== root);
   }
 

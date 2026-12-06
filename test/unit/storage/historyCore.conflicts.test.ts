@@ -5,7 +5,7 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { folderRootName } from '../../../src/core/storage/layout';
 import { FakeFileSystem } from './fakeFileSystem';
-import { ALPHA, ALPHA_HASH, DATA, harness, sidecarText, utf8, type Harness } from './helpers';
+import { ALPHA, ALPHA_HASH, DATA, harness, isStagedCopyOf, sidecarText, utf8, type Harness } from './helpers';
 
 const HIST = '/w/alpha/.history';
 const DIR = `${HIST}/src`;
@@ -335,9 +335,9 @@ describe('HistoryCore.moveHistory: a version move that fails after its sidecar m
     h.fs.writeOutside(MAIN_T1, utf8('exact payload'));
     h.fs.writeOutside(`${MAIN_T1}.meta.json`, AGENT_LABEL);
     h.fs.writeOutside(APP, 'renamed');
-    // The rename fails, and so does the copy the move falls back to.
+    // The rename fails, and so does the copy the move falls back to: its staged write next to the new name.
     h.fs.failNext('rename', (call) => call.path === MAIN_T1);
-    h.fs.failNext('writeFile', (call) => call.path === APP_T1);
+    h.fs.failNext('writeFile', isStagedCopyOf(APP_T1));
   }
 
   it('HK-28 keeps the version readable at the old name with its kind, note and source when its move fails', async () => {

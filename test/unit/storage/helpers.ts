@@ -4,8 +4,9 @@ import * as path from 'node:path';
 import type { HistoryChange } from '../../../src/contracts';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
 import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
+import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import { DEFAULT_SETTINGS, type ProjectInfo, type Version, type VersionKind } from '../../../src/model';
-import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
+import { FakeFileSystem, RecordingLog, type FsCall } from './fakeFileSystem';
 
 export { utf8 } from './fakeFileSystem';
 
@@ -139,4 +140,16 @@ export function sidecarText(meta: Record<string, unknown>): string {
 /** The paths of these versions, in order. */
 export function pathsOf(versions: readonly Version[]): string[] {
   return versions.map((v) => v.versionPath);
+}
+
+/**
+ * Accepts the staged write of a move's copy fallback for `destination`: `<name>.<unique>.hk-tmp` in the same folder. The
+ * copy lands there before it is renamed into place, so failing this write fails the copy with nothing at `destination`.
+ * The unique part has no dots, so a staged sidecar (`<name>.meta.json.<unique>.hk-tmp`) doesn't match.
+ */
+export function isStagedCopyOf(destination: string): (call: FsCall) => boolean {
+  const folder = path.posix.dirname(destination);
+  const escaped = path.posix.basename(destination).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const stagedName = new RegExp(`^${escaped}\\.[A-Za-z0-9-]+${TEMP_SUFFIX.replace(/\./g, '\\.')}$`);
+  return (call) => path.posix.dirname(call.path) === folder && stagedName.test(path.posix.basename(call.path));
 }
