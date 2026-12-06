@@ -357,15 +357,23 @@ describe('HK-21: bundled third-party code keeps its license notice', () => {
 describe('The .vsix file list', () => {
   const WITHOUT_ICON = ['CHANGELOG.md', 'LICENSE', 'README.md', 'ThirdPartyNotices.txt', 'package.json'];
 
-  it('ships only dist/, package.json, README.md, CHANGELOG.md, LICENSE, ThirdPartyNotices.txt and the icon', function () {
+  it('ships only dist/, package.json, README.md, CHANGELOG.md, LICENSE, ThirdPartyNotices.txt, the icon and the activity bar icon', function () {
     this.timeout(90000);
     const files = packagedFiles();
     for (const required of WITHOUT_ICON) {
       assert.ok(files.includes(required), `packaged: ${files.join(', ')}`);
     }
     // dist/extension.js is there only after a bundle, so it isn't required, but nothing else may ship.
-    const extra = files.filter((f) => !WITHOUT_ICON.includes(f) && f !== 'images/icon.png' && f !== 'dist/extension.js');
+    const extra = files.filter(
+      (f) => !WITHOUT_ICON.includes(f) && f !== 'images/icon.png' && f !== 'images/activitybar.svg' && f !== 'dist/extension.js',
+    );
     assert.deepEqual(extra, [], 'the .vsix would ship files outside the list');
+  });
+
+  it('ships images/activitybar.svg, the activity bar icon', function () {
+    this.timeout(90000);
+    const files = packagedFiles();
+    assert.ok(files.includes('images/activitybar.svg'), `packaged: ${files.join(', ')}`);
   });
 
   it('keeps scripts/, release-notes.md and release-asset.json out of the .vsix', function () {
@@ -396,7 +404,7 @@ describe('The .vsix file list', () => {
       cpSync(path.join(ROOT, 'LICENSE'), path.join(dir, 'LICENSE'));
       const pkg = { name: 'sample', version: '1.0.0', publisher: 'sample', engines: { vscode: '^1.81.0' }, icon: 'images/icon.png' };
       writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
-      const shipped = ['README.md', 'CHANGELOG.md', 'ThirdPartyNotices.txt', 'dist/extension.js', 'images/icon.png'];
+      const shipped = ['README.md', 'CHANGELOG.md', 'ThirdPartyNotices.txt', 'dist/extension.js', 'images/activitybar.svg', 'images/icon.png'];
       const stray = ['notes.txt', '.claude/settings.local.json', '.env', 'dist/extension.js.map', 'dist/other.js', 'images/icon.svg', 'src/extension.ts', 'docs/x.md'];
       for (const file of [...shipped, ...stray]) {
         mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
@@ -405,7 +413,16 @@ describe('The .vsix file list', () => {
       const vsce = path.join(ROOT, 'node_modules', '@vscode', 'vsce', 'vsce');
       const output = execFileSync(process.execPath, [vsce, 'ls', '--no-dependencies'], { cwd: dir, encoding: 'utf8', timeout: 60000 });
       const files = output.split('\n').map((l) => l.trim()).filter((l) => l !== '');
-      assert.deepEqual(files.sort(), ['CHANGELOG.md', 'LICENSE', 'README.md', 'ThirdPartyNotices.txt', 'dist/extension.js', 'images/icon.png', 'package.json']);
+      assert.deepEqual(files.sort(), [
+        'CHANGELOG.md',
+        'LICENSE',
+        'README.md',
+        'ThirdPartyNotices.txt',
+        'dist/extension.js',
+        'images/activitybar.svg',
+        'images/icon.png',
+        'package.json',
+      ]);
     });
   });
 
@@ -415,7 +432,16 @@ describe('The .vsix file list', () => {
       .map((l) => l.trim())
       .filter((l) => l !== '' && !l.startsWith('#'));
     assert.equal(lines[0], '**');
-    assert.deepEqual(lines.slice(1).sort(), ['!CHANGELOG.md', '!LICENSE', '!README.md', '!ThirdPartyNotices.txt', '!dist/extension.js', '!images/icon.png', '!package.json']);
+    assert.deepEqual(lines.slice(1).sort(), [
+      '!CHANGELOG.md',
+      '!LICENSE',
+      '!README.md',
+      '!ThirdPartyNotices.txt',
+      '!dist/extension.js',
+      '!images/activitybar.svg',
+      '!images/icon.png',
+      '!package.json',
+    ]);
   });
 
   // Fails until images/icon.png is added and package.json points to it.
