@@ -3,11 +3,12 @@
 // which tools touch the release artifact. A small indentation-based reader splits jobs and steps; it
 // covers the plain YAML these files use, no anchors or flow mappings.
 import * as assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeRelease, type UploadMode } from './fakeGh';
+import { assertCiScriptExists, CI_INTEGRATION_SCRIPT, envWithFakeNpm, installFakeNpm } from './fakeIntegration';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 const WORKFLOWS = path.join(ROOT, '.github', 'workflows');
@@ -1734,47 +1735,100 @@ describe('ci.yml', () => {
       return toMap(mappingEntries(j.fields.get('strategy')?.body ?? []));
     }
 
-    /** Values of `strategy.matrix.<key>` in a job, from a plain list or `include` entries. */
-    function matrixValues(j: Job, key: string): string[] {
-      const matrix = toMap(mappingEntries(strategyOf(j).get('matrix')?.body ?? []));
-      const values = plainList(matrix.get(key));
-      for (const item of sequenceItems(matrix.get('include')?.body ?? [])) {
-        const value = toMap(mappingEntries(item)).get(key);
-        if (value) {
-          values.push(scalar(value));
+    /**
+     * The `strategy.matrix` combinations of a job, as GitHub builds them: the listed keys crossed, then each `include`
+     * row merged into every original combination it doesn't contradict, or added as a combination of its own.
+     */
+    function matrixRows(j: Job): Array<Map<string, string>> {
+      const matrix = mappingEntries(strategyOf(j).get('matrix')?.body ?? []);
+      const listed = matrix.filter((e) => e.key !== 'include' && e.key !== 'exclude');
+      let original: Array<Map<string, string>> = listed.length > 0 ? [new Map()] : [];
+      for (const entry of listed) {
+        original = original.flatMap((row) => plainList(entry).map((value) => new Map([...row, [entry.key, value]])));
+      }
+      const originalKeys = new Set(listed.map((e) => e.key));
+      const added: Array<Map<string, string>> = [];
+      for (const item of sequenceItems(matrix.find((e) => e.key === 'include')?.body ?? [])) {
+        const extra = new Map(mappingEntries(item).map((e) => [e.key, scalar(e)] as const));
+        const fits = original.filter((row) => [...extra].every(([key, value]) => !originalKeys.has(key) || row.get(key) === value));
+        for (const row of fits) {
+          for (const [key, value] of extra) {
+            row.set(key, value);
+          }
+        }
+        if (fits.length === 0) {
+          added.push(extra);
         }
       }
-      return values;
+      return [...original, ...added];
+    }
+
+    const MATRIX_REF = /\$\{\{\s*matrix\.([\w-]+)\s*\}\}/g;
+
+    /** `text` with every `${{ matrix.<key> }}` replaced by the row's value; a key the row lacks is empty. */
+    function withMatrix(text: string, row: ReadonlyMap<string, string>): string {
+      return text.replace(MATRIX_REF, (_whole, key: string) => row.get(key) ?? '');
+    }
+
+    /** True when `text` holds a `${{ matrix.<key> }}`. */
+    function usesMatrix(text: string): boolean {
+      // A fresh copy: the global MATRIX_REF keeps lastIndex between test() calls.
+      return new RegExp(MATRIX_REF.source).test(text);
+    }
+
+    /** `text` with every `$NAME` and `${NAME}` in `env` replaced by its value; other variables stay as written. */
+    function withEnv(text: string, env: ReadonlyMap<string, string>): string {
+      return text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (whole, a?: string, b?: string) => env.get(a ?? b ?? '') ?? whole);
+    }
+
+    /** A `node scripts/ci-integration.mjs <args>` call; group 1 is the rest of the line. */
+    const CI_SCRIPT_CALL = /\bnode\s+["']?(?:\.\/)?scripts\/ci-integration\.mjs["']?(?=\s|$)(.*)$/;
+
+    /** The value of `--<name> <v>` or `--<name>=<v>` in `args`, or undefined. */
+    function optionValue(args: readonly string[], name: string): string | undefined {
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i] ?? '';
+        if (arg === `--${name}`) {
+          return args[i + 1];
+        }
+        if (arg.startsWith(`--${name}=`)) {
+          return arg.slice(name.length + 3);
+        }
+      }
+      return undefined;
     }
 
     /** One integration run: the VS Code version it targets, its command line and where it is. */
     interface IntegrationRun {
       version: string;
-      /** The command line with env vars and the matrix value filled in. */
+      /** The command line with env vars and the matrix row filled in. */
       line: string;
-      /** True when the run comes from a matrix entry. */
+      /** The arguments after `scripts/ci-integration.mjs`, quotes removed. */
+      args: string[];
+      /** True when the run comes from a matrix row. */
       fromMatrix: boolean;
+      /** The matrix row the run comes from; empty outside a matrix. */
+      row: Map<string, string>;
       job: Job;
       step: Step;
     }
 
-    /** Every `npm run test:integration` in ci.yml, expanded over env vars and the job matrix. */
+    /** Every `node scripts/ci-integration.mjs` call in ci.yml, expanded over the job's matrix rows and env vars. */
     function integrationRuns(): IntegrationRun[] {
       const runs: IntegrationRun[] = [];
       for (const { job: j, step } of allSteps(ci())) {
         const env = new Map([...j.env, ...step.env]);
         for (const raw of logicalLines(step.run)) {
-          if (!/npm run test:integration\b/.test(raw)) {
+          if (raw.trimStart().startsWith('#') || !CI_SCRIPT_CALL.test(raw)) {
             continue;
           }
-          const line = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (whole, a?: string, b?: string) => {
-            return env.get(a ?? b ?? '') ?? whole;
-          });
-          const matrixRef = /\$\{\{\s*matrix\.([\w-]+)\s*\}\}/.exec(line);
-          const lines = matrixRef ? matrixValues(j, matrixRef[1] ?? '').map((v) => line.replace(matrixRef[0], v)) : [line];
-          for (const concrete of lines) {
-            const version = /--code-version[= ]["']?([^\s"']+)/.exec(concrete)?.[1] ?? 'stable';
-            runs.push({ version, line: concrete, fromMatrix: matrixRef !== null, job: j, step });
+          const fromMatrix = [raw, ...env.values()].some(usesMatrix);
+          for (const row of fromMatrix ? matrixRows(j) : [new Map<string, string>()]) {
+            const rowEnv = new Map([...env].map(([key, value]) => [key, withMatrix(value, row)] as const));
+            const line = withEnv(withMatrix(raw, row), rowEnv);
+            const args = shellWords((CI_SCRIPT_CALL.exec(line)?.[1] ?? '').split(/[;|&]/)[0] ?? '');
+            const version = optionValue(args, 'code-version') ?? 'stable';
+            runs.push({ version, line, args, fromMatrix, row, job: j, step });
           }
         }
       }
@@ -1830,10 +1884,98 @@ describe('ci.yml', () => {
     it('HK-27: every integration run runs every test config: no --label, --config or test filter', () => {
       const narrowing = /^(--label|-l|--config|--grep|-g|--fgrep|-f|--invert|-i|--dry-run|--list-configuration)(=.*)?$/;
       for (const run of requiredRuns()) {
-        const args = shellWords(run.line.replace(/^.*?npm run test:integration\b/, ''));
-        const found = args.filter((a) => narrowing.test(a));
+        const found = run.args.filter((a) => narrowing.test(a));
         assert.deepEqual(found, [], `${run.version} run narrows the configs: ${run.line.trim()}`);
       }
+    });
+
+    describe('HK-30: integration runs through scripts/ci-integration.mjs', () => {
+      /**
+       * The default per-attempt limit, as the script's usage comment gives it (`--time-limit-seconds ... default <n>`).
+       * Fails unless the script's `DEFAULT_TIME_LIMIT_SECONDS` constant holds the same number.
+       */
+      function scriptDefaultLimitSeconds(): number {
+        assertCiScriptExists();
+        const text = readFileSync(CI_INTEGRATION_SCRIPT, 'utf8');
+        const match = /--time-limit-seconds\b[^\n]*?\bdefault(?:s to)?:?\s*(\d+)/i.exec(text);
+        assert.ok(match, 'the usage comment of ci-integration.mjs must give the default of --time-limit-seconds, like "default 900"');
+        const seconds = Number(match[1]);
+        assert.ok(Number.isInteger(seconds) && seconds > 0, `default time limit: ${match[1]}`);
+        const constant = /\bDEFAULT_TIME_LIMIT_SECONDS\s*=\s*(\d+)/.exec(text);
+        assert.ok(constant, 'ci-integration.mjs must set its default limit in DEFAULT_TIME_LIMIT_SECONDS = <n>');
+        assert.equal(Number(constant[1]), seconds, 'the usage comment and DEFAULT_TIME_LIMIT_SECONDS give different default time limits');
+        return seconds;
+      }
+
+      it('HK-30: ci.yml runs the integration tests only through ci-integration.mjs, never with a bare npm run test:integration', () => {
+        assert.ok(integrationRuns().length > 0, 'no step in ci.yml runs node scripts/ci-integration.mjs');
+        for (const { job: j, step } of allSteps(ci())) {
+          const bare = logicalLines(step.run).filter((line) => !line.trimStart().startsWith('#') && /npm run test:integration\b/.test(line));
+          assert.deepEqual(bare, [], `${j.name} step ${step.index} runs the integration tests without the time limit`);
+        }
+      });
+
+      it('HK-30: the CI calls pass no command after --, so the script runs its default npm run test:integration', () => {
+        for (const run of requiredRuns()) {
+          assert.ok(!run.args.includes('--'), `${run.version} run replaces the default command: ${run.line.trim()}`);
+        }
+      });
+
+      it('HK-30: each CI call makes the script run npm run test:integration -- --code-version <its version>', function () {
+        this.timeout(30_000);
+        for (const run of requiredRuns()) {
+          assertCiScriptExists();
+          const dir = mkdtempSync(path.join(tmpdir(), 'history-keeper-ci-call-'));
+          try {
+            const npm = installFakeNpm(dir);
+            const result = spawnSync(process.execPath, [CI_INTEGRATION_SCRIPT, ...run.args], {
+              cwd: ROOT,
+              env: envWithFakeNpm(npm),
+              encoding: 'utf8',
+              timeout: 20_000,
+            });
+            assert.equal(result.status, 0, `${run.version} run: exit ${result.status}:\n${result.stdout}${result.stderr}`);
+            assert.deepEqual(npm.calls(), [['run', 'test:integration', '--', '--code-version', run.version]], `${run.version} run: ${run.line.trim()}`);
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        }
+      });
+
+      it('HK-30: npm run test:integration, the default command, still clears out/ and runs vscode-test with every config', () => {
+        const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
+        const script = pkg.scripts?.['test:integration'] ?? '';
+        assert.match(script, /rmSync\(\s*['"]out['"]/, `test:integration must clear out/ first: ${script}`);
+        assert.match(script, /\bvscode-test\s*$/, `test:integration must end in a plain vscode-test: ${script}`);
+      });
+
+      it('HK-30: the 1.81.0 run passes --rerun-on-watcher-crash and the stable run does not', () => {
+        requiredRuns(); // fails first when a run is missing, so the loop below can't pass on nothing
+        for (const run of integrationRuns()) {
+          const reruns = run.args.includes('--rerun-on-watcher-crash');
+          assert.equal(reruns, run.version === '1.81.0', `${run.version} run: ${run.line.trim()}`);
+        }
+      });
+
+      it("HK-30: the integration job's timeout-minutes is more than two attempts at the per-attempt time limit", () => {
+        const defaultLimit = scriptDefaultLimitSeconds();
+        for (const run of requiredRuns()) {
+          const passed = optionValue(run.args, 'time-limit-seconds');
+          const limit = passed === undefined ? defaultLimit : Number(passed);
+          assert.ok(Number.isFinite(limit) && limit > 0, `${run.version} run: --time-limit-seconds ${passed}`);
+          const timeout = scalar(run.job.fields.get('timeout-minutes'));
+          const minutes = Number(timeout);
+          assert.ok(Number.isFinite(minutes) && minutes > 0, `${run.job.name}: job timeout-minutes is ${timeout || 'not set'}`);
+          assert.ok(minutes * 60 > 2 * limit, `${run.version} run: job timeout ${minutes} min is not above two attempts of ${limit} s`);
+        }
+      });
+
+      it('HK-30: the integration job keeps the check names integration (stable) and integration (1.81.0)', () => {
+        for (const run of requiredRuns()) {
+          const name = withMatrix(scalar(run.job.fields.get('name')), run.row);
+          assert.equal(name, `integration (${run.version})`, `${run.version} run: job name ${scalar(run.job.fields.get('name'))}`);
+        }
+      });
     });
   });
 });

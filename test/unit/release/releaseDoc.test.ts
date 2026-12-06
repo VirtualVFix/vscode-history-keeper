@@ -219,6 +219,51 @@ describe('release guide (docs/release-history-keeper.md)', () => {
     });
   });
 
+  describe('HK-30: integration time limit and rerun', () => {
+    const FREEZE = /\b(freez\w*|froze|frozen|hangs?|hung|stuck)\b/i;
+    const RERUNS = /\b(re-?runs?|re-?ran|runs? (again|once more)|retr(y|ies|ied))\b/i;
+    const NEGATION = /\b(never|not|no)\b|n't\b/i;
+
+    it('HK-30: says each integration run has a time limit', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\btime limit\b|\blimit of \d+ minutes\b|\b\d+[- ]minute limit\b/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say each integration run has a time limit');
+    });
+
+    it('HK-30: says a frozen run is killed and fails', () => {
+      const text = sentences(region(/\bCI\b/)).filter((s) => FREEZE.test(s));
+      assert.ok(
+        text.some((s) => /\bkill\w*/i.test(s)),
+        'the CI section must say a run that freezes is killed',
+      );
+      assert.ok(
+        text.some((s) => /\bfail\w*/i.test(s)),
+        'the CI section must say a run that freezes fails',
+      );
+    });
+
+    it("HK-30: says the 1.81.0 run reruns once when VS Code's file watcher crashed", () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          /\b1\.81\.0\b/.test(block) &&
+          RERUNS.test(block) &&
+          /\bfile watcher\b/i.test(block) &&
+          /\bcrash\w*/i.test(block) &&
+          /\b(once|one (more )?(time|rerun|re-run|retry|attempt))\b/i.test(block),
+      );
+      assert.ok(found.length > 0, 'no paragraph of the CI section says the 1.81.0 run reruns once after a file watcher crash');
+    });
+
+    it('HK-30: says the stable run never reruns', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => /\bstable\b/.test(s) && RERUNS.test(s) && NEGATION.test(s));
+      assert.ok(found.length > 0, "the CI section must say the stable run doesn't rerun");
+    });
+
+    it('HK-30: says a rerun shows as a warning on the run', () => {
+      const found = sentences(region(/\bCI\b/)).filter((s) => RERUNS.test(s) && /\bwarning\b/i.test(s));
+      assert.ok(found.length > 0, 'the CI section must say a rerun shows as a warning');
+    });
+  });
+
   describe('First release', () => {
     it('First release: says the first release uses the minor bump, which gives 0.1.0, not a patch', () => {
       const found = sentences(region(/\bCutting a release\b/i)).filter(
