@@ -42,7 +42,19 @@ export interface SaveRequest {
    * time (a storage move ran first), nothing is kept and the reason is `moved`.
    */
   readonly versionDir?: string;
+  /**
+   * Whether the file got history when the user was asked, by `enabled`, `exclude` and the storage roots. When the file's
+   * eligibility is another one at write time (a setting changed while the save waited), nothing is kept and the reason
+   * is `eligibilityChanged`. Checked with `versionDir`, before the source is read.
+   */
+  readonly eligibility?: HistoryEligibility;
 }
+
+/**
+ * Whether a file gets history: `allowed`, or the setting that keeps it from getting any (`exclude`, `enabled`), or
+ * `storage` for a path inside a storage root.
+ */
+export type HistoryEligibility = 'allowed' | 'exclude' | 'enabled' | 'storage';
 
 /** Why `saveVersion` kept nothing. */
 export type SkipReason =
@@ -55,7 +67,9 @@ export type SkipReason =
   /** The source is inside a storage root. */
   | 'insideStorage'
   /** `versionDir` was given and the file's version folder is another one now. */
-  | 'moved';
+  | 'moved'
+  /** `eligibility` was given and the file's eligibility is another one now. */
+  | 'eligibilityChanged';
 
 /** What `saveVersion` did. */
 export type SaveOutcome =
