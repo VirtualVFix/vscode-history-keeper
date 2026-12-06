@@ -19,6 +19,7 @@ export class BurstDetector {
   private readonly recent = new Map<string, number>();
   private bursting = false;
   private lastChange = Number.NEGATIVE_INFINITY;
+  private lastStart = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly options: BurstOptions = DEFAULT_BURST) {}
 
@@ -46,7 +47,16 @@ export class BurstDetector {
     // Paths are not tracked during a burst, so a huge install does not grow the map.
     this.recent.clear();
     this.bursting = true;
+    this.lastStart = now;
     return true;
+  }
+
+  /**
+   * Whether a burst started at or after `time`. Stays true once the burst ended. A file that was quiet before a rolling
+   * burst showed itself asks this with its last change time, so it can tell its change belonged to the burst.
+   */
+  startedSince(time: number): boolean {
+    return this.lastStart >= time;
   }
 
   /** Whether a burst runs at `now`. */

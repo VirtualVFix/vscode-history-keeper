@@ -60,6 +60,29 @@ export type SaveOutcome =
     }
   | { readonly saved: false; readonly reason: SkipReason };
 
+/** What a storage move or a relocate left at its old place. */
+export interface MoveReport {
+  /**
+   * Paths left where they were because something different was in the way at the new place (another version with the
+   * same name, a folder against a file). Each is also named in the log. Empty when everything moved.
+   */
+  readonly left: readonly string[];
+}
+
+/** A storage move that stopped part way, kept across reloads until it finishes or the user keeps both. */
+export interface PendingMove {
+  /** Where the move started. */
+  readonly previous: StorageTarget;
+  /** Where it was going. */
+  readonly next: StorageTarget;
+  /** Storage roots that already sit under `next`, as their paths there. */
+  readonly moved: readonly string[];
+  /** Storage roots still to move, as their paths where they sit now (under `previous`, or where an earlier move left them). */
+  readonly pending: readonly string[];
+  /** Where `_external` sits now. */
+  readonly externalAt: string;
+}
+
 /**
  * The history of this window's files, on disk. Every method reads or writes files, so they're all async.
  * Paths are absolute, as `Uri.fsPath` gives them.
@@ -103,17 +126,32 @@ export interface HistoryStore extends Disposable {
   purge(): Promise<number>;
   /** Moves the history of a renamed or moved file or folder, between projects and `_external` too. */
   moveHistory(oldPath: string, newPath: string): Promise<void>;
-  /** True when `historyKeeper.storage.*` no longer match `target`. */
+  /** True when `historyKeeper.storage.*` no longer match `target`, or a storage move is pending. */
   storageSettingsChanged(): boolean;
+  /** The target `historyKeeper.storage.*` resolve to now, which `applyStorageSettings` would switch to. */
+  settingsTarget(): StorageTarget;
+  /** The storage move that stopped part way, or undefined. While one is pending, each root is read where it sits now. */
+  pendingMove(): PendingMove | undefined;
   /**
-   * Starts writing where the settings say now. With `move`, first moves the history of this window's projects and of
-   * `_external` from the old target to the new one, merging folders. Fires one change.
+   * Starts writing at `to` (default: where the settings say now). With `move`, first moves the history of this window's
+   * projects and of `_external` from where each sits now to `to`, merging folders: an entry that clashes with a
+   * different one stays where it was and is reported in `left`. A move that fails part way stays pending across
+   * reloads, and the next call resumes it. Without `move`, a pending move is dropped and its roots stay where they
+   * are. Fires one change.
    */
-  applyStorageSettings(move: boolean): Promise<void>;
-  /** `folder` mode storage roots whose `project.json` names no open project, for Relocate Project. Empty in `project` mode. */
+  applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport>;
+  /**
+   * `folder` mode storage roots whose `project.json` names no open project, for Relocate Project: folders directly in
+   * the storage folder whose name is the name and hash of the absolute root their `project.json` gives. Empty in
+   * `project` mode.
+   */
   orphanRoots(): Promise<readonly { readonly root: string; readonly project: ProjectInfo }[]>;
-  /** Renames a `folder` mode storage root to `project`'s name and hash, and rewrites its `project.json`. */
-  relocate(oldRoot: string, project: ProjectInfo): Promise<void>;
+  /**
+   * Merges a `folder` mode orphan root into `project`'s storage root and writes that root's `project.json`. Entries
+   * that clash stay in the old root, reported in `left`, and the old root keeps its `project.json` so it can be
+   * relocated again once they are sorted out.
+   */
+  relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport>;
 }
 
 /** The History view's selection, which Compare Selected reads when it runs from the palette. */

@@ -21,12 +21,13 @@ export function statEntryType(type: number, bits: FileTypeBits): EntryType | und
 
 /**
  * The type a folder listing reports. A link to a folder, and a link whose target is missing, are `symlink`: a walk
- * leaves them alone and a move renames the link itself. A link to a file is a `file`.
+ * leaves them alone and a move renames the link itself. A link to a file is a `fileLink`: never a version, never read
+ * through, and moved as itself.
  */
 export function listedEntryType(type: number, bits: FileTypeBits): ListedEntryType {
   const target = statEntryType(type, bits);
-  if ((type & bits.SymbolicLink) !== 0 && target !== 'file') {
-    return 'symlink';
+  if ((type & bits.SymbolicLink) !== 0) {
+    return target === 'file' ? 'fileLink' : 'symlink';
   }
   return target ?? 'file';
 }

@@ -1,12 +1,16 @@
 // HistoryCore storage target: layout calls, the target and settings, storage switches with and without moving,
 // orphan roots, relocate, and what a change on disk means for listeners.
 import * as assert from 'node:assert/strict';
+import * as path from 'node:path';
+import { folderRootName } from '../../../src/core/storage/layout';
 import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, FALLBACK, harness, plain, sidecarText, type Harness } from './helpers';
 import type { ProjectInfo } from '../../../src/model';
 
 const T1 = '20261201090000';
 const T2 = '20261202090000';
 const ALPHA_ROOT = `${DATA}/alpha-${ALPHA_HASH}`;
+/** The storage root of the closed project `/w/old`, named from its root as the store names it. */
+const OLD_ROOT_DIR = `${DATA}/${folderRootName('/w/old', path.posix)}`;
 const CHECKPOINT = sidecarText({ kind: 'checkpoint', note: 'before refactor' });
 
 describe('HistoryCore layout calls', () => {
@@ -282,10 +286,13 @@ describe('HistoryCore.applyStorageSettings', () => {
 });
 
 describe('HistoryCore.orphanRoots', () => {
+  /** The folder of the closed project `/w/old`: named like its root, as a root the store wrote is. */
+  const OLD_DIR = OLD_ROOT_DIR;
+
   /** An orphan root, alpha's own root, a broken one, one without project.json, and _external with a project.json. */
   function seed(h: Harness): void {
-    h.fs.writeOutside(`${DATA}/old-1234abcd/project.json`, JSON.stringify({ name: 'old', root: '/w/old' }, null, 2));
-    h.fs.writeOutside(`${DATA}/old-1234abcd/a_${T1}.ts`, 'a');
+    h.fs.writeOutside(`${OLD_DIR}/project.json`, JSON.stringify({ name: 'old', root: '/w/old' }, null, 2));
+    h.fs.writeOutside(`${OLD_DIR}/a_${T1}.ts`, 'a');
     h.fs.writeOutside(`${ALPHA_ROOT}/project.json`, JSON.stringify(ALPHA));
     h.fs.writeOutside(`${DATA}/broken-00000000/project.json`, '{ not json');
     h.fs.writeOutside(`${DATA}/norootfield-11111111/project.json`, JSON.stringify({ name: 'x' }));
@@ -297,12 +304,18 @@ describe('HistoryCore.orphanRoots', () => {
   it('lists folder mode roots whose project.json names no open project', async () => {
     const h = harness({ settings: { storageMode: 'folder', storageFolder: DATA } });
     seed(h);
-    assert.deepEqual(plain(await h.core.orphanRoots()), [{ root: `${DATA}/old-1234abcd`, project: { name: 'old', root: '/w/old' } }]);
+    assert.deepEqual(plain(await h.core.orphanRoots()), [{ root: OLD_DIR, project: { name: 'old', root: '/w/old' } }]);
   });
 
   it('skips a root whose project.json names an open project even under another folder name', async () => {
     const h = harness({ settings: { storageMode: 'folder', storageFolder: DATA } });
     h.fs.writeOutside(`${DATA}/copied-99999999/project.json`, JSON.stringify(ALPHA));
+    assert.deepEqual(await h.core.orphanRoots(), []);
+  });
+
+  it('skips the storage root of an open project, which is the only folder its root can name', async () => {
+    const h = harness({ settings: { storageMode: 'folder', storageFolder: DATA } });
+    h.fs.writeOutside(`${ALPHA_ROOT}/project.json`, JSON.stringify(ALPHA));
     assert.deepEqual(await h.core.orphanRoots(), []);
   });
 
@@ -319,7 +332,7 @@ describe('HistoryCore.orphanRoots', () => {
 });
 
 describe('HistoryCore.relocate', () => {
-  const OLD_ROOT = `${DATA}/old-1234abcd`;
+  const OLD_ROOT = OLD_ROOT_DIR;
 
   function seed(h: Harness): void {
     h.fs.writeOutside(`${OLD_ROOT}/project.json`, JSON.stringify({ name: 'old', root: '/w/old' }));
@@ -390,6 +403,45 @@ describe('HistoryCore.relocate', () => {
     seed(h);
     await h.core.relocate(OLD_ROOT, ALPHA);
     assert.deepEqual(plain(h.changes), [{}]);
+  });
+});
+
+describe("HistoryCore orphan roots while a pending move puts an open project's root elsewhere (L6)", () => {
+  /** The folder named after beta's root in /data, the folder the pending move started from. */
+  const BETA_NAMED = `${DATA}/${folderRootName(BETA.root, path.posix)}`;
+
+  /**
+   * Folder mode with a pending move from /data to /data2 in which beta's root already moved, so beta's root sits in
+   * /data2. /data still holds a folder named after beta's root, with a `project.json` that names beta: another window
+   * wrote it, or it was left behind.
+   */
+  function pendingHarness(): Harness {
+    const journal = {
+      previous: { mode: 'folder', folder: DATA },
+      next: { mode: 'folder', folder: '/data2' },
+      done: [BETA.root],
+      elsewhere: {},
+    };
+    const h = harness({
+      settings: { storageMode: 'folder', storageFolder: '/data2' },
+      moveJournal: { read: () => journal, write: () => Promise.resolve() },
+    });
+    h.fs.writeOutside(`${BETA_NAMED}/project.json`, JSON.stringify(BETA, null, 2) + '\n');
+    h.fs.writeOutside(`${BETA_NAMED}/util_${T1}.ts`, 'beta util');
+    return h;
+  }
+
+  it('L6 does not list it as an orphan root, because beta is open', async () => {
+    const h = pendingHarness();
+    assert.equal(h.core.target.folder, DATA, 'setup: the pending move should start from /data');
+    assert.deepEqual(await h.core.orphanRoots(), []);
+  });
+
+  it('L6 relocate rejects it and leaves its contents in place', async () => {
+    const h = pendingHarness();
+    await assert.rejects(h.core.relocate(BETA_NAMED, ALPHA), /not the root of a project that is closed/);
+    assert.equal(h.fs.text(`${BETA_NAMED}/util_${T1}.ts`), 'beta util');
+    assert.equal(h.fs.isFolder(ALPHA_ROOT), false);
   });
 });
 

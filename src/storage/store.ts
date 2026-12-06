@@ -2,10 +2,11 @@
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
-import type { HistoryChange, HistoryStore, Log, SaveOutcome, SaveRequest, StorageTarget } from '../contracts';
+import type { HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
+import { STATE_KEYS } from '../constants';
 import { DEFAULT_STORAGE_SUBFOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
 import { readSettings } from '../shared/settings';
 import { createVscodeFileSystem } from './vscodeFileSystem';
@@ -55,6 +56,11 @@ export class VscodeHistoryStore implements HistoryStore {
       fallbackFolder: path.join(context.globalStorageUri.fsPath, DEFAULT_STORAGE_SUBFOLDER),
       log,
       notify: (change) => this.emitter.fire(change),
+      // A storage move that stops part way survives a reload in the workspace state.
+      moveJournal: {
+        read: () => context.workspaceState.get<unknown>(STATE_KEYS.pendingStorageMove),
+        write: (value) => Promise.resolve(context.workspaceState.update(STATE_KEYS.pendingStorageMove, value)),
+      },
     });
     this.listeners.push(
       workspace.onDidChangeWorkspaceFolders(() => {
@@ -124,16 +130,28 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.storageSettingsChanged();
   }
 
-  async applyStorageSettings(move: boolean): Promise<void> {
-    await this.core.applyStorageSettings(move);
-    await this.rebuildWatchers();
+  settingsTarget(): StorageTarget {
+    return this.core.targetFromSettings();
+  }
+
+  pendingMove(): PendingMove | undefined {
+    return this.core.pendingMove();
+  }
+
+  async applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport> {
+    try {
+      return await this.core.applyStorageSettings(move, to);
+    } finally {
+      // Roots sit in other places after a move, and after one that stopped part way too.
+      await this.rebuildWatchers();
+    }
   }
 
   orphanRoots(): Promise<readonly OrphanRoot[]> {
     return this.core.orphanRoots();
   }
 
-  relocate(oldRoot: string, project: ProjectInfo): Promise<void> {
+  relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport> {
     return this.core.relocate(oldRoot, project);
   }
 
@@ -159,8 +177,11 @@ export class VscodeHistoryStore implements HistoryStore {
     const generation = this.generation;
     const roots = this.core.storageRoots();
     const aliases = await this.resolveAliases(roots);
-    // A watcher needs an existing base folder to start on, so the storage folder comes first.
-    await this.fs.createDirectory(this.core.target.folder).catch(() => undefined);
+    // A watcher needs an existing base folder to start on, so the storage folders come first: a move that stopped part
+    // way has roots in two of them.
+    for (const folder of this.core.storageFolders()) {
+      await this.fs.createDirectory(folder).catch(() => undefined);
+    }
     if (generation !== this.generation || this.disposed) {
       return;
     }

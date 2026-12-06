@@ -165,13 +165,14 @@ Next to a version there can be a sidecar, `<version file name>.meta.json`, for e
 
 A sidecar exists only for a kind other than `save`, or when there is a note or a source. Delete, purge, rename and storage moves take it along. A sidecar that can't be read is ignored and its version counts as a `save`. The Output channel says so.
 
-Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for every project and for `_external` at once.
+Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for every project and for `_external` at once. A delete or a purge removes files one at a time, never a folder that still holds something, and never follows a link out of a storage root (see Limits).
 
 ### Moving history
 - Renaming or moving a file or a folder in VS Code moves its history along, when `historyKeeper.trackRenames` is on. Deleting a file keeps its history. The file then shows under the Deleted Files filter.
-- Changing `historyKeeper.storage.mode` or `historyKeeper.storage.folder` asks "Move existing history?" in a modal. The detail names where new versions go. Move takes the old versions to the new place, merged with what is there. Keep Both leaves the old versions where they are. Escape works like Keep Both. The question waits a second after the last change, so typing a path in the Settings editor asks once.
-- A move never deletes history to make room. When a file and a folder meet under one name, or a link makes the two places the same folder, the entry stays where it is and the Output channel says so.
-- Relocate Project is for a project folder that moved or was renamed in `folder` mode. The new folder gets a new hash, so the old storage folder looks like another project's. Open the project from its new place, run History: Relocate Project..., pick the old project (every storage folder whose project is not open is listed, with its root), then pick the open project that holds the files now. The old storage folder merges into the new one. In `project` mode `.history` moves with the folder, so there is nothing to relocate.
+- Changing `historyKeeper.storage.mode` or `historyKeeper.storage.folder` asks "Move existing history?" in a modal. The detail names where new versions go, and, when the storage folder changes, where `_external` sits now and where it goes. Move takes the old versions to the new place, merged with what is there. Keep Both leaves the old versions where they are. Escape works like Keep Both. The question waits a second after the last change, so typing a path in the Settings editor asks once. If the settings change again while the question is open, it asks again for the new place, so the history never goes to a place the question didn't name.
+- A move never deletes history to make room. Identical versions merge: a version with the same content, and the same note and kind, at the new place is not copied again. An entry that clashes with a different one at the new place stays where it was, and the Output channel names it. That is a different version with the same file name, or a file, a folder and a link under one name, or two places that are one folder through a link. After a storage switch, a message says how many entries stayed.
+- A move that stops part way is kept, not lost. The next window asks "Finish moving the history?". The detail lists the storage folders that moved and the ones still to move, and says where `_external` sits. Move finishes the move. Keep Both leaves the rest where it is. Closing the question without an answer decides nothing, and it comes back at the next start or the next settings change. An error that stops a move says how many storage folders moved, like "Moved: 2 of 5 roots".
+- Relocate Project is for a project folder that moved or was renamed in `folder` mode. The new folder gets a new hash, so the old storage folder looks like another project's. Open the project from its new place, run History: Relocate Project..., pick the old project (every storage folder whose project is not open is listed, with its root), then pick the open project that holds the files now. A storage folder is listed only when its name matches the root in its `project.json`. The old storage folder merges into the new one, with the same rules as above. When entries are left behind, the message says how many stayed and asks you to run Relocate Project again once they are sorted out. The old storage folder keeps its `project.json` until it is empty, so it stays in the list. In `project` mode `.history` moves with the folder, so there is nothing to relocate.
 
 ## The History view
 The view is called History. By default it has its own icon in the activity bar and fills the side bar. Set `historyKeeper.tree.location` to `explorer` to make it a section of the Explorer instead.
@@ -216,7 +217,7 @@ Compare Active File with Version..., with the newest version first, and each ver
 ![The versions of tax.ts in a quick pick, with relative times and kinds](docs/images/quick-pick.png)
 
 ## Changes made outside VS Code
-Another program can change a file while you work: a coding agent, a formatter run from a terminal, a code generator, a `git pull`. History Keeper watches each workspace folder. When a changed file has been quiet for one second, it keeps a version of kind `disk` ("Changed on disk"), unless the content is the same as the newest version.
+Another program can change a file while you work: a coding agent, a formatter run from a terminal, a code generator, a `git pull`. History Keeper watches each workspace folder. About 3 seconds after the last change to a file, it keeps a version of kind `disk` ("Changed on disk"), unless the content is the same as the newest version. The file is quiet for one second first, then its content is read, and the version is kept once the rest of the 3 second burst window has passed without a burst. A file that changes again starts its own wait, so two edits 2 seconds apart each get a version.
 
 `historyKeeper.captureExternalChanges` sets how far this goes:
 
@@ -227,7 +228,8 @@ Another program can change a file while you work: a coding agent, a formatter ru
 | `all` | Any file in a workspace folder changes on disk |
 
 - The usual rules apply: `enabled`, `exclude`, `maxFileSizeMB` and the storage roots.
-- A burst of more than 20 files within 3 seconds, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` once when it starts.
+- A burst of more than 20 files within 3 seconds, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` once when it starts. A burst shows itself at its 21st file, so the files that changed in the 3 seconds before it are skipped with it.
+- A file bigger than `maxFileSizeMB` is never read: its size is checked first.
 - A save, restore or rename that VS Code does itself doesn't count as a change on disk.
 - Files outside the workspace folders aren't watched.
 
@@ -276,7 +278,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.exclude` | Array of globs | see below | Files that never get history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path |
 | `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` keeps every version |
 | `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
-| `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. `0` means no limit |
+| `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. The size is checked before the file is read. `0` means no limit |
 | `historyKeeper.mergeWindow` | Seconds, 0 or more | `0` | A save or a change on disk within this time of the newest version of the same kind replaces it. Checkpoints, originals, safety versions, versions with a note and agent versions are never replaced. `0` keeps every save |
 | `historyKeeper.skipUnchanged` | `true`, `false` | `true` | Skip a save when the file is the same as its newest version |
 | `historyKeeper.saveOriginal` | `true`, `false` | `true` | Before the first save of a file without history, keep the version that is on disk |
@@ -357,28 +359,38 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Warning | `Ignored the sidecar <path>: unknown kind: <kind>` | Use one of the kinds in File layout. The version counts as a plain save |
 | Warning | `Could not read the sidecar <path>: <error>` | Check the file's permissions |
 | Warning | `Stopped reading <folder>: folders are nested more than 64 levels deep.` | Versions deeper than that aren't listed. Check for a folder loop |
-| Warning | `Skipped <n> version(s) that are not in a storage folder.` | A delete named versions outside every storage root. They were left alone |
+| Warning | `Skipped <n> version(s) that are not versions of their file in a storage folder.` | A delete named versions that sit outside every storage root, or whose name isn't a version name of the file they say. They were left alone |
+| Warning | `Refused to <action> <path>: it resolves to <real path>, outside the storage root <root>.` | A link inside a storage root leads out of it, so History Keeper did not read, write, list, move or delete there. The action is one of read, write, list, move or delete. Remove the link, or move the files it points to into the root. Once per path, and the link is checked again at the next operation |
+| Warning | `Couldn't record the storage move: <error>. A reload before it finishes would lose track of it.` | The note that lets a stopped move resume could not be written. Let the move finish, and don't reload until it does. Check that the storage folder can be written to |
+| Warning | `<path> is a folder of your project's history, so the storage folder has no project.json. Relocate Project can't find this history after the project moves.` | A source folder named `project.json` took the place of the file that names the project in a storage root. Once per root. Rename that folder, or accept that Relocate Project can't find this project |
+| Warning | `Did not move <old project.json>: it only names the project, and <new project.json> is a folder of history.` | A move kept a `project.json` file out of a root where a folder of that name holds history. Nothing was lost |
+| Warning | `Left the history of <project root> in <storage root>: the project folder is gone, so it has no .history to move to.` | A switch to `project` mode found history of a project whose folder no longer exists. It stays in its storage folder. To reach it with Relocate Project, switch back to `folder` mode |
 | Warning | `Left <old> where it is: <new> reaches it through a link, so the history already sits there.` | A move found that both places are one folder through a link. Nothing was moved or deleted |
 | Warning | `Left <old> where it is: <new> is a <folder, file or link to a folder>, not a <folder, file or link to a folder>.` | A move met a different kind of entry at the new place. Rename or remove the one in the way, then move again |
 | Warning | `Left <old> where it is: <new> is a <file or link to a folder>, not a folder.` | The same, for a folder reached through a link |
-| Warning | `Left <old> where it is: <new>.meta.json is a <folder, file or link to a folder>, not a file.` | The same, for a sidecar |
+| Warning | `Left <old> where it is: <new> is a <folder or link>, not a file.` | A version's new name is taken by a folder or a link. The version stayed |
+| Warning | `Left <old> where it is: <new>.meta.json is a <folder or link>, not a file.` | The same, at the sidecar's name |
+| Warning | `Left <old> where it is: <new> is a different file with the same name.` | The new place has a different file under that name. The old one stayed. Sort out the two, then move again |
+| Warning | `Left <old> where it is: <new> holds a different version or label with the same name.` | The new place has a version with other content, or with another sidecar. The old pair stayed |
+| Warning | `Left <old> where it is: <new> was taken meanwhile.` | Something else wrote to that name during the move. The old entry stayed. Move again |
+| Warning | `Left <old> where it is: <new> is a <folder, file or link> already.` | A link met a link at the new place. The old one stayed |
+| Warning | `Left <version> where it is: it is a folder, not a file.` | A delete or a purge found a folder where a version or a sidecar should be. It was not deleted |
 | Warning | `Left the versions of <old file> where they are: <new file> reaches the same history through a link.` | A rename found that both files share one history folder through a link |
-| Warning | `Left <version> where it is: <new version> is a folder.` | A rename found a folder at the new version's name. The version stayed |
-| Warning | `Left <version> where it is: <new version>.meta.json is a folder.` | The same, at the sidecar's name |
 | Warning | `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch or an install causes it |
 | Warning | `Couldn't refresh history documents: <error>` | Close and open the version. Refresh the view |
 | Warning | `Couldn't check the version picked for compare: <error>` | Pick the version again |
 | Warning | `Couldn't set the compare context: <error>` | Only the Compare with Selected menu entry is affected |
 | Warning | `Could not keep the History view filter: <error>` | The filter is back to Current File after a reload |
-| Info | `<file> is bigger than the size limit, so no version was kept.` | Raise `historyKeeper.maxFileSizeMB`, or ignore it |
+| Info | `<file> is bigger than the size limit, so no version was kept.` | Raise `historyKeeper.maxFileSizeMB`, or ignore it. The file was not read |
 | Error | `Couldn't keep the original of <file>: <error>` | Check that the storage folder can be written to |
 | Error | `Couldn't keep a version of <file>: <error>` | The same |
 | Error | `Couldn't read <file> before the save: <error>` | The original of that file wasn't kept. Check the file's permissions |
+| Error | `Couldn't read <file> after the save: <error>` | No version of that save was kept. Check the file's permissions, then save again |
 | Error | `Couldn't look at the versions of <file>: <error>` | Check that the storage folder can be read |
 | Error | `Couldn't look at a change on disk: <error>` | A change made outside VS Code was skipped |
 | Error | `Couldn't keep a version of the change on disk in <file>: <error>` | The same. Check that the storage folder can be written to |
 | Error | `Couldn't move the history of <old path> to <new path>: <error>` | A rename left the history where it was. Run Relocate Project, or move the files by hand |
-| Error | `Couldn't change the storage: <error>` | The mode or folder change failed. Nothing was deleted. Check the new folder, then change the setting again |
+| Error | `Couldn't change the storage: <error>` | The mode or folder change failed. Nothing was deleted. When a move stopped part way, the text ends with how many storage folders moved ("Moved: 2 of 5 roots."), and the next window asks "Finish moving the history?". Check the new folder, then change the setting again |
 | Error | `Couldn't look for the history folders of the projects: <error>` | The ignore question may not come |
 | Error | `Couldn't check the history folders of the projects: <error>` | The same |
 | Error | `The ignore question for <project> failed: <error>` | Add `.history/` to `.gitignore` by hand |
@@ -386,6 +398,8 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Error | `Couldn't update <search.exclude or files.watcherExclude> in <project>: <error>` | Add `**/.history/**` to that setting by hand |
 | Error | `Couldn't <action>: <reason>` | A command failed. The action is one of: compare with the current version, compare with the previous version, compare the file with a version, select the version, compare with the selected version, compare the selected versions, show all versions, show the current version, open the version, save a checkpoint, delete the version, delete the file history, purge old versions, relocate the project, restore the version, restore the deleted file |
 | Error | `History view refresh failed: <error>` | Run Refresh |
+
+Two notices that follow a move point to this channel. After a storage switch, "<n> entries stayed at the old place because something different was in the way. The Output channel lists them." After Relocate Project, "Moved the history of <old> to <new>. <n> entries stayed in the old folder because something different was in the way. Run Relocate Project again once it's sorted out." In both, look for the warnings that start with "Left" above, fix what they name, then move again.
 
 ## For AI agents
 [docs/agents-history-keeper.md](docs/agents-history-keeper.md) tells coding agents how to work with the history of a project. An agent can't click or run VS Code commands, so everything goes through the files in the storage folders. The guide has five scenarios:
@@ -430,3 +444,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - The safety version of a restore and a checkpoint, made while the file has unsaved changes, keep the editor's text as UTF-8. When the file uses another encoding, that version is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.
 - A rename that only changes letter case, like `Src` to `src`, or a storage folder changed from `/H` to `/h`, is handled on case-insensitive disks, the default on macOS and Windows. On Linux, a case-insensitive mount is unguarded and unverified.
 - A file in the storage root with a name that isn't a version name is ignored, and a purge never deletes it.
+- History Keeper reads, writes and deletes inside each storage root only. A link inside a root that leads out of it is refused, and the Output channel says so. The link check resolves each folder once per operation, so a link swapped in during one save or move is caught at the next operation.
+- A storage root that a move merged only half way (a move that stopped) lists only the history on its old side until the move is retried or finished.
+- A folder named `project.json` in a storage root is left alone and warned about once. That root keeps no identity file, so Relocate Project can't find its project, until the folder is removed.
+- The history of a project that was closed during a stopped move stays where it is when you choose Keep Both.

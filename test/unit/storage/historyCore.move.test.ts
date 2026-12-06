@@ -77,18 +77,20 @@ describe('HistoryCore.moveHistory: a file', () => {
     assert.deepEqual(h.fs.relativeFiles(DIR), [`app_${T1}.ts`]);
   });
 
-  it('lets the moved version win a name clash and drops the old sidecar when the moved one has none', async () => {
+  it('HK-06 leaves a clashing version without a sidecar where it is and keeps the destination version and its label', async () => {
     const h = harness();
     h.fs.writeOutside(`${DIR}/main_${T1}.ts`, 'moved');
     h.fs.writeOutside(`${DIR}/app_${T1}.ts`, 'was there');
     h.fs.writeOutside(`${DIR}/app_${T1}.ts.meta.json`, CHECKPOINT);
     h.fs.writeOutside('/w/alpha/src/app.ts', 'renamed');
     await h.core.moveHistory(SRC, '/w/alpha/src/app.ts');
-    assert.deepEqual(h.fs.relativeFiles(DIR), [`app_${T1}.ts`]);
-    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts`), 'moved');
+    assert.deepEqual(h.fs.relativeFiles(DIR), [`app_${T1}.ts`, `app_${T1}.ts.meta.json`, `main_${T1}.ts`]);
+    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts`), 'was there');
+    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts.meta.json`), CHECKPOINT);
+    assert.equal(h.fs.text(`${DIR}/main_${T1}.ts`), 'moved');
   });
 
-  it('lets the moved sidecar replace the old one on a name clash', async () => {
+  it('HK-06 leaves a clashing version with its sidecar where it is and keeps the destination sidecar', async () => {
     const h = harness();
     const moved = sidecarText({ kind: 'disk' });
     h.fs.writeOutside(`${DIR}/main_${T1}.ts`, 'moved');
@@ -97,8 +99,10 @@ describe('HistoryCore.moveHistory: a file', () => {
     h.fs.writeOutside(`${DIR}/app_${T1}.ts.meta.json`, CHECKPOINT);
     h.fs.writeOutside('/w/alpha/src/app.ts', 'renamed');
     await h.core.moveHistory(SRC, '/w/alpha/src/app.ts');
-    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts`), 'moved');
-    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts.meta.json`), moved);
+    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts`), 'was there');
+    assert.equal(h.fs.text(`${DIR}/app_${T1}.ts.meta.json`), CHECKPOINT);
+    assert.equal(h.fs.text(`${DIR}/main_${T1}.ts`), 'moved');
+    assert.equal(h.fs.text(`${DIR}/main_${T1}.ts.meta.json`), moved);
   });
 
   it('keeps versions of the new name that do not clash', async () => {
@@ -211,12 +215,13 @@ describe('HistoryCore.moveHistory: a folder', () => {
     assert.equal(h.fs.isFolder(DIR), false);
   });
 
-  it('lets moved versions win a clash inside a merged folder', async () => {
+  it('HK-06 keeps the version that was there and leaves the clashing moved one in the old folder inside a merged folder', async () => {
     const h = harness();
     seedSrc(h);
     h.fs.writeOutside(`${HIST}/lib/deep/er/util_${T2}.ts`, 'was there');
     await h.core.moveHistory('/w/alpha/src', '/w/alpha/lib');
-    assert.equal(h.fs.text(`${HIST}/lib/deep/er/util_${T2}.ts`), 'util');
+    assert.equal(h.fs.text(`${HIST}/lib/deep/er/util_${T2}.ts`), 'was there');
+    assert.equal(h.fs.text(`${HIST}/src/deep/er/util_${T2}.ts`), 'util');
   });
 
   it('keeps a dotted folder name whole', async () => {
@@ -367,10 +372,10 @@ describe('HistoryCore.moveHistory: a folder where a sidecar would go', () => {
   });
 });
 
-describe('HistoryCore.moveHistory: a clash where the move fails', () => {
+describe('HistoryCore.moveHistory: a clash where a move would fail', () => {
   const LABEL = sidecarText({ kind: 'checkpoint', note: 'label' });
 
-  it('keeps the label of the version a file move would have replaced', async () => {
+  it('HK-06 never tries to move a clashing version of a file, so the label at the new name survives', async () => {
     const h = harness();
     h.fs.writeOutside(`${DIR}/a_${T1}.ts`, 'moved');
     h.fs.writeOutside(`${DIR}/b_${T1}.ts`, 'kept');
@@ -378,12 +383,13 @@ describe('HistoryCore.moveHistory: a clash where the move fails', () => {
     h.fs.writeOutside('/w/alpha/src/b.ts', 'renamed');
     h.fs.failNext('rename', (call) => call.path === `${DIR}/a_${T1}.ts`);
     h.fs.failNext('readFile', (call) => call.path === `${DIR}/a_${T1}.ts`);
-    await assert.rejects(h.core.moveHistory('/w/alpha/src/a.ts', '/w/alpha/src/b.ts'));
+    await h.core.moveHistory('/w/alpha/src/a.ts', '/w/alpha/src/b.ts');
     assert.equal(h.fs.text(`${DIR}/b_${T1}.ts`), 'kept');
     assert.equal(h.fs.text(`${DIR}/b_${T1}.ts.meta.json`), LABEL);
+    assert.equal(h.fs.text(`${DIR}/a_${T1}.ts`), 'moved');
   });
 
-  it('keeps the label of the version a folder merge would have replaced', async () => {
+  it('HK-06 never tries to move a clashing version of a folder merge, so the label at the new name survives', async () => {
     const h = harness();
     h.fs.writeOutside(`${HIST}/src/a_${T1}.ts`, 'moved');
     h.fs.writeOutside(`${HIST}/lib/a_${T1}.ts`, 'kept');
@@ -391,23 +397,25 @@ describe('HistoryCore.moveHistory: a clash where the move fails', () => {
     h.fs.mkdirOutside('/w/alpha/lib');
     h.fs.failNext('rename', (call) => call.path === `${HIST}/src/a_${T1}.ts`);
     h.fs.failNext('readFile', (call) => call.path === `${HIST}/src/a_${T1}.ts`);
-    await assert.rejects(h.core.moveHistory('/w/alpha/src', '/w/alpha/lib'));
+    await h.core.moveHistory('/w/alpha/src', '/w/alpha/lib');
     assert.equal(h.fs.text(`${HIST}/lib/a_${T1}.ts`), 'kept');
     assert.equal(h.fs.text(`${HIST}/lib/a_${T1}.ts.meta.json`), LABEL);
+    assert.equal(h.fs.text(`${HIST}/src/a_${T1}.ts`), 'moved');
   });
 
-  it('still drops the label of a replaced version when the move works and the moved one has none', async () => {
+  it('HK-06 keeps the label of the version at the new name and leaves a clashing version without a sidecar where it is', async () => {
     const h = harness();
     h.fs.writeOutside(`${DIR}/a_${T1}.ts`, 'moved');
     h.fs.writeOutside(`${DIR}/b_${T1}.ts`, 'replaced');
     h.fs.writeOutside(`${DIR}/b_${T1}.ts.meta.json`, LABEL);
     h.fs.writeOutside('/w/alpha/src/b.ts', 'renamed');
     await h.core.moveHistory('/w/alpha/src/a.ts', '/w/alpha/src/b.ts');
-    assert.deepEqual(h.fs.relativeFiles(DIR), [`b_${T1}.ts`]);
-    assert.equal(h.fs.text(`${DIR}/b_${T1}.ts`), 'moved');
+    assert.deepEqual(h.fs.relativeFiles(DIR), [`a_${T1}.ts`, `b_${T1}.ts`, `b_${T1}.ts.meta.json`]);
+    assert.equal(h.fs.text(`${DIR}/b_${T1}.ts`), 'replaced');
+    assert.equal(h.fs.text(`${DIR}/b_${T1}.ts.meta.json`), LABEL);
   });
 
-  it('moves the sidecar of a version over the sidecar of the one it replaces', async () => {
+  it('HK-06 keeps the sidecar at the new name and the moved version with its own sidecar when versions clash', async () => {
     const h = harness();
     h.fs.writeOutside(`${DIR}/a_${T1}.ts`, 'moved');
     h.fs.writeOutside(`${DIR}/a_${T1}.ts.meta.json`, CHECKPOINT);
@@ -415,7 +423,8 @@ describe('HistoryCore.moveHistory: a clash where the move fails', () => {
     h.fs.writeOutside(`${DIR}/b_${T1}.ts.meta.json`, LABEL);
     h.fs.writeOutside('/w/alpha/src/b.ts', 'renamed');
     await h.core.moveHistory('/w/alpha/src/a.ts', '/w/alpha/src/b.ts');
-    assert.deepEqual(h.fs.relativeFiles(DIR), [`b_${T1}.ts`, `b_${T1}.ts.meta.json`]);
-    assert.equal(h.fs.text(`${DIR}/b_${T1}.ts.meta.json`), CHECKPOINT);
+    assert.deepEqual(h.fs.relativeFiles(DIR), [`a_${T1}.ts`, `a_${T1}.ts.meta.json`, `b_${T1}.ts`, `b_${T1}.ts.meta.json`]);
+    assert.equal(h.fs.text(`${DIR}/b_${T1}.ts.meta.json`), LABEL);
+    assert.equal(h.fs.text(`${DIR}/a_${T1}.ts.meta.json`), CHECKPOINT);
   });
 });

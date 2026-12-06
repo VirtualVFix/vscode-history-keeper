@@ -39,6 +39,7 @@ describe('storage switch question', () => {
     cleanup.store(store, 'storageSettingsChanged', () => changed);
     cleanup.store(store, 'applyStorageSettings', async (move: boolean) => {
       applied.push(move);
+      return { left: [] };
     });
     const asked = recordAsk(cleanup, hooks, answer);
     cleanup.defer(() => settle(hooks, 1500));
@@ -156,7 +157,7 @@ describe('storage switch question', () => {
   it('asks one storage switch question at a time when the setting changes again while the first is open', async () => {
     const { store, hooks } = fixture;
     cleanup.store(store, 'storageSettingsChanged', () => true);
-    cleanup.store(store, 'applyStorageSettings', async () => undefined);
+    cleanup.store(store, 'applyStorageSettings', async () => ({ left: [] }));
     const held = holdQuestions();
     cleanup.defer(() => settle(hooks, 1500));
     await cleanup.setting('storage.folder', nodePath.join(os.tmpdir(), uniqueName('history-keeper-switch', '')), ConfigurationTarget.Global);
@@ -186,6 +187,7 @@ describe('storage switch question', () => {
     const applied: boolean[] = [];
     cleanup.store(store, 'applyStorageSettings', async (move: boolean) => {
       applied.push(move);
+      return { left: [] };
     });
     const held = holdQuestions();
     cleanup.defer(() => settle(hooks, 1500));

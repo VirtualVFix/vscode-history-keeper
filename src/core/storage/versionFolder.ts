@@ -36,6 +36,19 @@ export async function readMeta(deps: FolderDeps, sidecarPath: string): Promise<V
   return { kind: 'save' };
 }
 
+/** `version` with the kind, note and source of `meta`. */
+export function withMeta(version: Version, meta: VersionMeta): Version {
+  return {
+    sourcePath: version.sourcePath,
+    versionPath: version.versionPath,
+    timestamp: version.timestamp,
+    time: version.time,
+    kind: meta.kind,
+    ...(meta.note === undefined ? {} : { note: meta.note }),
+    ...(meta.source === undefined ? {} : { source: meta.source }),
+  };
+}
+
 /** A `Version` from a parsed file name and its meta. */
 export function buildVersion(sourcePath: string, versionPath: string, parsed: ParsedVersionName, meta: VersionMeta): Version {
   return {
@@ -51,13 +64,16 @@ export function buildVersion(sourcePath: string, versionPath: string, parsed: Pa
 
 /**
  * The versions among the entries of a storage folder. `sourceOf` gives the source path of a parsed version name, or
- * undefined to skip it. Sidecars are read only for versions that have one in `entries`.
+ * undefined to skip it. Sidecars are read only for versions that have one in `entries`, and not at all with
+ * `readSidecars` false: the versions then carry kind `save` and no note, which is enough where only names and times
+ * matter.
  */
 export async function versionsInEntries(
   deps: FolderDeps,
   dir: string,
   entries: readonly (readonly [string, ListedEntryType])[],
   sourceOf: (parsed: ParsedVersionName) => string | undefined,
+  readSidecars = true,
 ): Promise<Version[]> {
   const names = new Set(entries.map(([name]) => name));
   const versions: Version[] = [];
@@ -68,7 +84,7 @@ export async function versionsInEntries(
       continue;
     }
     const versionPath = deps.path.join(dir, name);
-    const meta = names.has(name + META_SUFFIX) ? await readMeta(deps, versionPath + META_SUFFIX) : { kind: 'save' as const };
+    const meta = readSidecars && names.has(name + META_SUFFIX) ? await readMeta(deps, versionPath + META_SUFFIX) : { kind: 'save' as const };
     versions.push(buildVersion(sourcePath, versionPath, parsed, meta));
   }
   return versions;

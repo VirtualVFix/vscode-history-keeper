@@ -108,7 +108,7 @@ describe('storage: renames and moves', () => {
     );
   });
 
-  it('keeps the moved version when the new name already has one of the same second', async () => {
+  it('keeps both versions when the new name already has a different one of the same second (HK-06)', async () => {
     const time = wholeSecond(30);
     const oldSource = writeSource(join(env.alpha.root, 'src', `hk-clash-${id}.ts`), `moved ${id}\n`);
     const newSource = writeSource(join(env.alpha.root, 'src', `hk-clash-${id}-b.ts`), `existing ${id}\n`);
@@ -118,8 +118,10 @@ describe('storage: renames and moves', () => {
     await renameOnDisk(oldSource, newSource);
     await env.store.moveHistory(oldSource, newSource);
     const clash = alphaHistory('src', `hk-clash-${id}-b_${timestampOf(time)}.ts`);
-    assert.equal(readFileSync(clash, 'utf8'), `moved ${id}\n`);
-    assert.ok(!existsSync(sidecarPath(clash)), 'the clashing version kept its old sidecar');
+    const left = alphaHistory('src', `hk-clash-${id}_${timestampOf(time)}.ts`);
+    assert.equal(readFileSync(clash, 'utf8'), `existing ${id}\n`);
+    assert.ok(existsSync(sidecarPath(clash)), 'the version that was there lost its checkpoint sidecar');
+    assert.equal(readFileSync(left, 'utf8'), `moved ${id}\n`, 'the clashing version did not stay at its old name');
   });
 
   it('moves the history of a renamed folder, nested files included', async () => {

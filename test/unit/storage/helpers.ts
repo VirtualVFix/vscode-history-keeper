@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import type { HistoryChange } from '../../../src/contracts';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
+import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
 import { DEFAULT_SETTINGS, type ProjectInfo, type Version, type VersionKind } from '../../../src/model';
 import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
 
@@ -87,6 +88,8 @@ export interface HarnessOptions {
   readonly now?: number;
   /** A disk seeded before the core is built. */
   readonly fs?: FakeFileSystem;
+  /** Where the core keeps the record of a storage move that stopped part way. Omitted: only in memory. */
+  readonly moveJournal?: MoveJournalPort;
 }
 
 /**
@@ -112,6 +115,7 @@ export function harness(options: HarnessOptions = {}): Harness {
     now: () => state.now,
     log,
     notify: (change) => changes.push(change),
+    ...(options.moveJournal === undefined ? {} : { moveJournal: options.moveJournal }),
   });
   return Object.assign(state, { core, fs, log, changes });
 }

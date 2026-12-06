@@ -51,7 +51,8 @@ describe('FakeFileSystem: links and renames, as the VS Code adapter behaves', ()
     await fs.rename('/d/link', '/e/moved');
     assert.equal(fs.linkTarget('/e/moved'), '/real');
     assert.equal(fs.linkTarget('/d/link'), undefined);
-    await fs.delete('/e/moved');
+    // A link to a folder goes as the link, whatever the folder holds.
+    await fs.deleteEmptyFolder('/e/moved');
     assert.equal(fs.linkTarget('/e/moved'), undefined);
     assert.equal(fs.text('/real/a.txt'), 'a');
   });

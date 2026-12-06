@@ -9,13 +9,6 @@ export async function writeProjectFile(fs: HistoryFileSystem, path: PlatformPath
   await fs.writeFile(path.join(root, PROJECT_FILE), new TextEncoder().encode(text));
 }
 
-/** Writes `<root>/project.json` unless one is there already. */
-export async function writeProjectFileIfMissing(fs: HistoryFileSystem, path: PlatformPath, root: string, project: ProjectInfo): Promise<void> {
-  if ((await fs.stat(path.join(root, PROJECT_FILE))) === undefined) {
-    await writeProjectFile(fs, path, root, project);
-  }
-}
-
 /** The project a root's `project.json` names, or undefined when it is missing or unusable. */
 export async function readProjectFile(fs: HistoryFileSystem, path: PlatformPath, root: string): Promise<ProjectInfo | undefined> {
   const file = path.join(root, PROJECT_FILE);
