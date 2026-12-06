@@ -2,7 +2,7 @@
 // `realPath` needs a local path: `workspace.fs` can't resolve links.
 import { promises as nodeFs } from 'node:fs';
 import * as nodePath from 'node:path';
-import { FileSystemError, FileType, Uri, workspace } from 'vscode';
+import { FileSystemError, FileType, Uri, workspace, type FileStat } from 'vscode';
 import type { EntryStat, HistoryFileSystem } from '../core/storage/fileSystem';
 import { listedEntryType, statEntryType } from '../core/storage/fileTypes';
 import { resolveRealPath } from '../core/storage/realPath';
@@ -24,19 +24,36 @@ function isMissing(error: unknown): boolean {
 export function createVscodeFileSystem(): HistoryFileSystem {
   const fs = workspace.fs;
   const parentOf = (path: string): Uri => Uri.joinPath(Uri.file(path), '..');
-  return {
-    async stat(path): Promise<EntryStat | undefined> {
-      try {
-        const stat = await fs.stat(Uri.file(path));
-        const type = statEntryType(stat.type, FileType);
-        // A link whose target is missing is nothing, as for a stat on disk.
-        return type === undefined ? undefined : { type, size: stat.size, mtime: stat.mtime };
-      } catch (error) {
-        if (isMissing(error)) {
-          return undefined;
-        }
+  /** The raw stat, with the link bit, or undefined when nothing is at the path. */
+  const statOrUndefined = async (path: string): Promise<FileStat | undefined> => {
+    try {
+      return await fs.stat(Uri.file(path));
+    } catch (error) {
+      if (isMissing(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+  /** Deletes one entry, never what is inside it: a folder that holds anything makes it reject. No error when missing. */
+  const deleteEntry = async (path: string): Promise<void> => {
+    try {
+      await fs.delete(Uri.file(path), { recursive: false, useTrash: false });
+    } catch (error) {
+      if (!isMissing(error)) {
         throw error;
       }
+    }
+  };
+  return {
+    async stat(path): Promise<EntryStat | undefined> {
+      const stat = await statOrUndefined(path);
+      if (stat === undefined) {
+        return undefined;
+      }
+      const type = statEntryType(stat.type, FileType);
+      // A link whose target is missing is nothing, as for a stat on disk.
+      return type === undefined ? undefined : { type, size: stat.size, mtime: stat.mtime };
     },
     readFile(path) {
       return Promise.resolve(fs.readFile(Uri.file(path)));
@@ -45,19 +62,48 @@ export function createVscodeFileSystem(): HistoryFileSystem {
       await fs.createDirectory(parentOf(path));
       await fs.writeFile(Uri.file(path), data);
     },
-    async rename(from, to) {
+    async rename(from, to, overwrite = true) {
       await fs.createDirectory(parentOf(to));
-      // `overwrite` deletes an existing `to` first. Callers guard against a `to` that reaches `from` through a link.
-      await fs.rename(Uri.file(from), Uri.file(to), { overwrite: true });
+      // With `overwrite` an existing `to` is deleted first: callers guard against a `to` that reaches `from` through a
+      // link. Without it, anything at `to` makes the rename reject.
+      await fs.rename(Uri.file(from), Uri.file(to), { overwrite });
     },
-    async delete(path) {
-      try {
-        await fs.delete(Uri.file(path), { recursive: true });
-      } catch (error) {
-        if (!isMissing(error)) {
-          throw error;
-        }
+    async deleteFile(path) {
+      const stat = await statOrUndefined(path);
+      if (stat === undefined) {
+        return;
       }
+      // A folder is never ours to delete here. The stat follows links, so a link to a folder is refused too.
+      if (statEntryType(stat.type, FileType) === 'directory') {
+        throw new Error(`EISDIR: is a folder: ${path}`);
+      }
+      await deleteEntry(path);
+    },
+    async deleteEmptyFolder(path) {
+      const stat = await statOrUndefined(path);
+      if (stat === undefined) {
+        return;
+      }
+      // A file, and a link to a file, are not ours to delete here. A link whose target is missing has no type but the
+      // link bit, and goes as the link.
+      const type = statEntryType(stat.type, FileType);
+      if (type === 'file' || (type === undefined && (stat.type & FileType.SymbolicLink) === 0)) {
+        throw new Error(`ENOTDIR: not a folder: ${path}`);
+      }
+      if ((stat.type & FileType.SymbolicLink) !== 0) {
+        // `workspace.fs.delete` looks through a link to count what the folder holds, and refuses a link to a folder that
+        // holds anything. The link is all that goes, so it is unlinked directly (storage paths are local).
+        try {
+          await nodeFs.unlink(path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+        }
+        return;
+      }
+      // Removes an empty folder, and fails on a folder that holds anything.
+      await deleteEntry(path);
     },
     async readDirectory(path) {
       try {

@@ -21,6 +21,14 @@ All notable changes to History Keeper are listed here, newest first.
 - Fixed the agents guide: recovering lost code copies the newest version that contains the text, and copies nothing when none does. The project-wide searches list only real versions, and a project at the root `/` finds its history in both storage modes.
 - Fixed the agents guide's deleted-file example replacing a file that appears after its check.
 - Fixed the description of `historyKeeper.daysLimit`, in the settings, the README and the agents guide. `0` turns off deletion by age only, and `maxVersionsPerFile` still deletes the oldest versions beyond its count.
+- Fixed a saved version holding what was on disk when the queue got to it. A version now keeps the bytes as they were when the file was saved, and the time of the save.
+- Fixed storage following links out of a storage folder. A link inside a storage root that leads elsewhere is refused and logged, and delete, purge and retention remove one file at a time, never a folder with something in it.
+- Changed how a storage move (`historyKeeper.storage.mode` or `historyKeeper.storage.folder`) treats a clash. Identical versions merge. An entry that clashes with a different one stays in place and is named in the Output channel, and a message says how many stayed.
+- Fixed a storage move that stops part way losing track of itself. It is kept, and the next window asks "Finish moving the history?" to resume it.
+- Fixed Relocate Project... dropping clashing entries. They stay in the old folder, the message says how many, and the command can be run again. It lists only storage folders whose name matches their `project.json`.
+- Fixed a storage root with a folder named `project.json`: the folder is left alone and warned about once, and `project.json` files are never merged into one another.
+- Fixed changes made outside VS Code. A version is kept about 3 seconds after the last change, once no burst has started, so a burst that shows itself late no longer leaves versions. Edits 2 seconds apart both get a version.
+- Fixed the size limit being checked after the file was read. It is checked first, for saves and for changes made outside VS Code.
 
 ## 0.1.1
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.

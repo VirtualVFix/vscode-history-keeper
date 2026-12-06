@@ -2,6 +2,7 @@
 import { workspace, type Disposable, type TextEdit, type Uri } from 'vscode';
 import type { HistoryStore, Log } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
+import { exceedsSizeLimit } from '../core/storage/rules';
 import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
@@ -10,8 +11,6 @@ import { historyAllowed } from './historyAllowed';
 
 /** How long a restore's own save stays unrecorded after `save()` returns: its save event can arrive a moment later. */
 const UNRECORDED_GRACE_MS = 300;
-
-const BYTES_PER_MB = 1024 * 1024;
 
 /** What the save hooks need from the rest of section B. */
 export interface SaveHooksDeps {
@@ -26,6 +25,12 @@ export interface SaveHooksDeps {
 interface DiskSnapshot {
   readonly content: Uint8Array;
   readonly mtime: number;
+}
+
+/** What a save left on disk, taken when its event arrived: the bytes and the time of that event. */
+interface SavedRevision {
+  readonly content: Uint8Array;
+  readonly time: number;
 }
 
 /** Listens to saves of `file:` documents and keeps their history. Never rejects a save. */
@@ -115,14 +120,48 @@ export class SaveHooks implements Disposable {
     return snapshot.then(() => undefined);
   }
 
-  /** Marks the write and queues the version. */
+  /**
+   * Marks the write and queues the version. The bytes and the time are taken now, not when the queue gets to the job: a
+   * slow store would otherwise keep a later save's bytes under this save's name, or none at all.
+   */
   private didSave(uri: Uri): void {
     const path = filePath(uri);
     if (path === undefined) {
       return;
     }
     this.deps.expectedWrites.expect(path, Date.now());
-    void this.deps.track(this.enqueue(path, 'keep a version', () => this.keepVersion(path)));
+    const revision = this.deps.track(this.readSavedRevision(path));
+    void this.deps.track(
+      this.enqueue(path, 'keep a version', async () => {
+        await this.keepVersion(path, await revision);
+      }),
+    );
+  }
+
+  /**
+   * Reads what the save just wrote, as bytes (an encoded file keeps its encoding), and notes the time. Undefined when
+   * no version is wanted, the file is gone or it is over the size limit. Never rejects.
+   */
+  private async readSavedRevision(path: string): Promise<SavedRevision | undefined> {
+    const time = Date.now();
+    const settings = readSettings();
+    if (!this.wants(path, settings)) {
+      return undefined;
+    }
+    try {
+      const stat = await statPath(path);
+      if (!isFileStat(stat)) {
+        return undefined;
+      }
+      if (exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
+        this.deps.log.info(`${path} is bigger than the size limit, so no version was kept.`);
+        return undefined;
+      }
+      return { content: await readBytes(path), time };
+    } catch (error) {
+      this.deps.log.error(`Couldn't read ${path} after the save: ${errorText(error)}`);
+      return undefined;
+    }
   }
 
   /** Chains `job` after the earlier work of `path`. The returned promise never rejects: a failure is logged. */
@@ -176,7 +215,7 @@ export class SaveHooks implements Disposable {
     }
     try {
       const stat = await statPath(path);
-      if (!isFileStat(stat) || stat.size > settings.maxFileSizeMB * BYTES_PER_MB) {
+      if (!isFileStat(stat) || exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
         return undefined;
       }
       return { content: await readBytes(path), mtime: stat.mtime };
@@ -204,12 +243,12 @@ export class SaveHooks implements Disposable {
   }
 
   /** After VS Code wrote: keeps the saved file as a version. */
-  private async keepVersion(path: string): Promise<void> {
+  private async keepVersion(path: string, revision: SavedRevision | undefined): Promise<void> {
     const { store, log } = this.deps;
-    if (!this.wants(path, readSettings())) {
+    if (revision === undefined || !this.wants(path, readSettings())) {
       return;
     }
-    const outcome = await store.saveVersion(path, { kind: 'save' });
+    const outcome = await store.saveVersion(path, { kind: 'save', content: revision.content, time: revision.time });
     if (outcome.saved || outcome.reason === 'unchanged') {
       this.hasVersions.add(path);
     } else if (outcome.reason === 'tooLarge') {

@@ -124,9 +124,21 @@ export function projectFor(projects: readonly ProjectInfo[], filePath: string, p
   return best;
 }
 
-/** Where the versions of `sourcePath` live under `target`. */
-export function locate(sourcePath: string, projects: readonly ProjectInfo[], target: StorageTarget, path: PlatformPath): FileLocation {
+/**
+ * Where each storage root sits: one target for all of them, or a function that gives a project's target, and
+ * `undefined` for `_external`'s. A storage move that stopped part way needs the function: its roots sit in two places.
+ */
+export type RootTargets = StorageTarget | ((project: ProjectInfo | undefined) => StorageTarget);
+
+/** The target of the root of `project` (`undefined`: `_external`) under `targets`. */
+export function targetOfRoot(targets: RootTargets, project: ProjectInfo | undefined): StorageTarget {
+  return typeof targets === 'function' ? targets(project) : targets;
+}
+
+/** Where the versions of `sourcePath` live under `targets`. */
+export function locate(sourcePath: string, projects: readonly ProjectInfo[], targets: RootTargets, path: PlatformPath): FileLocation {
   const project = projectFor(projects, sourcePath, path);
+  const target = targetOfRoot(targets, project);
   const sourceDir = path.dirname(sourcePath);
   const { name, ext } = splitName(path.basename(sourcePath));
   if (project === undefined) {
@@ -146,17 +158,22 @@ export function joinRelative(base: string, relative: string, path: PlatformPath)
  * The storage roots the store reads and writes under `target`: each project's root, then `_external`. These are what
  * the store watches and what `purge` walks.
  */
-export function storageRoots(projects: readonly ProjectInfo[], target: StorageTarget, path: PlatformPath): readonly string[] {
-  return [...projects.map((project) => projectStorageRoot(project, target, path)), externalRoot(target, path)];
+export function storageRoots(projects: readonly ProjectInfo[], targets: RootTargets, path: PlatformPath): readonly string[] {
+  return [...projects.map((project) => projectStorageRoot(project, targetOfRoot(targets, project), path)), externalRoot(targetOfRoot(targets, undefined), path)];
+}
+
+/** The storage folders of the roots under `targets`, without repeats. */
+export function storageFolders(projects: readonly ProjectInfo[], targets: RootTargets): readonly string[] {
+  return [...new Set([...projects.map((project) => targetOfRoot(targets, project).folder), targetOfRoot(targets, undefined).folder])];
 }
 
 /**
  * True for a path inside a storage root: anywhere in the storage folder, or in the `.history` folder of an open
  * project (in both modes, so leftover `.history` folders are never saved either).
  */
-export function isHistoryPath(filePath: string, projects: readonly ProjectInfo[], target: StorageTarget, path: PlatformPath): boolean {
+export function isHistoryPath(filePath: string, projects: readonly ProjectInfo[], targets: RootTargets, path: PlatformPath): boolean {
   return (
-    isInside(filePath, target.folder, path) ||
+    storageFolders(projects, targets).some((folder) => isInside(filePath, folder, path)) ||
     projects.some((project) => isInside(filePath, path.join(project.root, PROJECT_HISTORY_FOLDER), path))
   );
 }
@@ -181,15 +198,15 @@ export interface StoragePath {
 export function splitStoragePath(
   filePath: string,
   projects: readonly ProjectInfo[],
-  target: StorageTarget,
+  targets: RootTargets,
   path: PlatformPath,
 ): StoragePath | undefined {
   const candidates: { root: string; project?: ProjectInfo }[] = [];
   for (const project of projects) {
     candidates.push({ root: path.join(project.root, PROJECT_HISTORY_FOLDER), project });
-    candidates.push({ root: projectStorageRoot(project, target, path), project });
+    candidates.push({ root: projectStorageRoot(project, targetOfRoot(targets, project), path), project });
   }
-  candidates.push({ root: externalRoot(target, path) });
+  candidates.push({ root: externalRoot(targetOfRoot(targets, undefined), path) });
   for (const { root, project } of candidates) {
     if (filePath === root || !isInside(filePath, root, path)) {
       continue;

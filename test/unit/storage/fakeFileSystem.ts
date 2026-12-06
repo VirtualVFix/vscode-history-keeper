@@ -3,8 +3,21 @@ import * as path from 'node:path';
 import type { Log } from '../../../src/contracts';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 
-/** The port's operations, as they appear in the call log. */
-export type FsOperation = 'stat' | 'readFile' | 'writeFile' | 'rename' | 'delete' | 'readDirectory' | 'createDirectory' | 'realPath';
+/**
+ * The port's operations, as they appear in the call log. `delete` is the old recursive delete: the port no longer has
+ * it, and the name stays so a test can still match on it.
+ */
+export type FsOperation =
+  | 'stat'
+  | 'readFile'
+  | 'writeFile'
+  | 'rename'
+  | 'delete'
+  | 'deleteFile'
+  | 'deleteEmptyFolder'
+  | 'readDirectory'
+  | 'createDirectory'
+  | 'realPath';
 
 /** One call to the fake, in order. `to` is set for `rename`. */
 export interface FsCall {
@@ -14,7 +27,7 @@ export interface FsCall {
 }
 
 /** Operations that change the disk. */
-export const WRITE_OPERATIONS: readonly FsOperation[] = ['writeFile', 'rename', 'delete', 'createDirectory'];
+export const WRITE_OPERATIONS: readonly FsOperation[] = ['writeFile', 'rename', 'delete', 'deleteFile', 'deleteEmptyFolder', 'createDirectory'];
 
 interface FakeFile {
   readonly data: Uint8Array;
@@ -39,6 +52,13 @@ interface Failure {
   readonly match: (call: FsCall) => boolean;
 }
 
+/** An outside change that runs once, right before the first call it matches. */
+interface Interleave {
+  readonly ops: readonly FsOperation[];
+  readonly match: (call: FsCall) => boolean;
+  readonly action: () => void;
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -50,17 +70,20 @@ export function utf8(text: string): Uint8Array {
 interface FakeLink {
   /** The path of the link, in its own case. */
   readonly link: string;
-  /** The folder it points to. */
+  /** The folder or file it points to. */
   readonly target: string;
 }
 
 /**
  * In-memory files and folders with posix paths. Writes and renames create missing parent folders, as the port says.
- * A rename replaces what is at the target by deleting it first, as the VS Code adapter's does, unless the two paths
- * differ only in case. So a rename onto a path that reaches the source through a link deletes the source. Folders
- * can be linked with `symlink`; a link to a missing folder lists as `symlink` and stats as nothing, as on a real disk.
- * Every write gives the file a new mtime from a counter. `...Outside` methods change the disk the way another
- * program would: they aren't logged.
+ * A rename with `overwrite` (the default) replaces what is at the target by deleting it first, as the VS Code adapter's
+ * does, unless the two paths differ only in case. So a rename onto a path that reaches the source through a link
+ * deletes the source. A rename with `overwrite` false rejects with EEXIST when anything is at the target, checked
+ * after any `onNext` change, so a move never replaces what arrived there late. Folders and files can be linked with
+ * `symlink`; a link to a file lists as `fileLink`, and a link to a missing target lists as `symlink` and stats as
+ * nothing, as on a real disk. Every write gives the file a new mtime from a counter. `...Outside` methods change the
+ * disk the way another program would: they aren't logged. `onNext` makes such a change in the middle of a store
+ * operation.
  */
 export class FakeFileSystem implements HistoryFileSystem {
   /** Every call through the port, in order. */
@@ -70,6 +93,7 @@ export class FakeFileSystem implements HistoryFileSystem {
   /** Key to the folder's path in its own case. */
   private readonly folders = new Map<string, string>([['/', '/']]);
   private readonly failures: Failure[] = [];
+  private readonly interleaves: Interleave[] = [];
   /** Matchers for renames that delete their target, then fail. Each is used once. */
   private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
   /** Symbolic links to folders, keyed by `fold(link)`. */
@@ -89,9 +113,11 @@ export class FakeFileSystem implements HistoryFileSystem {
   }
 
   /**
-   * Makes `linkPath` a symbolic link to the folder `targetPath`, as another program would. Every path through the
-   * link reaches the target, a listing of the link's parent shows it as `symlink`, and a rename or delete of the
-   * link itself acts on the link. Nothing is checked: a link to a parent makes a loop, as on a real disk.
+   * Makes `linkPath` a symbolic link to the folder or file `targetPath`, as another program would. Every path through
+   * the link reaches the target, and a rename or delete of the link itself acts on the link. A listing of the link's
+   * parent shows a link to a file as `fileLink`, and any other link (to a folder, or to nothing) as `symlink`, as the
+   * port says. Reads and writes at a link to a file reach that file. Nothing is checked: a link to a parent makes a
+   * loop, as on a real disk.
    */
   symlink(linkPath: string, targetPath: string): void {
     this.addFolder(path.posix.dirname(this.real(linkPath)));
@@ -99,7 +125,7 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.links.set(this.fold(link), { link, target: targetPath });
   }
 
-  /** The folder a link points to, or undefined when no link is at the path. */
+  /** The folder or file a link points to, or undefined when no link is at the path. */
   linkTarget(linkPath: string): string | undefined {
     return this.links.get(this.fold(this.resolveLink(linkPath)))?.target;
   }
@@ -182,6 +208,16 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.failures.push({ op, match });
   }
 
+  /**
+   * Runs `action` once, right before the next call of one of `ops` that `match` accepts does its work: the call is
+   * logged, then `action` changes the disk, then the call runs on the changed disk. For races with another window or
+   * program, like a file written into a folder between the check that it is empty and its deletion. `action` should
+   * change the disk through the `...Outside` methods or `symlink`, which aren't logged.
+   */
+  onNext(ops: FsOperation | readonly FsOperation[], match: (call: FsCall) => boolean, action: () => void): void {
+    this.interleaves.push({ ops: typeof ops === 'string' ? [ops] : ops, match, action });
+  }
+
   // The port.
 
   async stat(filePath: string): Promise<EntryStat | undefined> {
@@ -212,7 +248,7 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.files.set(this.key(filePath), { data: new Uint8Array(data), mtime: this.tick(), name: existing?.name ?? this.real(filePath) });
   }
 
-  async rename(fromPath: string, toPath: string): Promise<void> {
+  async rename(fromPath: string, toPath: string, overwrite = true): Promise<void> {
     this.log({ op: 'rename', path: fromPath, to: toPath });
     if (fromPath === toPath) {
       return;
@@ -220,6 +256,10 @@ export class FakeFileSystem implements HistoryFileSystem {
     // The parents are resolved, the last name is not: a link renames as itself.
     const from = this.resolveLink(fromPath);
     const to = this.resolveLink(toPath);
+    // Without overwrite, anything at `to` stops the rename, unless it is `from` itself under another case.
+    if (!overwrite && this.fold(from) !== this.fold(to) && this.entryAt(to) !== undefined) {
+      throw Object.assign(new Error(`EEXIST: something is already at ${toPath}`), { code: 'EEXIST' });
+    }
     // What VS Code's rename with overwrite does: delete an existing target first, unless the paths differ only in case.
     // Two paths to one entry through a link are different paths, so the source goes with the target.
     if (fromPath.toLowerCase() !== toPath.toLowerCase() && this.entryAt(to) !== undefined) {
@@ -282,9 +322,50 @@ export class FakeFileSystem implements HistoryFileSystem {
     }
   }
 
-  async delete(targetPath: string): Promise<void> {
-    this.log({ op: 'delete', path: targetPath });
-    this.removeAt(this.resolveLink(targetPath));
+  /**
+   * Deletes a file, or a link to a file alone (never the file it points to). Rejects with EISDIR at a folder or a link
+   * to a folder, which stay: `deleteEmptyFolder` takes those. No error when nothing is there.
+   */
+  async deleteFile(targetPath: string): Promise<void> {
+    this.log({ op: 'deleteFile', path: targetPath });
+    const resolved = this.resolveLink(targetPath);
+    const entry = this.entryAt(resolved);
+    if (entry === 'folder') {
+      throw new Error(`EISDIR: is a folder: ${targetPath}`);
+    }
+    if (entry === 'link' && this.folders.has(this.key(targetPath))) {
+      throw new Error(`EISDIR: is a link to a folder: ${targetPath}`);
+    }
+    if (entry !== undefined) {
+      this.removeAt(resolved);
+    }
+  }
+
+  /**
+   * Deletes a folder that holds nothing. Rejects with ENOTEMPTY when it holds anything, and with ENOTDIR at a file or
+   * a link to a file; what is there stays. A link to a folder (or to nothing) is deleted as the link, as the adapters
+   * do. No error when nothing is there.
+   */
+  async deleteEmptyFolder(folderPath: string): Promise<void> {
+    this.log({ op: 'deleteEmptyFolder', path: folderPath });
+    const resolved = this.resolveLink(folderPath);
+    const entry = this.entryAt(resolved);
+    if (entry === undefined) {
+      return;
+    }
+    if (entry === 'link' && !this.files.has(this.key(folderPath))) {
+      this.links.delete(this.fold(resolved));
+      return;
+    }
+    if (entry !== 'folder' || resolved === '/') {
+      throw new Error(`ENOTDIR: not a folder that can be deleted: ${folderPath}`);
+    }
+    const prefix = this.fold(resolved) + '/';
+    const holdsSomething = [this.files.keys(), this.folders.keys(), this.links.keys()].some((keys) => [...keys].some((key) => key.startsWith(prefix)));
+    if (holdsSomething) {
+      throw new Error(`ENOTEMPTY: folder is not empty: ${folderPath}`);
+    }
+    this.folders.delete(this.fold(resolved));
   }
 
   async readDirectory(folderPath: string): Promise<readonly (readonly [string, ListedEntryType])[]> {
@@ -295,7 +376,7 @@ export class FakeFileSystem implements HistoryFileSystem {
     const entries: [string, ListedEntryType][] = [];
     for (const { link } of this.links.values()) {
       if (this.key(path.posix.dirname(link)) === this.key(folderPath)) {
-        entries.push([path.posix.basename(link), 'symlink']);
+        entries.push([path.posix.basename(link), this.files.has(this.key(link)) ? 'fileLink' : 'symlink']);
       }
     }
     for (const [key, folder] of this.folders) {
@@ -375,6 +456,11 @@ export class FakeFileSystem implements HistoryFileSystem {
 
   private log(call: FsCall): void {
     this.calls.push(call);
+    const interleave = this.interleaves.findIndex((entry) => entry.ops.includes(call.op) && entry.match(call));
+    if (interleave >= 0) {
+      const [entry] = this.interleaves.splice(interleave, 1);
+      entry?.action();
+    }
     const index = this.failures.findIndex((failure) => failure.op === call.op && failure.match(call));
     if (index >= 0) {
       this.failures.splice(index, 1);

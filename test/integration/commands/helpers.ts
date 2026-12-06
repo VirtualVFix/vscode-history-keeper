@@ -2,8 +2,10 @@
 // command arguments as tree rows pass them, recording UI stubs and diff checks.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as nodePath from 'node:path';
 import {
+  ConfigurationTarget,
   NotebookCellData,
   NotebookCellKind,
   NotebookEdit,
@@ -16,11 +18,13 @@ import {
   type QuickPickItem,
   type QuickPickOptions,
 } from 'vscode';
+import { CONFIG_SECTION } from '../../../src/constants';
 import type { FileTarget, HistoryChange, HistoryStore, SaveOutcome, SaveRequest, VersionTarget } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { HooksUi } from '../../../src/hooks/ui';
 import type { Version, VersionKind } from '../../../src/model';
 import { activeDiff, Cleanup, projectPath, waitFor } from '../hooks/helpers';
+import { recordAsk } from '../hooks/scenario';
 
 /** The locale every command test sets, so expected titles and labels match what the commands show. */
 export const TEST_LOCALE = 'en-GB';
@@ -189,6 +193,117 @@ export function decode(bytes: Uint8Array): string {
 /** The file URI of a source path. */
 export function fileUri(path: string): Uri {
   return Uri.file(path);
+}
+
+/**
+ * Sets the user-level `historyKeeper.<key>` and waits until this window reads it back. Clean-up puts the old value back
+ * the same way. User settings leave the fixture's .code-workspace file alone, so no save of it gets in the way.
+ */
+export async function userSetting(cleanup: Cleanup, key: string, value: unknown): Promise<void> {
+  const old = workspace.getConfiguration(CONFIG_SECTION).inspect(key)?.globalValue;
+  cleanup.defer(() => updateUserSetting(key, old));
+  await updateUserSetting(key, value);
+}
+
+async function updateUserSetting(key: string, value: unknown): Promise<void> {
+  await workspace.getConfiguration(CONFIG_SECTION).update(key, value, ConfigurationTarget.Global);
+  await waitFor(
+    () => JSON.stringify(workspace.getConfiguration(CONFIG_SECTION).inspect(key)?.globalValue) === JSON.stringify(value),
+    `the user setting ${key} to reach this window`,
+    5000,
+  );
+}
+
+/**
+ * Switches the store to `folder` mode in a new empty folder under the OS temp folder and returns the folder's real path.
+ * Saving is off (`enabled: never`), so only the test writes there, and a storage switch question that still comes is
+ * answered Keep Both. Clean-up puts the settings back, switches the store back, then deletes the folder.
+ */
+export async function useTempStorageFolder(cleanup: Cleanup, store: HistoryStore, hooks: HooksTestHooks, prefix: string): Promise<string> {
+  const folder = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), `hk-${prefix}-`)));
+  cleanup.defer(() => fs.rmSync(folder, { recursive: true, force: true }));
+  recordAsk(cleanup, hooks, 'Keep Both');
+  cleanup.defer(async () => {
+    await store.applyStorageSettings(false);
+    await hooks.idle();
+  });
+  await userSetting(cleanup, 'enabled', 'never');
+  await userSetting(cleanup, 'storage.folder', folder);
+  await userSetting(cleanup, 'storage.mode', 'folder');
+  await store.applyStorageSettings(false);
+  // The settings changes started the storage switch's quiet time: let it pass, it finds nothing left to switch.
+  await hooks.idle();
+  assert.equal(store.target.mode, 'folder', 'setup: the store is not in folder mode');
+  assert.equal(store.target.folder, folder, 'setup: the store does not use the temp storage folder');
+  return folder;
+}
+
+/** Writes each file of `files` (paths relative to `root`, with `/`) with Node, creating folders. */
+export function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
+  for (const [relative, text] of Object.entries(files)) {
+    const path = nodePath.join(root, ...relative.split('/'));
+    fs.mkdirSync(nodePath.dirname(path), { recursive: true });
+    fs.writeFileSync(path, text);
+  }
+}
+
+/** Every file under `dir` with its text, keyed by its path relative to `dir` with `/`. Empty when `dir` is missing. */
+export function readFiles(dir: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (folder: string, prefix: string): void => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(nodePath.join(folder, entry.name), relative);
+      } else {
+        files[relative] = fs.readFileSync(nodePath.join(folder, entry.name), 'utf8');
+      }
+    }
+  };
+  if (fs.existsSync(dir)) {
+    walk(dir, '');
+  }
+  return files;
+}
+
+/** `files` without the keys in `drop`. */
+export function withoutFiles(files: Readonly<Record<string, string>>, drop: readonly string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(files).filter(([relative]) => !drop.includes(relative)));
+}
+
+/**
+ * A version file name, `<name>_<yyyyMMddHHmmss><ext>` with the local date parts of `time`, computed here
+ * independently of the extension.
+ */
+export function versionFileName(name: string, ext: string, time: number): string {
+  const date = new Date(time);
+  const pad = (value: number, width = 2): string => String(value).padStart(width, '0');
+  const timestamp =
+    pad(date.getFullYear(), 4) + pad(date.getMonth() + 1) + pad(date.getDate()) + pad(date.getHours()) + pad(date.getMinutes()) + pad(date.getSeconds());
+  return `${name}_${timestamp}${ext}`;
+}
+
+/** Noon, local time, `days` days before today: far from midnight and from clock changes, so its timestamp is unambiguous. */
+export function noonDaysAgo(days: number): number {
+  const date = new Date();
+  date.setDate(date.getDate() - days);
+  date.setHours(12, 0, 0, 0);
+  return date.getTime();
+}
+
+/** A time on a whole second, `minutes` minutes before now. */
+export function minutesAgo(minutes: number): number {
+  return (Math.floor(Date.now() / 1000) - minutes * 60) * 1000;
+}
+
+/** The text of a `project.json` naming `name` and `root`, as the store writes one. */
+export function projectFileText(name: string, root: string): string {
+  return JSON.stringify({ name, root }, null, 2) + '\n';
+}
+
+/** The text of a sidecar with `kind` and an optional `note`. */
+export function sidecarText(kind: VersionKind, note?: string): string {
+  return JSON.stringify(note === undefined ? { kind } : { kind, note }, null, 2) + '\n';
 }
 
 /** Writes `<folder>/commands/<name>` with `bytes` as they are. Clean-up deletes it and its history. */

@@ -113,8 +113,16 @@ async function relocateProject(deps: CommandDeps): Promise<void> {
   if (target === undefined) {
     return;
   }
-  await deps.store.relocate(orphan.entry.root, target.project);
-  deps.ui.info(`Moved the history of ${orphan.entry.project.name} to ${target.project.name}.`);
+  const { left } = await deps.store.relocate(orphan.entry.root, target.project);
+  const moved = `Moved the history of ${orphan.entry.project.name} to ${target.project.name}.`;
+  if (left.length === 0) {
+    deps.ui.info(moved);
+    return;
+  }
+  const stayed = left.length === 1 ? '1 entry stayed' : `${left.length} entries stayed`;
+  deps.ui.warn(
+    `${moved} ${stayed} in the old folder because something different was in the way. Run Relocate Project again once it's sorted out.`,
+  );
 }
 
 /** The commands that keep, delete and move history. */

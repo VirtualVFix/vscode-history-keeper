@@ -3,11 +3,12 @@
 import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
-import type { HistoryChange, Log, SaveOutcome, SaveRequest, StorageTarget } from '../../contracts';
+import type { HistoryChange, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../../contracts';
 import {
   EXTERNAL_FOLDER,
   META_SUFFIX,
   PROJECT_FILE,
+  PROJECT_HISTORY_FOLDER,
   type FileHistory,
   type FileLocation,
   type ProjectInfo,
@@ -15,27 +16,41 @@ import {
   type Version,
   type VersionMeta,
 } from '../../model';
+import { BoundaryFileSystem } from './boundary';
 import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
-import { mergeMove, removeEmptyFolders } from './folderMove';
-import { moveFileVersions, moveFolderVersions, moveStorage } from './historyMoves';
+import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
+import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot } from './historyMoves';
 import {
   externalRoot,
   externalSourceDir,
+  folderRootName,
   isHistoryPath,
+  isInside,
   joinRelative,
   locate,
   projectFor,
   projectStorageRoot,
   resolveStorageFolder,
   splitStoragePath,
+  storageFolders,
   storageRoots,
   storageTarget,
 } from './layout';
-import { formatTimestamp, parseVersionFileName, tempFileName, TEMP_SUFFIX, versionFileName, versionNameOfSidecar } from './names';
-import { readProjectFile, writeProjectFile, writeProjectFileIfMissing } from './projectFile';
-import { mergeTarget, newestFirst, sameBytes, selectPurge } from './rules';
+import { EXTERNAL_ID, markDone, type MoveJournal, type MoveJournalPort, parseJournal, placeOf, rootId, sameTarget } from './moveJournal';
+import {
+  formatTimestamp,
+  parseVersionFileName,
+  tempFileName,
+  TEMP_SUFFIX,
+  versionFileName,
+  versionNameOfSidecar,
+  type ParsedVersionName,
+} from './names';
+import { readProjectFile, writeProjectFile } from './projectFile';
+import { exceedsSizeLimit, mergeTarget, newestFirst, sameBytes, selectPurge } from './rules';
+import { deleteIfFile } from './safeDelete';
 import { needsSidecar, serializeSidecar } from './sidecar';
-import { buildVersion, readMeta, versionsInEntries, walkVersions, type FolderDeps } from './versionFolder';
+import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
 import { WriteQueue } from './writeQueue';
 
 /** The settings the store reads. Read again for every operation, so a change applies at once (except the target). */
@@ -62,6 +77,22 @@ export interface HistoryCoreDeps {
   readonly log: Log;
   /** Called after every change the core makes, before the call that made it resolves. */
   notify(change: HistoryChange): void;
+  /**
+   * Where a storage move that stopped part way is kept across reloads. Without it the core still tracks the move in
+   * memory, and a reload forgets it.
+   */
+  readonly moveJournal?: MoveJournalPort;
+}
+
+/** The versions of a folder read from names alone, and the names of the sidecars next to them. */
+interface NameListing {
+  readonly versions: readonly Version[];
+  readonly sidecars: ReadonlySet<string>;
+}
+
+/** The source path of a parsed version name when it names the file at `loc`, else undefined. */
+function sourceOfParsed(loc: FileLocation, parsed: ParsedVersionName): string | undefined {
+  return parsed.name === loc.name && parsed.ext === loc.ext ? loc.sourcePath : undefined;
 }
 
 /** A folder mode storage root that belongs to no open project, with the project its `project.json` names. */
@@ -76,22 +107,34 @@ export interface OrphanRoot {
  */
 export class HistoryCore {
   private readonly path: PlatformPath;
+  /** The port behind the boundary guard: every path in a storage root is checked by real path. */
   private readonly fs: HistoryFileSystem;
+  private readonly boundary: BoundaryFileSystem;
   private readonly folderDeps: FolderDeps;
   private readonly queue = new WriteQueue();
   private readonly warnedFolders = new Set<string>();
+  /** Storage roots whose `project.json` a folder of history blocks, warned about once each. */
+  private readonly warnedIdentities = new Set<string>();
   private currentTarget: StorageTarget;
+  /** The storage move that stopped part way, if one did. While it is set, each root sits where `placeOf` says. */
+  private journal: MoveJournal | undefined;
+  /** Where each root sits now, in the form the layout functions take. */
+  private readonly targets = (project: ProjectInfo | undefined): StorageTarget => this.targetOf(project);
 
   constructor(private readonly deps: HistoryCoreDeps) {
     this.path = deps.path ?? nodePath;
-    this.fs = deps.fs;
-    this.folderDeps = { fs: deps.fs, path: this.path, log: deps.log };
-    this.currentTarget = this.targetFromSettings();
+    this.boundary = new BoundaryFileSystem({ fs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots() });
+    this.fs = this.boundary;
+    this.folderDeps = { fs: this.fs, path: this.path, log: deps.log };
+    // A move that did not finish decides where the roots are: the settings may already name the place it was going to.
+    this.journal = parseJournal(deps.moveJournal?.read(), this.path);
+    this.currentTarget = this.journal?.previous ?? this.targetFromSettings();
   }
 
   /**
    * The mode and folder the store writes to now. Read from the settings at construction, then set only by
-   * `applyStorageSettings`.
+   * `applyStorageSettings`. While a move is pending it is where the move started: roots that already moved sit at
+   * `pendingMove().next`.
    */
   get target(): StorageTarget {
     return this.currentTarget;
@@ -117,16 +160,21 @@ export class HistoryCore {
   }
 
   locate(sourcePath: string): FileLocation {
-    return locate(sourcePath, this.projects(), this.currentTarget, this.path);
+    return locate(sourcePath, this.projects(), this.targets, this.path);
   }
 
   isHistoryPath(filePath: string): boolean {
-    return isHistoryPath(filePath, this.projects(), this.currentTarget, this.path);
+    return isHistoryPath(filePath, this.projects(), this.targets, this.path) || this.journalFolders().some((folder) => isInside(filePath, folder, this.path));
   }
 
-  /** The storage roots in use, as `storageRoots` in `layout.ts` gives them. */
+  /** The storage roots in use, as `storageRoots` in `layout.ts` gives them: each where it sits now. */
   storageRoots(): readonly string[] {
-    return storageRoots(this.projects(), this.currentTarget, this.path);
+    return storageRoots(this.projects(), this.targets, this.path);
+  }
+
+  /** The storage folders the roots in use sit in now, without repeats. */
+  storageFolders(): readonly string[] {
+    return storageFolders(this.projects(), this.targets);
   }
 
   /**
@@ -138,7 +186,7 @@ export class HistoryCore {
     if (this.storageRoots().includes(changedPath)) {
       return {};
     }
-    const split = splitStoragePath(changedPath, this.projects(), this.currentTarget, this.path);
+    const split = this.splitStorage(changedPath);
     if (split === undefined || split.fileName.endsWith(TEMP_SUFFIX)) {
       return undefined;
     }
@@ -151,12 +199,14 @@ export class HistoryCore {
   }
 
   async versionAt(versionPath: string): Promise<Version | undefined> {
-    const split = splitStoragePath(versionPath, this.projects(), this.currentTarget, this.path);
+    this.boundary.begin();
+    const split = this.splitStorage(versionPath);
     const parsed = split === undefined ? undefined : parseVersionFileName(split.fileName);
     if (split === undefined || parsed === undefined) {
       return undefined;
     }
-    if ((await this.fs.stat(versionPath))?.type !== 'file') {
+    // The folder's listing, not a stat: a stat follows a link, and a version-named link to a file is no version.
+    if ((await listedAt(this.folderDeps, versionPath)) !== 'file') {
       return undefined;
     }
     const sidecar = versionPath + META_SUFFIX;
@@ -165,26 +215,30 @@ export class HistoryCore {
   }
 
   async listVersions(sourcePath: string): Promise<readonly Version[]> {
+    this.boundary.begin();
     // A project's root has no folder of its own in the storage root: its versions would be looked up outside it.
     return this.isProjectRoot(sourcePath) ? [] : this.versionsOf(this.locate(sourcePath));
   }
 
   async saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
-    return this.queue.run(() => this.save(sourcePath, request));
+    return this.runQueued(() => this.save(sourcePath, request));
   }
 
   async readVersion(version: Version): Promise<Uint8Array> {
+    this.boundary.begin();
     return this.fs.readFile(version.versionPath);
   }
 
   async deleteVersions(versions: readonly Version[]): Promise<void> {
-    await this.queue.run(async () => {
-      // Never delete what isn't in a storage root, whatever the caller passes.
-      const inStorage = versions.filter((version) => this.splitStorage(version.versionPath) !== undefined);
-      if (inStorage.length < versions.length) {
-        this.deps.log.warn(`Skipped ${versions.length - inStorage.length} version(s) that are not in a storage folder.`);
+    await this.runQueued(async () => {
+      // The selection may be old, or not ours: what the caller passes is checked again against the disk's layout. A
+      // version is deleted only when it sits in a storage root, its name is a version name, that name belongs to the
+      // source file the version says, and (in `removeVersions`) it is a file now.
+      const owned = versions.filter((version) => this.isOwnVersion(version));
+      if (owned.length < versions.length) {
+        this.deps.log.warn(`Skipped ${versions.length - owned.length} version(s) that are not versions of their file in a storage folder.`);
       }
-      const sourcePaths = await this.removeVersions(inStorage);
+      const sourcePaths = await this.removeVersions(owned);
       this.deps.notify({ sourcePaths });
     });
   }
@@ -193,7 +247,7 @@ export class HistoryCore {
     if (this.isProjectRoot(sourcePath)) {
       return 0;
     }
-    return this.queue.run(async () => {
+    return this.runQueued(async () => {
       const versions = await this.versionsOf(this.locate(sourcePath));
       if (versions.length === 0) {
         return 0;
@@ -205,7 +259,8 @@ export class HistoryCore {
   }
 
   async listFiles(project: ProjectInfo): Promise<readonly FileHistory[]> {
-    const root = projectStorageRoot(project, this.currentTarget, this.path);
+    this.boundary.begin();
+    const root = this.currentRoot(project);
     const groups = await walkVersions(this.folderDeps, root, (relativeDir) => joinRelative(project.root, relativeDir, this.path));
     const files = await Promise.all(
       [...groups].map(
@@ -221,7 +276,7 @@ export class HistoryCore {
   }
 
   async purge(): Promise<number> {
-    return this.queue.run(async () => {
+    return this.runQueued(async () => {
       const limits = this.deps.settings();
       const now = this.now();
       let deleted = 0;
@@ -246,13 +301,18 @@ export class HistoryCore {
     if (oldPath === newPath || unmovable(oldPath) || unmovable(newPath)) {
       return;
     }
-    await this.queue.run(async () => {
+    await this.runQueued(async () => {
       // What is at the new path says whether a file or a folder moved. With nothing there, try both.
       const type = (await this.fs.stat(newPath))?.type;
       const from = this.locate(oldPath);
       const to = this.locate(newPath);
       const folderMoved = type !== 'file' && (await moveFolderVersions(this.folderDeps, from, to));
       const fileMoved = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.versionsOf(from), from, to));
+      // A root that this move creates in a project without history yet must say whose it is, or Relocate Project can't
+      // find it after the project moves.
+      if ((folderMoved || fileMoved) && this.hasFolderRoot(to.project) && (await this.fs.stat(to.storageRoot)) !== undefined) {
+        await this.ensureIdentity(to.storageRoot, to.project, false);
+      }
       if (folderMoved) {
         this.deps.notify({});
       } else if (fileMoved) {
@@ -262,25 +322,179 @@ export class HistoryCore {
   }
 
   storageSettingsChanged(): boolean {
-    const next = this.targetFromSettings();
-    return next.mode !== this.currentTarget.mode || next.folder !== this.currentTarget.folder;
+    return this.journal !== undefined || !sameTarget(this.targetFromSettings(), this.currentTarget);
   }
 
-  async applyStorageSettings(move: boolean): Promise<void> {
-    await this.queue.run(async () => {
-      const next = this.targetFromSettings();
-      if (move) {
-        await moveStorage(this.folderDeps, this.projects(), this.currentTarget, next);
+  pendingMove(): PendingMove | undefined {
+    const journal = this.journal;
+    if (journal === undefined) {
+      return undefined;
+    }
+    const moved: string[] = [];
+    const pending: string[] = [];
+    for (const { id, project } of this.rootPlan()) {
+      // Each root by where it sits now, so the question names real places: an earlier move may have left one elsewhere.
+      (journal.done.includes(id) ? moved : pending).push(this.rootPath(project, placeOf(journal, id)));
+    }
+    const externalAt = this.rootPath(undefined, placeOf(journal, EXTERNAL_ID));
+    return { previous: journal.previous, next: journal.next, moved, pending, externalAt };
+  }
+
+  async applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport> {
+    return this.runQueued(async () => {
+      const destination = to ?? this.targetFromSettings();
+      const left: string[] = [];
+      try {
+        if (move) {
+          await this.moveRoots(destination, { left });
+        }
+        // Without a move, what has not moved stays where it is, and a half done move is dropped.
+        this.currentTarget = destination;
+        this.journal = undefined;
+        await this.writeJournal();
+      } finally {
+        // A move that stopped part way changed where roots sit all the same.
+        this.deps.notify({});
       }
-      this.currentTarget = next;
-      this.deps.notify({});
+      return { left };
     });
+  }
+
+  /**
+   * Moves each root of this window from where it sits now to `destination`, and records the roots done so far, so a
+   * failure leaves a journal that a reload or a retry picks up. Roots that sit at `destination` already count as done.
+   * What clashes with something different at the destination stays and goes into `ctx.left`.
+   */
+  private async moveRoots(destination: StorageTarget, ctx: MergeContext): Promise<void> {
+    const previous = this.journal?.previous ?? this.currentTarget;
+    // Roots of projects closed since the pending move began move with the rest: the journal is the only place that
+    // knows where they are, and the new journal would forget it once the move is done.
+    const closed = this.closedJournalRoots();
+    const closedIds = new Set(closed.map(({ id }) => id));
+    const plan = [...this.rootPlan(), ...closed];
+    // A pending move may have put roots at `next`: what the journal says about them, the new one says too.
+    const elsewhere: Record<string, StorageTarget> = {};
+    for (const { id, project } of plan) {
+      const place = this.targetOf(project);
+      if (!sameTarget(place, previous)) {
+        elsewhere[id] = place;
+      }
+    }
+    let journal: MoveJournal = { previous, next: destination, done: [], elsewhere };
+    this.journal = journal;
+    await this.writeJournal();
+    // The destination is part of what the guard allows from now on.
+    this.boundary.begin();
+    for (const { id, project } of plan) {
+      const place = this.targetOf(project);
+      const from = this.rootPath(project, place);
+      const to = this.rootPath(project, destination);
+      const hasIdentity = project !== undefined && place.mode === 'folder';
+      if (project !== undefined && closedIds.has(id) && destination.mode === 'project' && from !== to && (await this.isOrphanedByMissingFolder(project, from))) {
+        // Moving there would create the project's folder again. The root stays in the storage folder, where Relocate Project
+        // finds it once the storage mode is `folder` again.
+        this.deps.log.warn(`Left the history of ${project.root} in ${from}: the project folder is gone, so it has no .history to move to.`);
+        journal = markDone(journal, id);
+        this.journal = journal;
+        await this.writeJournal();
+        continue;
+      }
+      const moved = await moveStorageRoot(this.folderDeps, { from, to, hasIdentity, dropIdentity: destination.mode === 'project', ctx });
+      if (moved && project !== undefined && destination.mode === 'folder') {
+        await this.ensureIdentity(to, project, false);
+      }
+      if (moved && hasIdentity) {
+        await removeEmptiedRoot(this.folderDeps, from);
+      }
+      journal = markDone(journal, id);
+      this.journal = journal;
+      await this.writeJournal();
+    }
+  }
+
+  /** Whether the root at `root` holds history of a project whose folder is gone, so it has no `.history` to move to. */
+  private async isOrphanedByMissingFolder(project: ProjectInfo, root: string): Promise<boolean> {
+    return (await this.fs.stat(project.root)) === undefined && (await this.fs.stat(root)) !== undefined;
+  }
+
+  /** Each root of this window, in `storageRoots()` order: the projects' roots, then `_external`. */
+  private rootPlan(): { id: string; project: ProjectInfo | undefined }[] {
+    return [...this.projects().map((project) => ({ id: rootId(project), project })), { id: rootId(undefined), project: undefined }];
+  }
+
+  /**
+   * The roots the pending move knows of that belong to projects not open now: a project closed while the move was
+   * pending, whose root may already sit at another place than `previous`. Each project is rebuilt from its id, the
+   * project's root path, which is all the storage layout needs.
+   */
+  private closedJournalRoots(): { id: string; project: ProjectInfo }[] {
+    const journal = this.journal;
+    if (journal === undefined) {
+      return [];
+    }
+    const open = new Set(this.rootPlan().map(({ id }) => id));
+    const closed = new Set([...journal.done, ...Object.keys(journal.elsewhere)].filter((id) => !open.has(id)));
+    return [...closed].map((id) => ({ id, project: { name: this.path.basename(id), root: id } }));
+  }
+
+  /** The storage root of `project` (`_external` for undefined) under `target`. */
+  private rootPath(project: ProjectInfo | undefined, target: StorageTarget): string {
+    return project === undefined ? externalRoot(target, this.path) : projectStorageRoot(project, target, this.path);
+  }
+
+  /** The storage root of `project` (`_external` for undefined) where it sits now. */
+  private currentRoot(project: ProjectInfo | undefined): string {
+    return this.rootPath(project, this.targetOf(project));
+  }
+
+  /** Whether `project` has a root that sits in folder mode now, the kind that keeps a `project.json`. */
+  private hasFolderRoot(project: ProjectInfo | undefined): project is ProjectInfo {
+    return project !== undefined && this.targetOf(project).mode === 'folder';
+  }
+
+  /** Where the root of `project` (`_external` for undefined) sits now. */
+  private targetOf(project: ProjectInfo | undefined): StorageTarget {
+    return this.journal === undefined ? this.currentTarget : placeOf(this.journal, rootId(project));
+  }
+
+  /** The storage folders a pending move involves, for the guard and for `isHistoryPath`. Empty without one. */
+  private journalFolders(): readonly string[] {
+    const journal = this.journal;
+    if (journal === undefined) {
+      return [];
+    }
+    return [journal.previous.folder, journal.next.folder, ...Object.values(journal.elsewhere).map((place) => place.folder)];
+  }
+
+  /**
+   * Each root of the move, in each place the pending move puts or finds it: under `previous`, `next` and every
+   * `elsewhere` target. The innermost root decides what the guard allows, so a destination root that is a link is a
+   * configured alias, as `<project>/.history` is, and not a way out of the storage folder.
+   */
+  private journalRoots(): readonly string[] {
+    const journal = this.journal;
+    if (journal === undefined) {
+      return [];
+    }
+    const places = [journal.previous, journal.next, ...Object.values(journal.elsewhere)];
+    const projects = [...this.rootPlan().map(({ project }) => project), ...this.closedJournalRoots().map(({ project }) => project)];
+    return projects.flatMap((project) => places.map((place) => this.rootPath(project, place)));
+  }
+
+  /** Keeps the journal in the port, or forgets it there when there is none. A port that fails is logged, not fatal. */
+  private async writeJournal(): Promise<void> {
+    try {
+      await this.deps.moveJournal?.write(this.journal);
+    } catch (error) {
+      this.deps.log.warn(`Couldn't record the storage move: ${error instanceof Error ? error.message : String(error)}. A reload before it finishes would lose track of it.`);
+    }
   }
 
   async orphanRoots(): Promise<readonly OrphanRoot[]> {
     if (this.currentTarget.mode !== 'folder') {
       return [];
     }
+    this.boundary.begin();
     const orphans: OrphanRoot[] = [];
     for (const [name, type] of await this.fs.readDirectory(this.currentTarget.folder)) {
       const orphan = type === 'directory' ? await this.orphanRootAt(this.path.join(this.currentTarget.folder, name), type) : undefined;
@@ -291,44 +505,76 @@ export class HistoryCore {
     return orphans;
   }
 
-  async relocate(oldRoot: string, project: ProjectInfo): Promise<void> {
-    await this.queue.run(async () => {
+  async relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport> {
+    return this.runQueued(async () => {
       if ((await this.orphanRootAt(oldRoot)) === undefined) {
         throw new Error(
           `Can't relocate ${oldRoot}: it is not the root of a project that is closed, directly in the storage folder ${this.currentTarget.folder} (folder mode).`,
         );
       }
-      const newRoot = projectStorageRoot(project, this.currentTarget, this.path);
+      const newRoot = this.currentRoot(project);
+      const left: string[] = [];
       if (oldRoot !== newRoot) {
-        await mergeMove(this.folderDeps, oldRoot, newRoot);
+        // The old `project.json` is not history: it is never merged, and the new root's names the project.
+        const moved = await moveStorageRoot(this.folderDeps, { from: oldRoot, to: newRoot, hasIdentity: true, dropIdentity: false, ctx: { left } });
+        if (moved) {
+          await this.ensureIdentity(newRoot, project, true);
+          // Only once everything else moved: a root that keeps its `project.json` is still listed, for a retry.
+          await removeEmptiedRoot(this.folderDeps, oldRoot);
+        }
       }
-      await writeProjectFile(this.fs, this.path, newRoot, project);
       this.deps.notify({});
+      return { left };
     });
   }
 
   /**
    * The orphan at `root`, or undefined when it isn't one. What `orphanRoots` lists and `relocate` accepts: a folder
    * mode root directly in the storage folder, listed there as a folder (not a link), not `_external`, not the storage
-   * root of an open project, with a readable `project.json` that names a project that isn't open. `listedAs` is what
-   * the storage folder's listing says about `root`, when the caller has it.
+   * root of an open project, named like the root its `project.json` gives (`folderRootName`, an absolute path), with a
+   * readable `project.json` that names a project that isn't open. Any other folder there is not ours to move. `listedAs`
+   * is what the storage folder's listing says about `root`, when the caller has it.
    */
   private async orphanRootAt(root: string, listedAs?: ListedEntryType): Promise<OrphanRoot | undefined> {
     const { mode, folder } = this.currentTarget;
-    if (mode !== 'folder' || this.path.dirname(root) !== folder || this.path.basename(root) === EXTERNAL_FOLDER) {
+    const name = this.path.basename(root);
+    if (mode !== 'folder' || this.path.dirname(root) !== folder || name === EXTERNAL_FOLDER) {
       return undefined;
     }
-    const name = this.path.basename(root);
-    const type = listedAs ?? (await this.fs.readDirectory(folder)).find(([entry]) => entry === name)?.[1];
-    if (type !== 'directory') {
+    if ((listedAs ?? (await listedAt(this.folderDeps, root))) !== 'directory') {
       return undefined;
     }
     const open = this.projects();
-    if (open.some((project) => projectStorageRoot(project, this.currentTarget, this.path) === root)) {
+    if (open.some((project) => this.currentRoot(project) === root)) {
       return undefined;
     }
     const project = await readProjectFile(this.fs, this.path, root);
-    return project === undefined || open.some((candidate) => candidate.root === project.root) ? undefined : { root, project };
+    if (project === undefined || !this.path.isAbsolute(project.root) || name !== folderRootName(project.root, this.path)) {
+      return undefined;
+    }
+    return open.some((candidate) => candidate.root === project.root) ? undefined : { root, project };
+  }
+
+  /**
+   * Makes sure `<root>/project.json` names `project`: writes it when missing, or always with `replace`. A folder there
+   * (history of a source folder called `project.json`) is left alone with a warning, once per root, because the
+   * storage folder can't tell whose it is any more.
+   */
+  private async ensureIdentity(root: string, project: ProjectInfo, replace: boolean): Promise<void> {
+    const file = this.path.join(root, PROJECT_FILE);
+    const stat = await this.fs.stat(file);
+    if (stat !== undefined && stat.type !== 'file') {
+      if (!this.warnedIdentities.has(root)) {
+        this.warnedIdentities.add(root);
+        this.deps.log.warn(
+          `${file} is a folder of your project's history, so the storage folder has no project.json. Relocate Project can't find this history after the project moves.`,
+        );
+      }
+      return;
+    }
+    if (stat === undefined || replace) {
+      await writeProjectFile(this.fs, this.path, root, project);
+    }
   }
 
   private isProjectRoot(candidate: string): boolean {
@@ -336,7 +582,36 @@ export class HistoryCore {
   }
 
   private splitStorage(filePath: string): ReturnType<typeof splitStoragePath> {
-    return splitStoragePath(filePath, this.projects(), this.currentTarget, this.path);
+    return splitStoragePath(filePath, this.projects(), this.targets, this.path);
+  }
+
+  /** Runs `task` after the queued ones, with a fresh set of resolved real paths for the boundary guard. */
+  private runQueued<T>(task: () => Promise<T>): Promise<T> {
+    return this.queue.run(() => {
+      this.boundary.begin();
+      return task();
+    });
+  }
+
+  /**
+   * The roots the boundary guard holds paths to: the storage roots in use, each where it sits now, the `.history` folder
+   * of every open project in either mode, and the storage folder, which holds the roots of closed projects that a
+   * relocate touches. A pending move adds the folders it moves between and each root's place in them, so the destination
+   * of a move is allowed, a root that is a link included.
+   */
+  private authorizedRoots(): readonly string[] {
+    const historyFolders = this.projects().map((project) => this.path.join(project.root, PROJECT_HISTORY_FOLDER));
+    return [...new Set([...this.storageRoots(), ...historyFolders, this.currentTarget.folder, ...this.journalFolders(), ...this.journalRoots()])];
+  }
+
+  /**
+   * Whether `version` is, by its paths alone, a version of its own source file in a storage root: its name parses, and
+   * its folder and name lead back to `version.sourcePath`, as `versionAt` finds them.
+   */
+  private isOwnVersion(version: Version): boolean {
+    const split = this.splitStorage(version.versionPath);
+    const parsed = split === undefined ? undefined : parseVersionFileName(split.fileName);
+    return split !== undefined && parsed !== undefined && this.path.join(split.sourceDir, parsed.name + parsed.ext) === version.sourcePath;
   }
 
   // Saving
@@ -365,7 +640,10 @@ export class HistoryCore {
     const timestamp = formatTimestamp(time);
     const versionName = versionFileName(loc, timestamp);
     const versionPath = this.path.join(loc.versionDir, versionName);
-    const existing = await this.versionsOf(loc);
+    // Names and times are all that retention and the same-second check need, so a file with a thousand sidecars is not
+    // read a thousand times per save. A sidecar is read only for the version this save may replace.
+    const listing = await this.versionNamesOf(loc);
+    const existing = listing.versions;
     const newest = existing[0];
     const force = request.force === true;
     if (settings.skipUnchanged && !force && newest !== undefined && (await this.sameAsVersion(newest, content))) {
@@ -379,20 +657,18 @@ export class HistoryCore {
       ...(request.source === undefined ? {} : { source: request.source }),
     };
     const sameSecond = existing.find((version) => version.versionPath === versionPath);
-    // An agent's version is never folded into a neighbour: the user should see it as it was written.
-    const mergeable = force || request.source !== undefined ? undefined : mergeTarget(newest, request.kind, note, time, settings.mergeWindow);
-    const replaced = sameSecond ?? mergeable;
+    const replaced = sameSecond === undefined ? await this.mergeCandidate(listing, newest, request, note, time, settings.mergeWindow) : await this.withSidecar(listing, sameSecond);
 
     await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
     if (replaced !== undefined && replaced.versionPath !== versionPath) {
       await this.deleteWithSidecar(replaced.versionPath);
     }
-    if (loc.project !== undefined && this.currentTarget.mode === 'folder') {
-      await writeProjectFileIfMissing(this.fs, this.path, loc.storageRoot, loc.project);
+    if (this.hasFolderRoot(loc.project)) {
+      await this.ensureIdentity(loc.storageRoot, loc.project, false);
     }
 
     const version = buildVersion(sourcePath, versionPath, { name: loc.name, ext: loc.ext, timestamp, time }, meta);
-    const dropped = selectPurge(await this.versionsOf(loc), this.now(), settings, versionPath);
+    const dropped = selectPurge((await this.versionNamesOf(loc)).versions, this.now(), settings, versionPath);
     await this.removeVersions(dropped, false);
     this.deps.notify({ sourcePaths: [sourcePath] });
     return { saved: true, version, ...(replaced === undefined ? {} : { replaced }), purged: dropped.length };
@@ -403,7 +679,7 @@ export class HistoryCore {
    * reading, so a file that is too large is never read.
    */
   private async contentToSave(sourcePath: string, request: SaveRequest, maxFileSizeMB: number): Promise<Uint8Array | 'missing' | 'tooLarge'> {
-    const tooLarge = (size: number): boolean => maxFileSizeMB > 0 && size > maxFileSizeMB * 1024 * 1024;
+    const tooLarge = (size: number): boolean => exceedsSizeLimit(size, maxFileSizeMB);
     let content = request.content;
     if (content === undefined) {
       const stat = await this.fs.stat(sourcePath);
@@ -426,6 +702,11 @@ export class HistoryCore {
   private async writeVersionFiles(dir: string, versionName: string, content: Uint8Array, meta: VersionMeta): Promise<void> {
     const versionPath = this.path.join(dir, versionName);
     const sidecarPath = versionPath + META_SUFFIX;
+    // The adapter's rename deletes what is at the version's name first, folders with all they hold. A folder is no
+    // version of ours to replace.
+    if ((await this.fs.stat(versionPath))?.type === 'directory') {
+      throw new Error(`Can't save ${versionPath}: a folder is at that path.`);
+    }
     if (!needsSidecar(meta.kind, meta.note, meta.source)) {
       try {
         await this.writeThenRename(dir, versionName, content);
@@ -435,7 +716,7 @@ export class HistoryCore {
         throw error;
       }
       // A sidecar at this name (a replaced same-second version's, or one a failed save left) would label this version.
-      await this.fs.delete(sidecarPath);
+      await deleteIfFile(this.folderDeps, sidecarPath);
       return;
     }
     const previousSidecar = (await this.fs.stat(sidecarPath)) === undefined ? undefined : await this.fs.readFile(sidecarPath).catch(() => undefined);
@@ -460,14 +741,14 @@ export class HistoryCore {
     if (previous !== undefined && versionKept) {
       await this.fs.writeFile(sidecarPath, previous);
     } else {
-      await this.fs.delete(sidecarPath);
+      await deleteIfFile(this.folderDeps, sidecarPath);
     }
   }
 
   /** Deletes the sidecar of a version file that no longer exists. */
   private async dropOrphanSidecar(versionPath: string): Promise<void> {
     if ((await this.fs.stat(versionPath)) === undefined) {
-      await this.fs.delete(versionPath + META_SUFFIX);
+      await deleteIfFile(this.folderDeps, versionPath + META_SUFFIX);
     }
   }
 
@@ -479,7 +760,7 @@ export class HistoryCore {
       await this.fs.writeFile(tempPath, content);
       await this.fs.rename(tempPath, versionPath);
     } catch (error) {
-      await this.fs.delete(tempPath).catch(() => undefined);
+      await this.fs.deleteFile(tempPath).catch(() => undefined);
       throw error;
     }
   }
@@ -495,10 +776,48 @@ export class HistoryCore {
   /** The versions of the file at `loc`, newest first. */
   private async versionsOf(loc: FileLocation): Promise<Version[]> {
     const entries = await this.fs.readDirectory(loc.versionDir);
-    const versions = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) =>
-      parsed.name === loc.name && parsed.ext === loc.ext ? loc.sourcePath : undefined,
-    );
+    const versions = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) => sourceOfParsed(loc, parsed));
     return newestFirst(versions);
+  }
+
+  /**
+   * The versions of the file at `loc`, newest first, from the file names alone: no sidecar is read, so every version
+   * has kind `save` and no note. Enough for retention and the same-second check, which read only names and times.
+   * `sidecars` holds the sidecar names in the folder, for `withSidecar`.
+   */
+  private async versionNamesOf(loc: FileLocation): Promise<NameListing> {
+    const entries = await this.fs.readDirectory(loc.versionDir);
+    const versions = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) => sourceOfParsed(loc, parsed), false);
+    return { versions: newestFirst(versions), sidecars: new Set(entries.map(([name]) => name).filter((name) => name.endsWith(META_SUFFIX))) };
+  }
+
+  /** `version` from a name-only listing, with the kind and note of its sidecar when it has one. One sidecar read. */
+  private async withSidecar(listing: NameListing, version: Version): Promise<Version> {
+    const sidecarName = this.path.basename(version.versionPath) + META_SUFFIX;
+    return listing.sidecars.has(sidecarName) ? withMeta(version, await readMeta(this.folderDeps, version.versionPath + META_SUFFIX)) : version;
+  }
+
+  /**
+   * The version a new save folds into under `mergeWindow`, or undefined. The newest version's sidecar is read only
+   * when its name and time already allow a merge: the sidecar can only forbid one (a checkpoint, a note, an agent).
+   */
+  private async mergeCandidate(
+    listing: NameListing,
+    newest: Version | undefined,
+    request: SaveRequest,
+    note: string | undefined,
+    time: number,
+    mergeWindow: number,
+  ): Promise<Version | undefined> {
+    // An agent's version is never folded into a neighbour: the user should see it as it was written.
+    if (newest === undefined || request.force === true || request.source !== undefined) {
+      return undefined;
+    }
+    // The newest is given the request's own kind and no note, so only its time and the request decide here.
+    if (mergeTarget({ ...newest, kind: request.kind }, request.kind, note, time, mergeWindow) === undefined) {
+      return undefined;
+    }
+    return mergeTarget(await this.withSidecar(listing, newest), request.kind, note, time, mergeWindow);
   }
 
   /**
@@ -514,7 +833,7 @@ export class HistoryCore {
       dirs.add(this.path.dirname(version.versionPath));
     }
     for (const dir of pruneFolders ? dirs : []) {
-      const root = splitStoragePath(dir, this.projects(), this.currentTarget, this.path)?.storageRoot;
+      const root = this.splitStorage(dir)?.storageRoot;
       if (root !== undefined) {
         await removeEmptyFolders(this.folderDeps, dir, root);
       }
@@ -522,18 +841,29 @@ export class HistoryCore {
     return [...sourcePaths];
   }
 
+  /**
+   * Deletes a version file and its sidecar, each only when a stat says it is a file. A folder at the version's path
+   * stays with the sidecar next to it (the name is not a version at all), and a folder at the sidecar's path stays too.
+   */
   private async deleteWithSidecar(versionPath: string): Promise<void> {
-    await this.fs.delete(versionPath);
-    await this.fs.delete(versionPath + META_SUFFIX);
+    const stat = await this.fs.stat(versionPath);
+    if (stat?.type === 'directory') {
+      this.deps.log.warn(`Left ${versionPath} where it is: it is a folder, not a file.`);
+      return;
+    }
+    if (stat !== undefined) {
+      await this.fs.deleteFile(versionPath);
+    }
+    await deleteIfFile(this.folderDeps, versionPath + META_SUFFIX);
   }
 
   /** Each storage root in use with the way back from its folders to source folders, in `storageRoots()` order. */
   private rootsWithSources(): { root: string; sourceDirOf: (relativeDir: string) => string }[] {
     const projectRoots = this.projects().map((project) => ({
-      root: projectStorageRoot(project, this.currentTarget, this.path),
+      root: this.currentRoot(project),
       sourceDirOf: (relativeDir: string) => joinRelative(project.root, relativeDir, this.path),
     }));
-    const external = { root: externalRoot(this.currentTarget, this.path), sourceDirOf: (relativeDir: string) => externalSourceDir(relativeDir, this.path) };
+    const external = { root: this.currentRoot(undefined), sourceDirOf: (relativeDir: string) => externalSourceDir(relativeDir, this.path) };
     return [...projectRoots, external];
   }
 }

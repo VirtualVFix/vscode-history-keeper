@@ -68,7 +68,7 @@ describe('HistoryCore on real folders with symbolic links', function () {
     assert.equal(await core.purge(), 0);
   });
 
-  it('reports a link as a symlink and a link to a file as a file', async () => {
+  it('reports a link to a folder as a symlink and a link to a file as a fileLink', async () => {
     fs.mkdirSync(path.join(tempDir, 'dir'));
     fs.writeFileSync(path.join(tempDir, 'file'), 'f');
     fs.symlinkSync(path.join(tempDir, 'dir'), path.join(tempDir, 'to-dir'));
@@ -77,9 +77,95 @@ describe('HistoryCore on real folders with symbolic links', function () {
       (await new NodeFileSystem().readDirectory(tempDir)).filter(([name]) => name.startsWith('to-')),
       [
         ['to-dir', 'symlink'],
-        ['to-file', 'file'],
+        ['to-file', 'fileLink'],
       ],
     );
+  });
+
+  describe('which delete takes what (L2)', () => {
+    /** A file, a link to it, a folder with a file, a link to that folder, and an empty folder, all in `tempDir`. */
+    function seedEntries(): void {
+      fs.writeFileSync(path.join(tempDir, 'file'), 'f');
+      fs.symlinkSync(path.join(tempDir, 'file'), path.join(tempDir, 'to-file'));
+      fs.mkdirSync(path.join(tempDir, 'full'));
+      fs.writeFileSync(path.join(tempDir, 'full', 'inner'), 'i');
+      fs.symlinkSync(path.join(tempDir, 'full'), path.join(tempDir, 'to-full'));
+      fs.mkdirSync(path.join(tempDir, 'empty'));
+    }
+
+    /** Whether something, a dangling link included, is at `name` in `tempDir`. */
+    function exists(name: string): boolean {
+      try {
+        fs.lstatSync(path.join(tempDir, name));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it('deleteFile deletes a file', async () => {
+      seedEntries();
+      await new NodeFileSystem().deleteFile(path.join(tempDir, 'file'));
+      assert.equal(exists('file'), false);
+    });
+
+    it('deleteFile deletes a link to a file and keeps the file', async () => {
+      seedEntries();
+      await new NodeFileSystem().deleteFile(path.join(tempDir, 'to-file'));
+      assert.equal(exists('to-file'), false);
+      assert.equal(fs.readFileSync(path.join(tempDir, 'file'), 'utf8'), 'f');
+    });
+
+    it('deleteFile rejects at a link to a folder and keeps the link and the folder', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteFile(path.join(tempDir, 'to-full')));
+      assert.equal(fs.lstatSync(path.join(tempDir, 'to-full')).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(path.join(tempDir, 'full', 'inner'), 'utf8'), 'i');
+    });
+
+    it('deleteFile rejects at an empty folder and keeps it', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteFile(path.join(tempDir, 'empty')));
+      assert.equal(fs.statSync(path.join(tempDir, 'empty')).isDirectory(), true);
+    });
+
+    it('deleteFile rejects at a folder that holds a file and keeps it', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteFile(path.join(tempDir, 'full')));
+      assert.equal(fs.readFileSync(path.join(tempDir, 'full', 'inner'), 'utf8'), 'i');
+    });
+
+    it('deleteEmptyFolder deletes an empty folder', async () => {
+      seedEntries();
+      await new NodeFileSystem().deleteEmptyFolder(path.join(tempDir, 'empty'));
+      assert.equal(exists('empty'), false);
+    });
+
+    it('deleteEmptyFolder deletes a link to a folder as the link and keeps the folder with what it holds', async () => {
+      seedEntries();
+      await new NodeFileSystem().deleteEmptyFolder(path.join(tempDir, 'to-full'));
+      assert.equal(exists('to-full'), false);
+      assert.equal(fs.readFileSync(path.join(tempDir, 'full', 'inner'), 'utf8'), 'i');
+    });
+
+    it('deleteEmptyFolder rejects at a file and keeps it', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteEmptyFolder(path.join(tempDir, 'file')));
+      assert.equal(fs.readFileSync(path.join(tempDir, 'file'), 'utf8'), 'f');
+    });
+
+    it('deleteEmptyFolder rejects at a link to a file and keeps the link and the file', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteEmptyFolder(path.join(tempDir, 'to-file')));
+      assert.equal(fs.lstatSync(path.join(tempDir, 'to-file')).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(path.join(tempDir, 'file'), 'utf8'), 'f');
+    });
+
+    it('deleteEmptyFolder rejects at a folder that holds a file and keeps it', async () => {
+      seedEntries();
+      await assert.rejects(new NodeFileSystem().deleteEmptyFolder(path.join(tempDir, 'full')));
+      assert.equal(fs.readFileSync(path.join(tempDir, 'full', 'inner'), 'utf8'), 'i');
+    });
   });
 
   it('reports a link whose target is missing as a symlink, and stat finds nothing there', async () => {

@@ -115,4 +115,6 @@ export const STATE_KEYS = {
   ignoreQuestionAsked: 'historyKeeper.ignoreQuestion.asked',
   /** Workspace state: the History view's filter, kept across reloads. */
   treeFilter: 'historyKeeper.tree.filter',
+  /** Workspace state: a storage move that didn't finish, so a reload finds every root and the move can resume. */
+  pendingStorageMove: 'historyKeeper.storage.pendingMove',
 } as const;

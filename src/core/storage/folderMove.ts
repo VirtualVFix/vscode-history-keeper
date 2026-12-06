@@ -3,7 +3,35 @@ import { META_SUFFIX } from '../../model';
 import type { ListedEntryType } from './fileSystem';
 import { isInside } from './layout';
 import { parseVersionFileName } from './names';
+import { sameBytes } from './rules';
+import { deleteIfFile } from './safeDelete';
 import type { FolderDeps } from './versionFolder';
+
+/** What a merge collects while it runs, and what it never moves. */
+export interface MergeContext {
+  /**
+   * Source paths left where they were because something different was in the way. The merge adds to it, and each one
+   * is also named in the log.
+   */
+  readonly left: string[];
+  /** A source path the merge never moves: the `project.json` of a storage root, which names a project and is no history. */
+  readonly skip?: string;
+}
+
+/** What is known about the destination of a version before it moves, so a folder merge reads each folder only once. */
+export interface PairHints {
+  /** What is at the version's new name. */
+  readonly existing: ListedEntryType | undefined;
+  /** What is at its sidecar's new name. */
+  readonly existingSidecar: ListedEntryType | undefined;
+  /** Whether the version has a sidecar (a file next to it). */
+  readonly hasSidecar: boolean;
+  /** A folder at the sidecar's new name stops the move even when the version has no sidecar. A file's move asks for it. */
+  readonly strictSidecar?: boolean;
+}
+
+/** What `moveVersionPair` did: moved the pair, dropped the source because the destination holds the same, or left it. */
+export type PairOutcome = 'moved' | 'dropped' | 'left';
 
 /**
  * Moves the folder `from` to `to` without losing history on either side. Returns false when `from` doesn't exist or
@@ -17,7 +45,7 @@ import type { FolderDeps } from './versionFolder';
  * - `from` is itself a link to a folder: its contents move and the link is deleted once empty, because renaming a
  *   link would point it somewhere else. Links inside `from` are never followed, they move as entries.
  */
-export async function mergeMove(deps: FolderDeps, from: string, to: string): Promise<boolean> {
+export async function mergeMove(deps: FolderDeps, from: string, to: string, ctx: MergeContext = { left: [] }): Promise<boolean> {
   const { fs, path } = deps;
   const source = await fs.stat(from);
   if (source === undefined) {
@@ -30,7 +58,7 @@ export async function mergeMove(deps: FolderDeps, from: string, to: string): Pro
   if (await isCaseRename(deps, from, to)) {
     // On a case-insensitive disk `to` already "exists": it is `from`. A merge would move each entry onto itself and
     // keep the old case, so only a rename changes it.
-    await fs.rename(from, to);
+    await fs.rename(from, to, false);
     return true;
   }
   // The adapter's rename deletes what is at `to` first. Through a link that is `from` itself.
@@ -40,22 +68,29 @@ export async function mergeMove(deps: FolderDeps, from: string, to: string): Pro
   }
   const existing = (await fs.stat(to))?.type;
   if (source.type === 'directory' && (await isLinkEntry(deps, from))) {
-    await moveLinkedFolder(deps, from, to, existing);
+    await moveLinkedFolder(deps, from, to, existing, ctx);
     return true;
   }
-  await moveEntry(deps, from, to, source.type, existing);
+  await moveEntry(deps, from, to, source.type, existing, ctx);
   return true;
 }
 
 /**
- * Moves one file, replacing what is at `to`. When a plain rename fails (a move to another volume), copies the bytes
- * and deletes the source.
+ * Moves one file and never replaces what is at `to`. Returns false, with nothing changed, when something is there: the
+ * rename rejects while `to` is taken, and the copy below is not made. When a plain rename fails for another reason (a
+ * move to another volume), copies the bytes and deletes the source. The source is deleted last, so a failure at any
+ * step leaves it readable.
  */
-export async function moveFile(deps: FolderDeps, from: string, to: string): Promise<void> {
+export async function moveFile(deps: FolderDeps, from: string, to: string): Promise<boolean> {
   const { fs } = deps;
   try {
-    await fs.rename(from, to);
+    await fs.rename(from, to, false);
+    return true;
   } catch (renameError) {
+    // A listing, not a stat: a stat follows a link, and finds nothing where a link leads out of the storage root.
+    if ((await listedAt(deps, to)) !== undefined) {
+      return false;
+    }
     let data: Uint8Array;
     try {
       data = await fs.readFile(from);
@@ -63,9 +98,162 @@ export async function moveFile(deps: FolderDeps, from: string, to: string): Prom
       // Nothing to copy either: the rename's error says why the move failed.
       throw renameError;
     }
+    // Something may have arrived while the file was read.
+    if ((await listedAt(deps, to)) !== undefined) {
+      return false;
+    }
     await fs.writeFile(to, data);
-    await fs.delete(from);
+    await fs.deleteFile(from);
+    return true;
   }
+}
+
+/**
+ * What the listing of its folder says is at `path`, or undefined when nothing is. Unlike a stat it tells a link from
+ * what the link points to, and it finds a link that leads out of the storage root.
+ */
+export async function listedAt(deps: FolderDeps, path: string): Promise<ListedEntryType | undefined> {
+  const name = deps.path.basename(path);
+  const entries = await deps.fs.readDirectory(deps.path.dirname(path));
+  const exact = entries.find(([entry]) => entry === name);
+  if (exact !== undefined) {
+    return exact[1];
+  }
+  // On a disk that ignores case, a name that differs only in case is the same entry, and the listing shows it under the
+  // case it was made with. A stat tells the two disks apart: it finds the entry only where the names are one.
+  const variant = entries.find(([entry]) => entry.toLowerCase() === name.toLowerCase());
+  return variant !== undefined && (await deps.fs.stat(path)) !== undefined ? variant[1] : undefined;
+}
+
+/**
+ * What is at `target`, given the listing of its folder: the listed entry of that name, or else an entry whose name
+ * differs only in case, which on a disk that ignores case is the same entry and clashes. An empty listing has nothing
+ * to clash with, so it costs no stat.
+ */
+export async function existingAt(
+  deps: FolderDeps,
+  listing: ReadonlyMap<string, ListedEntryType>,
+  target: string,
+): Promise<ListedEntryType | undefined> {
+  const listed = listing.get(deps.path.basename(target));
+  if (listed !== undefined || listing.size === 0) {
+    return listed;
+  }
+  const stat = await deps.fs.stat(target);
+  return stat === undefined ? undefined : stat.type;
+}
+
+/**
+ * Moves the version file `from` to `to` together with its sidecar, never replacing a version that is there.
+ *
+ * - Nothing at `to`: the sidecar is copied to its new name first, so the version never shows up without its label,
+ *   then the version moves, then the source sidecar goes. A failed move deletes the copy again (when the version is
+ *   not at `to` either) and rethrows, so a retry finds the source pair whole.
+ * - A version at `to` with the same bytes, and a sidecar with the same bytes (or none on both sides): the source pair
+ *   is dropped, the destination already has it.
+ * - Any other version at `to`: the source pair stays where it is, with a warning that names both paths, and `from` is
+ *   added to `ctx.left`.
+ * - A folder or a link where the version or its sidecar would go: the pair stays, as above.
+ * - Something arrives at the version's new name after the destination was listed: the move finds it taken, deletes its
+ *   sidecar copy (it would label what arrived), and the pair stays, as above.
+ * - `to` is `from` under another case on a case-insensitive disk: renamed, like any rename that only changes case.
+ */
+export async function moveVersionPair(deps: FolderDeps, from: string, to: string, hints: PairHints, ctx: MergeContext): Promise<PairOutcome> {
+  const { fs } = deps;
+  if (hints.existing !== undefined && hints.existing !== 'file') {
+    return leave(deps, ctx, from, `${to} is a ${describeType(hints.existing)}, not a file.`);
+  }
+  if ((hints.hasSidecar || hints.strictSidecar === true) && hints.existingSidecar !== undefined && hints.existingSidecar !== 'file') {
+    return leave(deps, ctx, from, `${to + META_SUFFIX} is a ${describeType(hints.existingSidecar)}, not a file.`);
+  }
+  if (from.toLowerCase() === to.toLowerCase()) {
+    // The same entry under another case, or (on a disk that tells them apart) two entries that differ in case only:
+    // the first is a rename, and the second stays untouched rather than risk deleting one of them.
+    if (await isCaseOnlyRename(deps, from, to)) {
+      const sidecarMoved = !hints.hasSidecar || (await moveFile(deps, from + META_SUFFIX, to + META_SUFFIX));
+      return sidecarMoved && (await moveFile(deps, from, to)) ? 'moved' : leave(deps, ctx, from, `${to} was taken meanwhile.`);
+    }
+    return 'left';
+  }
+  if (hints.existing === 'file') {
+    if (await sameVersionPair(deps, from, to, hints)) {
+      await deleteIfFile(deps, from);
+      if (hints.hasSidecar) {
+        await deleteIfFile(deps, from + META_SUFFIX);
+      }
+      return 'dropped';
+    }
+    return leave(deps, ctx, from, `${to} holds a different version or label with the same name.`);
+  }
+  if (!hints.hasSidecar) {
+    if (!(await moveFile(deps, from, to))) {
+      return leave(deps, ctx, from, `${to} was taken meanwhile.`);
+    }
+    // A label at the new name belongs to a version that is not there: it must not label this one.
+    if (hints.existingSidecar === 'file') {
+      await fs.deleteFile(to + META_SUFFIX);
+    }
+    return 'moved';
+  }
+  await fs.writeFile(to + META_SUFFIX, await fs.readFile(from + META_SUFFIX));
+  let moved: boolean;
+  try {
+    moved = await moveFile(deps, from, to);
+  } catch (error) {
+    // Best effort: the move's error is the one to report. A version that did arrive keeps the label it came with.
+    if ((await fs.stat(to).catch(() => undefined)) === undefined) {
+      await deleteIfFile(deps, to + META_SUFFIX).catch(() => undefined);
+    }
+    throw error;
+  }
+  if (!moved) {
+    // Something else took the version's new name: the label copy would label that, not this version.
+    await deleteIfFile(deps, to + META_SUFFIX).catch(() => undefined);
+    return leave(deps, ctx, from, `${to} was taken meanwhile.`);
+  }
+  await deleteIfFile(deps, from + META_SUFFIX);
+  return 'moved';
+}
+
+/** Logs that `from` stays where it is and records it in `ctx.left`. */
+function leave(deps: FolderDeps, ctx: MergeContext, from: string, why: string): 'left' {
+  deps.log.warn(`Left ${from} where it is: ${why}`);
+  ctx.left.push(from);
+  return 'left';
+}
+
+/** Whether the version at `from` and the one at `to` have the same bytes, and the same sidecar bytes or none. */
+async function sameVersionPair(deps: FolderDeps, from: string, to: string, hints: PairHints): Promise<boolean> {
+  const toHasSidecar = hints.existingSidecar === 'file';
+  if (hints.hasSidecar !== toHasSidecar || !(await sameFileBytes(deps, from, to))) {
+    return false;
+  }
+  return !hints.hasSidecar || sameFileBytes(deps, from + META_SUFFIX, to + META_SUFFIX);
+}
+
+/** Whether the files at `a` and `b` have the same bytes. Sizes first, so files of different sizes are not read. */
+async function sameFileBytes(deps: FolderDeps, a: string, b: string): Promise<boolean> {
+  const [statA, statB] = await Promise.all([deps.fs.stat(a), deps.fs.stat(b)]);
+  if (statA === undefined || statB === undefined || statA.size !== statB.size) {
+    return false;
+  }
+  return sameBytes(await deps.fs.readFile(a), await deps.fs.readFile(b));
+}
+
+/**
+ * Whether `to` is `from` under another case: the paths differ only in case, and the disk lists `from`'s name but not
+ * `to`'s, so both reach one entry. A file of a case-sensitive disk with a twin of the other case is not.
+ */
+async function isCaseOnlyRename(deps: FolderDeps, from: string, to: string): Promise<boolean> {
+  const { path } = deps;
+  const fromNames = await namesIn(deps, path.dirname(from));
+  const toNames = path.dirname(to) === path.dirname(from) ? fromNames : await namesIn(deps, path.dirname(to));
+  return fromNames.has(path.basename(from)) && !toNames.has(path.basename(to));
+}
+
+/** The names of the entries directly in `dir`, as the disk lists them (with their case). */
+async function namesIn(deps: FolderDeps, dir: string): Promise<Set<string>> {
+  return new Set((await deps.fs.readDirectory(dir)).map(([name]) => name));
 }
 
 /**
@@ -85,9 +273,7 @@ export async function reachSameFile(deps: FolderDeps, from: string, to: string):
  * it differs from the path on a case-insensitive disk too.
  */
 async function isLinkEntry(deps: FolderDeps, from: string): Promise<boolean> {
-  const { fs, path } = deps;
-  const name = path.basename(from);
-  return (await fs.readDirectory(path.dirname(from))).some(([entry, type]) => entry === name && type === 'symlink');
+  return (await listedAt(deps, from)) === 'symlink';
 }
 
 /**
@@ -95,15 +281,16 @@ async function isLinkEntry(deps: FolderDeps, from: string): Promise<boolean> {
  * it. The adapter's delete removes a link without following it, and the folder the link pointed to stays, empty.
  * Renaming the link would leave it pointing at a folder that nobody looks at, so the history would look empty.
  */
-async function moveLinkedFolder(deps: FolderDeps, from: string, to: string, existing: ListedEntryType | undefined): Promise<void> {
+async function moveLinkedFolder(deps: FolderDeps, from: string, to: string, existing: ListedEntryType | undefined, ctx: MergeContext): Promise<void> {
   if (existing !== undefined && existing !== 'directory') {
     deps.log.warn(`Left ${from} where it is: ${to} is a ${describeType(existing)}, not a folder.`);
+    ctx.left.push(from);
     return;
   }
   if (existing === undefined) {
     await deps.fs.createDirectory(to);
   }
-  await mergeFolder(deps, from, to);
+  await mergeFolder(deps, from, to, ctx);
 }
 
 /** Whether `to`, links resolved, is `from` or inside it. */
@@ -111,15 +298,28 @@ async function reachesInto(deps: FolderDeps, from: string, to: string): Promise<
   return isInside(await deps.fs.realPath(to), await deps.fs.realPath(from), deps.path);
 }
 
-/** Deletes `dir` and then each parent while it is empty, stopping before `root`. */
+/**
+ * Deletes `dir` and then each parent while it is empty, stopping before `root`. The delete itself refuses a folder
+ * that isn't empty, so one that gained an entry since the check (another window saving into it) stays, and the
+ * pruning stops there without a word.
+ */
 export async function removeEmptyFolders(deps: FolderDeps, dir: string, root: string): Promise<void> {
   let current = dir;
   while (current !== root && isInside(current, root, deps.path)) {
-    if (!(await isEmptyFolder(deps, current))) {
+    if (!(await isEmptyFolder(deps, current)) || !(await deleteEmptyFolderQuietly(deps, current))) {
       return;
     }
-    await deps.fs.delete(current);
     current = deps.path.dirname(current);
+  }
+}
+
+/** Deletes the folder at `dir` when it is empty. False when the delete refused it. */
+export async function deleteEmptyFolderQuietly(deps: FolderDeps, dir: string): Promise<boolean> {
+  try {
+    await deps.fs.deleteEmptyFolder(dir);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -136,15 +336,16 @@ async function isCaseRename(deps: FolderDeps, from: string, to: string): Promise
   if ((await fs.stat(to)) === undefined) {
     return true;
   }
-  const names = new Set((await fs.readDirectory(path.dirname(from))).map(([name]) => name));
+  const names = await namesIn(deps, path.dirname(from));
   return !(names.has(path.basename(from)) && names.has(path.basename(to)));
 }
 
 /**
- * Moves a file, a link or a folder onto `to`, where `existing` is what is there now. Folders merge into a folder, and a
- * file or a link replaces one of its own kind. Any other pairing (a file against a folder, or a link) leaves the
- * source where it is, with a warning: deleting what is at `to` would delete history that is not ours to remove.
- * Returns false when the entry was left where it is.
+ * Moves a file, a link or a folder onto `to`, where `existing` is what is there now. Folders merge into a folder. A file
+ * onto a file moves only when nothing is there: the same bytes drop the source, different bytes leave it. Any other
+ * pairing (a file against a folder, or a link; a link against anything) leaves the source where it is, with a warning:
+ * deleting what is at `to` would delete history that is not ours to remove. Nothing moves onto something that arrived
+ * after `existing` was read, either: the rename never replaces. Whatever stays is added to `ctx.left`.
  */
 async function moveEntry(
   deps: FolderDeps,
@@ -152,90 +353,116 @@ async function moveEntry(
   to: string,
   type: ListedEntryType,
   existing: ListedEntryType | undefined,
-): Promise<boolean> {
+  ctx: MergeContext,
+): Promise<void> {
   const { fs } = deps;
   if (existing !== undefined && existing !== type) {
     deps.log.warn(`Left ${from} where it is: ${to} is a ${describeType(existing)}, not a ${describeType(type)}.`);
-    return false;
+    ctx.left.push(from);
+    return;
   }
   if (type === 'directory' && existing === 'directory') {
-    await mergeFolder(deps, from, to);
-    return true;
+    await mergeFolder(deps, from, to, ctx);
+    return;
   }
   if (type === 'file') {
-    await moveFile(deps, from, to);
-    return true;
+    if (existing === 'file') {
+      await moveOntoFile(deps, from, to, ctx);
+    } else if (!(await moveFile(deps, from, to))) {
+      leave(deps, ctx, from, `${to} was taken meanwhile.`);
+    }
+    return;
+  }
+  if (existing !== undefined) {
+    // A link onto a link of its own kind: replacing it would delete one of the two. Paths that differ in case only may
+    // be one link (parents of another case on a case-insensitive disk).
+    if (from.toLowerCase() !== to.toLowerCase()) {
+      leave(deps, ctx, from, `${to} is a ${describeType(existing)} already.`);
+    }
+    return;
   }
   try {
-    await fs.rename(from, to);
+    await fs.rename(from, to, false);
   } catch (error) {
-    if (type === 'symlink') {
-      throw error;
+    if (type !== 'directory') {
+      // A link that can't be renamed stays, as a clash when something arrived at its new name, and as an error otherwise.
+      if ((await listedAt(deps, to)) === undefined) {
+        throw error;
+      }
+      leave(deps, ctx, from, `${to} was taken meanwhile.`);
+      return;
     }
     // A folder that can't be renamed (another volume) is created there and filled entry by entry.
     await fs.createDirectory(to);
-    await mergeFolder(deps, from, to);
+    await mergeFolder(deps, from, to, ctx);
   }
-  return true;
 }
 
+/** A file whose name is taken by another file: dropped when the bytes are the same, left where it is otherwise. */
+async function moveOntoFile(deps: FolderDeps, from: string, to: string, ctx: MergeContext): Promise<void> {
+  // Paths that differ in case only may be one file (parents of another case on a case-insensitive disk).
+  if (from.toLowerCase() === to.toLowerCase()) {
+    return;
+  }
+  if (await sameFileBytes(deps, from, to)) {
+    await deleteIfFile(deps, from);
+    return;
+  }
+  leave(deps, ctx, from, `${to} is a different file with the same name.`);
+}
+
+/** The words a warning uses for an entry type. */
 function describeType(type: ListedEntryType): string {
-  return type === 'directory' ? 'folder' : type === 'symlink' ? 'link to a folder' : 'file';
+  return type === 'directory' ? 'folder' : type === 'symlink' ? 'link to a folder' : type === 'fileLink' ? 'link to a file' : 'file';
 }
 
 /**
- * Moves every entry of the folder `from` into the folder `to`, then deletes `from` if that left it empty. The moved
- * entry wins a name clash. An entry that stays (see `moveEntry`) is left in `from`, and a sidecar stays with its
- * version: sidecars are handled after their versions, and a version stays too when a folder is at its sidecar's new
- * name. A moved version without a sidecar removes the sidecar of the version it replaced, but only once it has moved,
- * so a failed move leaves the surviving version its label. A folder at that name is not a label and is kept.
+ * Moves every entry of the folder `from` into the folder `to`, then deletes `from` if that left it empty. An entry that
+ * stays (see `moveEntry`) is left in `from`. A version moves with its sidecar as one pair (see `moveVersionPair`), so
+ * a sidecar is never handled by itself: it stays with its version, and a sidecar whose version is not in the folder is
+ * an entry like any other. `ctx.skip` is never moved.
  *
  * `from` may be `to` under another name (parents that differ only in case on a case-insensitive disk): each entry then
  * moves onto itself and stays, so deleting `from` without the emptiness check would delete the history it just merged.
  */
-async function mergeFolder(deps: FolderDeps, from: string, to: string): Promise<void> {
+async function mergeFolder(deps: FolderDeps, from: string, to: string, ctx: MergeContext): Promise<void> {
   const { fs, path } = deps;
   const listed = await fs.readDirectory(from);
-  const names = new Set(listed.map(([name]) => name));
+  const types = new Map(listed);
   const existing = new Map(await fs.readDirectory(to));
-  // A sidecar follows its version: it is handled after the version, and stays when the version stays.
-  const isSidecar = ([name]: readonly [string, ListedEntryType]): boolean => isSidecarOf(name, names);
-  const entries = [...listed.filter((entry) => !isSidecar(entry)), ...listed.filter(isSidecar)];
-  const stayed = new Set<string>();
-  for (const [name, type] of entries) {
-    if (stayed.has(name)) {
+  for (const [name, type] of listed) {
+    const source = path.join(from, name);
+    if (source === ctx.skip || isPairedSidecar(name, types)) {
       continue;
     }
     const target = path.join(to, name);
-    const isVersion = type === 'file' && parseVersionFileName(name) !== undefined;
-    const sidecarThere = existing.get(name + META_SUFFIX);
-    // A version whose sidecar can't follow it (a folder is at the sidecar's new name) stays, so it keeps its label.
-    if (isVersion && names.has(name + META_SUFFIX) && sidecarThere !== undefined && sidecarThere !== 'file') {
-      deps.log.warn(`Left ${path.join(from, name)} where it is: ${target + META_SUFFIX} is a ${describeType(sidecarThere)}, not a file.`);
-      stayed.add(name + META_SUFFIX);
-      continue;
-    }
-    const moved = await moveEntry(deps, path.join(from, name), target, type, existing.get(name));
-    if (isVersion && !moved) {
-      stayed.add(name + META_SUFFIX);
-    }
-    // A version that comes without a sidecar must not keep the label of the version it replaced. The old sidecar goes
-    // only now: had the move failed, the surviving version would have lost its label. A folder of that name is not a
-    // label, and stays.
-    if (isVersion && moved && !names.has(name + META_SUFFIX) && sidecarThere === 'file' && !(await fs.stat(path.join(from, name)))) {
-      await fs.delete(target + META_SUFFIX);
+    if (type === 'file' && parseVersionFileName(name) !== undefined) {
+      const hints: PairHints = {
+        existing: await existingAt(deps, existing, target),
+        existingSidecar: await existingAt(deps, existing, target + META_SUFFIX),
+        hasSidecar: types.get(name + META_SUFFIX) === 'file',
+      };
+      await moveVersionPair(deps, source, target, hints, ctx);
+    } else {
+      await moveEntry(deps, source, target, type, await existingAt(deps, existing, target), ctx);
     }
   }
   if (await isEmptyFolder(deps, from)) {
-    await fs.delete(from);
+    // A refusal means something arrived in `from` meanwhile: it stays, with that.
+    await deleteEmptyFolderQuietly(deps, from);
   }
 }
 
-/** Whether `name` is the sidecar of a version file that is in the same folder, whose names are `names`. */
-function isSidecarOf(name: string, names: ReadonlySet<string>): boolean {
-  return name.endsWith(META_SUFFIX) && names.has(name.slice(0, -META_SUFFIX.length)) && parseVersionFileName(name.slice(0, -META_SUFFIX.length)) !== undefined;
+/** Whether `name` is the sidecar file of a version file in the same folder, whose entries are `types`. */
+function isPairedSidecar(name: string, types: ReadonlyMap<string, ListedEntryType>): boolean {
+  if (types.get(name) !== 'file' || !name.endsWith(META_SUFFIX)) {
+    return false;
+  }
+  const versionName = name.slice(0, -META_SUFFIX.length);
+  return types.get(versionName) === 'file' && parseVersionFileName(versionName) !== undefined;
 }
 
+/** Whether the folder at `dir` lists no entries. */
 async function isEmptyFolder(deps: FolderDeps, dir: string): Promise<boolean> {
   return (await deps.fs.readDirectory(dir)).length === 0;
 }

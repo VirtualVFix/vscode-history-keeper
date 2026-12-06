@@ -11,6 +11,13 @@ export interface PurgeLimits {
   readonly maxVersionsPerFile: number;
 }
 
+const BYTES_PER_MB = 1024 * 1024;
+
+/** Whether `size` bytes is over `maxFileSizeMB`. 0 (or less) means no limit. The one size rule of every capture path. */
+export function exceedsSizeLimit(size: number, maxFileSizeMB: number): boolean {
+  return maxFileSizeMB > 0 && size > maxFileSizeMB * BYTES_PER_MB;
+}
+
 /** Whether two byte arrays are equal: sizes first, then bytes. */
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) {

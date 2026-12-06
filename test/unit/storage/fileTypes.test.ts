@@ -28,10 +28,13 @@ describe('statEntryType', () => {
 });
 
 describe('listedEntryType', () => {
-  it('lists a file, a folder and a link to a file as they stat', () => {
+  it('lists a file and a folder as they stat', () => {
     assert.equal(listedEntryType(BITS.File, BITS), 'file');
     assert.equal(listedEntryType(BITS.Directory, BITS), 'directory');
-    assert.equal(listedEntryType(BITS.File | BITS.SymbolicLink, BITS), 'file');
+  });
+
+  it('lists a link to a file as a fileLink, so it is never taken for a version and never read through', () => {
+    assert.equal(listedEntryType(BITS.File | BITS.SymbolicLink, BITS), 'fileLink');
   });
 
   it('lists a link to a folder as a symlink', () => {

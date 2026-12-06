@@ -1,7 +1,8 @@
 // HistoryCore edge cases that lose or mislabel data when they go wrong: case-only renames, failed writes, paths that
 // must not move or delete, guarded calls, moves between volumes and folder trees too deep to read.
 import * as assert from 'node:assert/strict';
-import { rootHash } from '../../../src/core/storage/layout';
+import * as path from 'node:path';
+import { folderRootName, rootHash } from '../../../src/core/storage/layout';
 import type { ProjectInfo } from '../../../src/model';
 import { FakeFileSystem } from './fakeFileSystem';
 import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, NOW_STAMP, harness, pathsOf, plain, sidecarText, utf8 } from './helpers';
@@ -194,7 +195,8 @@ describe('HistoryCore: paths that must not move, list or delete', () => {
 });
 
 describe('HistoryCore: guarded calls', () => {
-  const OLD_ROOT = `${DATA}/old-1234abcd`;
+  // A store's folder name comes from the root its project.json names (HK-23), so the orphan's name is built from it.
+  const OLD_ROOT = `${DATA}/${folderRootName('/w/old', path.posix)}`;
 
   it('relocate rejects in project mode and changes nothing', async () => {
     const h = harness({ settings: { storageFolder: DATA } });
@@ -338,15 +340,18 @@ describe('HistoryCore: moves between volumes, where a rename fails', () => {
     assert.deepEqual(h.fs.filePaths('/vol1/store'), []);
   });
 
-  it('merges into a folder that exists on the other volume, the moved version winning', async () => {
+  it('merges into a folder that exists on the other volume, leaving a clashing version where it was (HK-06)', async () => {
     const h = crossVolumeHarness();
     h.fs.writeOutside(`/vol1/alpha/.history/src/a_${T1}.ts`, 'moved');
+    h.fs.writeOutside(`/vol1/alpha/.history/src/c_${T1}.ts`, 'carried');
     h.fs.writeOutside(`/vol2/beta/.history/imported/a_${T1}.ts`, 'was there');
     h.fs.writeOutside(`/vol2/beta/.history/imported/b_${T1}.ts`, 'kept');
     h.fs.mkdirOutside('/vol2/beta/imported');
     await h.core.moveHistory('/vol1/alpha/src', '/vol2/beta/imported');
-    assert.equal(h.fs.text(`/vol2/beta/.history/imported/a_${T1}.ts`), 'moved');
+    assert.equal(h.fs.text(`/vol2/beta/.history/imported/a_${T1}.ts`), 'was there');
+    assert.equal(h.fs.text(`/vol1/alpha/.history/src/a_${T1}.ts`), 'moved');
     assert.equal(h.fs.text(`/vol2/beta/.history/imported/b_${T1}.ts`), 'kept');
+    assert.equal(h.fs.text(`/vol2/beta/.history/imported/c_${T1}.ts`), 'carried');
   });
 });
 
