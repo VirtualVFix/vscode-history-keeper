@@ -206,16 +206,19 @@ The Filter button in the title bar opens a menu that picks what the view lists. 
 - An empty view says what to do next, with a link to another filter.
 
 ## Comparing and restoring
-- A version opens through a read-only `historykeeper:` document that keeps the file's extension, so syntax highlighting works and a version can't be edited by accident. A version in UTF-16 or in UTF-8 with a BOM opens and compares as text.
+- A version opens through a read-only `historykeeper:` document that keeps the file's extension, so syntax highlighting works and a version can't be edited by accident. A version in UTF-16 or in UTF-8 with a BOM opens and compares as text. When its bytes are broken, for example UTF-16 of odd length, it still shows as text in the byte order its BOM names, with replacement characters for the broken bytes.
 - Compare with Current Version opens a diff with the version on the left and the file as it is now, editable, on the right. Compare with Previous Version compares a version with the one just before it. The oldest version has none.
 - Two versions: select two rows and run Compare Selected Versions, or run Select for Compare on one row and Compare with Selected on the other. The older one is shown on the left.
 - The diff title names the file and both times, like `main.ts (29 Nov 11:40:12) ↔ (29 Nov 12:05:01)`, or `main.ts (29 Nov 11:40:12) ↔ Current`. Times follow `dateLocale`.
 - Compare Active File with Version... lists the active file's versions, newest first, with relative times and kinds. Show All Versions... lists every version in the open projects. Show Current Version, in the editor title of a version, opens the real file.
 - Restore Version... asks first ("Restore main.ts to the version from 29 Nov 11:40:12?"), then keeps the current content as a `beforeRestore` version, then replaces the content. In an open file that is one edit, so Undo brings the old text back, and the file is saved. A file that isn't open is written on disk. When the safety version can't be kept, nothing is restored.
 - An open file is restored only when its version has the same text encoding as the open file. When it doesn't, Restore stops, names both encodings and changes nothing. Close the file and run Restore again, and the version's bytes are written as they are.
+- A BOM names a version's encoding only when the rest of the version decodes cleanly in it: UTF-16 of even length with paired surrogates, or valid UTF-8. Otherwise the encoding is unknown, and Restore into an open file stops with the same warning. A file that isn't open gets the bytes as they are.
 - A restore uses the text in the editor when the file has unsaved changes, so they are kept in the safety version.
 - When the file changes while Restore keeps the safety version, for example you type in it, nothing is restored and Restore says so.
+- A file that isn't open is checked again right before it is written. When it was opened, or changed on disk, while Restore kept the safety version, nothing is restored and Restore says so.
 - Restore of an excluded file, or of a file that `enabled` keeps out of the history, asks first: "Restore Without a Copy" or "Restore and Keep a Copy". Cancel changes nothing.
+- The question is about whether the file gets history and where its versions go. When either changes before the write, for example a setting or a storage move while the question is open, Restore writes nothing and asks again for the new state.
 - Restore Deleted File... lists the files whose history is left but whose source is gone, asks for a version, and writes the file at its old path, with its folder if that is gone too. It writes only when the file is still absent. When the file came back meanwhile, it says so and restores nothing. It asks nothing else.
 - Save Checkpoint... asks for a note and keeps the active file's current content as a `checkpoint`, even when it didn't change since the last version. The note is optional. It works on the editor's text when the file has unsaved changes.
 - Delete removes the selected versions and their sidecars without asking. Delete File History asks first, because it can't be undone. Purge Old Versions says how many versions it removed.
@@ -249,9 +252,11 @@ In `project` mode, the first time a project gets a `.history` folder, History Ke
 
 | Answer | What happens |
 |--------|--------------|
-| Yes | Adds `.history/` to the project's `.gitignore` (the file is created when it is missing, and the line is added when no line ignores `.history` or a later `!` line takes it back), and `**/.history/**` to `search.exclude` and `files.watcherExclude` in the folder's `.vscode/settings.json` |
+| Yes | Adds `.history/` to the project's `.gitignore` (the file is created when it is missing) unless the root `.gitignore` already ignores the folder, and adds `**/.history/**` to `search.exclude` and `files.watcherExclude` in the folder's `.vscode/settings.json` |
 | Not Now | Doesn't ask again in this session. The question comes only when `.history` is first created, so later sessions don't ask either |
 | Never for This Project | Remembers the answer for this project |
+
+History Keeper reads the root `.gitignore` like git does: wildcards (`*`, `?`, `[...]`, `**`), escapes, trailing spaces, anchoring, lines for directories only, `!` lines, and the last matching line wins. It adds `.history/` only when the folder isn't ignored, so answering again changes nothing. A `!` line that takes the folder back is matched without regard to case, because a repo on macOS or Windows usually ignores case. In doubt, the line is added.
 
 `historyKeeper.suggestIgnore` turns the question off. The folder mode keeps versions outside your projects, so it never asks. To do it by hand, add `.history/` to `.gitignore`, and this to the workspace or folder settings:
 
@@ -446,7 +451,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - On VS Code versions where the workspace watcher follows `files.watcherExclude` (1.81 is one), versions that a program writes into a project's `.history` show only after the next Refresh once the ignore question has added `**/.history/**` there. Current stable VS Code still reports the change. Folder mode and `_external` are not affected.
 - "Not Now" on the ignore question is the same as "Never for This Project" once `.history` exists, because the question comes only when the folder is first created. Add the lines by hand to change your mind.
 - The safety version of a restore, made while the file has unsaved changes, is the editor's text in the file's encoding, with its BOM. A checkpoint made while the file has unsaved changes keeps the editor's text as UTF-8. When the file uses another encoding, that checkpoint is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.
-- A change made outside VS Code in the last few seconds before a window closes or reloads gets no version. Closing waits for versions that are already being written, not for changes that wait to be captured.
+- A change made outside VS Code in the last few seconds before a window closes or reloads gets no version. Closing waits for versions that are already being written, for a checkpoint from Save Checkpoint and for the safety version of a Restore once you have answered. It doesn't wait for a question still on screen, or for changes that wait to be captured.
 - A rename that only changes letter case, like `Src` to `src`, or a storage folder changed from `/H` to `/h`, is handled on case-insensitive disks, the default on macOS and Windows. On Linux, a case-insensitive mount is unguarded and unverified.
 - On VS Code builds from before the editor tells extensions a file's encoding (1.81 is one), Restore reads an open file's encoding from its bytes and `files.encoding`. A file reopened with another encoding, or guessed by `files.autoGuessEncoding`, may be refused or need closing first.
 - A version restored into an open file takes the file's line ending, as pasted text does, so one Undo can bring the old text back. To get a version's line endings as they are, close the file and run Restore again.

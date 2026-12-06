@@ -12,7 +12,7 @@ Instructions for AI coding agents that work in a project whose users run the His
 ## Scenarios
 You can't run VS Code commands. Everything you do with history goes through files, and the rules below say how to find them and how to write one. In VS Code, the user sees a version you write in the History view with a purple icon and the tooltip line "Written by an agent". They keep it or delete it like any other version.
 
-The shell blocks use POSIX `sh` and work on macOS and Linux. Every path is quoted, so paths with spaces work. Run the two blocks below first. Every other block says what it needs.
+The shell blocks use POSIX `sh` and work on macOS and Linux. Every path is quoted, so paths with spaces work. The project-wide `find` blocks stop at 65 levels below the history folder, as deep as the extension reads, so they never list a version it doesn't. Run the two blocks below first. Every other block says what it needs.
 
 Set these first:
 
@@ -146,7 +146,7 @@ Step 4, over the project's whole history. It lists the versions that contain the
 ```sh
 # needs: set, locate
 text='parseConfig'
-find "$hist" -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do
+find "$hist" -maxdepth 65 -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # the extension reads folders at most 64 levels deep
   grep -qF -e "$text" "$v" && printf '%s\n' "$v"
 done
 ```
@@ -173,7 +173,7 @@ Steps 2 and 3:
 ```sh
 # needs: set, locate
 today=$(date +%Y%m%d)
-find "$hist" -type f -name "*_$d14*" |
+find "$hist" -maxdepth 65 -type f -name "*_$d14*" |
   sed -n 's/^.*_\('"$today"'[0-9]\{6\}\)\(\.[^./]*\)\{0,1\}$/\1 &/p' |
   LC_ALL=C sort -r |
   cut -d' ' -f2- |
@@ -266,7 +266,7 @@ Steps 2, 4 and 5:
 <!-- sh: deleted -->
 ```sh
 # needs: set, locate
-find "$hist" -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # sidecars, temp files and other names drop out
+find "$hist" -maxdepth 65 -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # sidecars, temp files and other names drop out
   s=$(source_of "$v")
   [ -e "$s" ] || printf '%s\n' "$s"
 done | LC_ALL=C sort -u
@@ -388,7 +388,7 @@ fi
     <!-- sh: cleanup -->
     ```sh
     # needs: set, locate, and vname from the checkpoint block
-    find "$hist" -type f -name '*.meta.json' -exec grep -l '"source": "agent"' {} +   # every sidecar you or another agent wrote
+    find "$hist" -maxdepth 65 -type f -name '*.meta.json' -exec grep -l '"source": "agent"' {} +   # every sidecar you or another agent wrote
     s="$vdir/$vname.meta.json"
     if grep -q '"source": "agent"' "$s"; then rm -f -- "${s%.meta.json}" "$s"; fi
     ```

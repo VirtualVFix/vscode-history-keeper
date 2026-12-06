@@ -1,7 +1,8 @@
 // Restore Version and Restore Deleted File: they ask first, keep a safety version, replace the text in one undoable
 // edit or write a closed file on disk, and bring back a deleted file at its path. An open notebook must be saved first.
-// A file that comes back during Restore Deleted File and an edit made during the safety version are left alone, and a
-// file that gets no history asks before anything is kept.
+// A file that comes back during Restore Deleted File and an edit made during the safety version are left alone, and so
+// is a closed file opened, saved or rewritten on disk during it. A file that gets no history asks before anything is
+// kept, and asks again when its history settings or the copy's version folder change before the write.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
@@ -10,9 +11,10 @@ import { COMMANDS, CONFIG_SECTION } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import { formatVersionTime } from '../../../src/core/rules/timeFormat';
 import type { HooksTestHooks } from '../../../src/hooks';
+import type { HooksUi } from '../../../src/hooks/ui';
 import type { Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
-import { Cleanup, closeAllEditors, hooksFixture, projectPath, recordMessages, versionText, waitFor, type UiCall } from '../hooks/helpers';
+import { Cleanup, closeAllEditors, hooksFixture, projectPath, recordMessages, sleep, versionText, waitFor, type UiCall } from '../hooks/helpers';
 import { fixtureText, recordAsk, type AskCall } from '../hooks/scenario';
 import {
   addVersions,
@@ -332,6 +334,89 @@ describe('restore commands', () => {
       assert.equal(warnings().length, 1, `messages: ${JSON.stringify(messages)}`);
       assert.match(warnings()[0] ?? '', /changed/);
     });
+
+    /**
+     * Restores the older version of a closed file while the store holds the safety version, and runs `change` on the
+     * file before letting the safety version go on. Returns what `change` returns.
+     */
+    async function restoreClosedWithChangeDuringSafety<T>(prefix: string, change: (path: string) => Promise<T>): Promise<{ path: string; changed: T }> {
+      const { path, older } = await fileWithVersions(prefix);
+      stubConfirm(cleanup, hooks, true);
+      const gate = gateSaveVersion(cleanup, store, 'beforeRestore');
+      const running = commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      let changed: T;
+      try {
+        await gate.waitHeld();
+        changed = await change(path);
+      } finally {
+        gate.release();
+      }
+      await running;
+      await hooks.idle();
+      return { path, changed };
+    }
+
+    /** Opens the file, adds `NEWER_EDIT` and saves it, so the editor is clean again and the disk holds the newer text. */
+    async function openEditAndSave(path: string): Promise<TextDocument> {
+      const document = await workspace.openTextDocument(Uri.file(path));
+      await window.showTextDocument(document);
+      const edit = new WorkspaceEdit();
+      edit.insert(document.uri, document.positionAt(document.getText().length), NEWER_EDIT);
+      assert.ok(await workspace.applyEdit(edit), 'setup: the edit during the safety version failed');
+      assert.ok(await document.save(), 'setup: the save during the safety version failed');
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT + NEWER_EDIT, 'setup: the save did not reach the disk');
+      return document;
+    }
+
+    it('keeps on disk the text saved in a file opened while the safety version of the closed file is written', async () => {
+      const { path } = await restoreClosedWithChangeDuringSafety('restore-race-saved-disk', openEditAndSave);
+
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT + NEWER_EDIT);
+    });
+
+    it('leaves the saved text in a clean document opened while the safety version of the closed file is written', async () => {
+      const { changed: document } = await restoreClosedWithChangeDuringSafety('restore-race-saved-document', openEditAndSave);
+      // A write over the file reaches a clean document through VS Code's reload, which nothing here can wait for.
+      await sleep(1000);
+
+      assert.equal(document.getText(), CURRENT + NEWER_EDIT, 'the document lost the saved text');
+      assert.equal(document.isDirty, false, 'the document is dirty');
+    });
+
+    it('warns that nothing was restored when the closed file was opened, edited and saved during the safety version', async () => {
+      const { path } = await restoreClosedWithChangeDuringSafety('restore-race-saved-warn', openEditAndSave);
+
+      assert.equal(warnings().length, 1, `messages: ${JSON.stringify(messages)}`);
+      const warning = warnings()[0] ?? '';
+      assert.ok(warning.includes(baseName(path)), `the warning doesn't name the file: ${warning}`);
+      assert.match(warning, /changed/);
+      assert.match(warning, /Nothing was restored/);
+    });
+
+    /** What another tool writes over the closed file during the safety version: other bytes and another size than `CURRENT`. */
+    const REWRITTEN = 'rewritten on disk by another tool while Restore ran ✓\n';
+
+    /** Rewrites the closed file with Node, without opening it. */
+    function rewriteOnDisk(path: string): Promise<void> {
+      fs.writeFileSync(path, REWRITTEN);
+      return Promise.resolve();
+    }
+
+    it('keeps the bytes another tool wrote to the closed file while its safety version is written', async () => {
+      const { path } = await restoreClosedWithChangeDuringSafety('restore-race-rewritten-disk', rewriteOnDisk);
+
+      assert.equal(fs.readFileSync(path, 'utf8'), REWRITTEN);
+    });
+
+    it('warns that nothing was restored when another tool wrote the closed file during the safety version', async () => {
+      const { path } = await restoreClosedWithChangeDuringSafety('restore-race-rewritten-warn', rewriteOnDisk);
+
+      assert.equal(warnings().length, 1, `messages: ${JSON.stringify(messages)}`);
+      const warning = warnings()[0] ?? '';
+      assert.ok(warning.includes(baseName(path)), `the warning doesn't name the file: ${warning}`);
+      assert.match(warning, /changed/);
+      assert.match(warning, /Nothing was restored/);
+    });
   });
 
   describe('Restore Version... of a file that gets no history', () => {
@@ -453,6 +538,141 @@ describe('restore commands', () => {
         assert.equal(await versionText(store, kept), CURRENT);
       });
     }
+
+    /**
+     * Replaces `ui.ask` with a recorder whose answer comes from `answer`, called with the call number (0 for the first
+     * question) before the answer is given, so a test can change the world while the question is open.
+     */
+    function scriptAsk(answer: (call: number) => Promise<string | undefined>): AskCall[] {
+      const calls: AskCall[] = [];
+      const ask: HooksUi['ask'] = async <T extends string>(message: string, modal: boolean, detail: string | undefined, actions: readonly T[]) => {
+        calls.push({ message, modal, detail, actions: [...actions] });
+        const chosen = await answer(calls.length - 1);
+        return actions.find((action) => action === chosen);
+      };
+      cleanup.ui(hooks, 'ask', ask);
+      return calls;
+    }
+
+    /** Adds `path` to `historyKeeper.exclude` and waits until this window reads it back. */
+    async function excludeAndWait(path: string): Promise<void> {
+      await exclude(path);
+      await waitFor(
+        () => (workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
+        'the exclude setting to reach this window',
+        5000,
+      );
+    }
+
+    /**
+     * A closed file that gets history, restored to its older version: the usual question is answered Restore, but the
+     * file is added to `historyKeeper.exclude` while that question is open. The question that may follow gets `answer`.
+     */
+    async function restoreExcludedDuringConfirm(
+      prefix: string,
+      answer: string | undefined,
+    ): Promise<{ path: string; older: Version; asks: AskCall[]; confirms: ConfirmCall[]; versionsBefore: readonly Version[] }> {
+      const { path, older } = await fileWithVersions(prefix);
+      const versionsBefore = await store.listVersions(path);
+      const confirms: ConfirmCall[] = [];
+      cleanup.ui(hooks, 'confirm', async (message: string, detail: string | undefined, action: string) => {
+        confirms.push({ message, detail, action });
+        await excludeAndWait(path);
+        return true;
+      });
+      const asks = recordAsk(cleanup, hooks, answer);
+
+      await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+      await hooks.idle();
+      return { path, older, asks, confirms, versionsBefore };
+    }
+
+    it('keeps no version when the file is excluded while the usual restore question is open', async () => {
+      const { path, confirms, versionsBefore } = await restoreExcludedDuringConfirm('excluded-during-confirm-history', undefined);
+
+      assert.equal(confirms.length, 1, 'setup: the usual restore question was not asked once');
+      assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept for a file that is now excluded');
+      assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'the history changed');
+    });
+
+    it('asks the excluded-file question when the file is excluded while the usual restore question is open', async () => {
+      const { path, older, asks } = await restoreExcludedDuringConfirm('excluded-during-confirm-ask', undefined);
+
+      assert.equal(asks.length, 1, `the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+      assert.equal(asks[0]?.message, expectedQuestion(path, older, 'exclude'));
+    });
+
+    it('leaves the file alone when the file is excluded while the usual restore question is open and the next question is cancelled', async () => {
+      const { path } = await restoreExcludedDuringConfirm('excluded-during-confirm-cancel', undefined);
+
+      assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
+    });
+
+    it('restores without a copy when the file is excluded while the usual restore question is open and the next question gets Restore Without a Copy', async () => {
+      const { path, asks, versionsBefore } = await restoreExcludedDuringConfirm('excluded-during-confirm-without-copy', WITHOUT_COPY);
+
+      assert.equal(asks.length, 1, `the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+      assert.equal(fs.readFileSync(path, 'utf8'), FIRST);
+      assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'a version was kept');
+    });
+
+    // The store's real destination comes from storage settings that only change through the storage switch, which
+    // asks its own question and waits for idle: it can't run inside an open Restore question. So `store.locate`, which
+    // the question's detail and the check before the write read, answers another version folder once the first
+    // question is answered. The real store still writes to the real folder, so a copy that slips through shows there.
+    describe('when the version folder of the copy changes while the question is open', () => {
+      /**
+       * An excluded closed file restored to its older version: the first question is answered Restore and Keep a Copy
+       * after `store.locate` starts answering another version folder; every later question is cancelled.
+       */
+      async function restoreWithMovedDestination(
+        prefix: string,
+      ): Promise<{ path: string; asks: AskCall[]; versionsBefore: readonly Version[]; realDir: string; movedDir: string }> {
+        const { path, older } = await fileWithVersions(prefix);
+        await excludeAndWait(path);
+        const versionsBefore = await store.listVersions(path);
+        stubConfirm(cleanup, hooks, true);
+        const realDir = store.locate(path).versionDir;
+        const movedDir = nodePath.join(nodePath.dirname(realDir), `moved-${baseName(realDir)}`);
+        cleanup.defer(() => fs.rmSync(movedDir, { recursive: true, force: true }));
+        const locate = store.locate.bind(store);
+        const asks = scriptAsk((call) => {
+          if (call === 0) {
+            cleanup.store(store, 'locate', (sourcePath: string) => {
+              const location = locate(sourcePath);
+              return sourcePath === path ? { ...location, versionDir: movedDir } : location;
+            });
+            return Promise.resolve(KEEP_COPY);
+          }
+          return Promise.resolve(undefined);
+        });
+
+        await commands.executeCommand(COMMANDS.restore, versionTarget(older));
+        await hooks.idle();
+        return { path, asks, versionsBefore, realDir, movedDir };
+      }
+
+      it('keeps no version in the folder the question named or in the new one', async () => {
+        const { path, versionsBefore, movedDir } = await restoreWithMovedDestination('excluded-moved-history');
+
+        assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'a version was kept in the folder the question named');
+        assert.equal(fs.existsSync(movedDir), false, 'something was written to the new version folder');
+      });
+
+      it('asks again, naming the new version folder', async () => {
+        const { asks, realDir, movedDir } = await restoreWithMovedDestination('excluded-moved-ask');
+
+        assert.equal(asks.length, 2, `the question was not asked a second time: ${JSON.stringify(asks)}`);
+        assert.ok(asks[0]?.detail?.includes(realDir), `setup: the first question doesn't name ${realDir}: ${asks[0]?.detail}`);
+        assert.ok(asks[1]?.detail?.includes(movedDir), `the second question doesn't name ${movedDir}: ${asks[1]?.detail}`);
+      });
+
+      it('leaves the file alone when the version folder changed and the second question is cancelled', async () => {
+        const { path } = await restoreWithMovedDestination('excluded-moved-file');
+
+        assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
+      });
+    });
   });
 
   describe('Restore Version... of a notebook', () => {

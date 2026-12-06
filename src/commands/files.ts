@@ -100,10 +100,32 @@ export async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-/** Writes `bytes` to `path`, creating its folder first: a restored file's folder may be gone too. */
-export async function writeFileWithFolder(path: string, bytes: Uint8Array): Promise<void> {
+/**
+ * A stamp of the file at `path` on disk: its size and modification time, or `missing`. Two stamps taken at different
+ * times are equal only when nothing wrote the file between them, which Restore uses to tell that a closed file is
+ * still the one it read. Any other failure to read the file becomes a stamp of its own, so it never reads as a change.
+ */
+export async function diskStamp(path: string): Promise<string> {
+  try {
+    const stats = await nodeFs.promises.stat(path);
+    return `${stats.size}:${stats.mtimeMs}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? 'missing' : `unreadable:${code ?? 'unknown'}`;
+  }
+}
+
+/** Creates the folder that holds `path`, and its parents; nothing happens when it exists: a restored file's folder may be gone too. */
+export async function ensureFolderOf(path: string): Promise<void> {
   await workspace.fs.createDirectory(Uri.file(nodePath.dirname(path)));
-  await workspace.fs.writeFile(Uri.file(path), bytes);
+}
+
+/**
+ * Starts writing `bytes` over the file at `path`, whose folder must exist. It is not async, so a caller that wants
+ * nothing to slip in between its last check and the write can call it right after the check with nothing awaited.
+ */
+export function startWriteFile(path: string, bytes: Uint8Array): Thenable<void> {
+  return workspace.fs.writeFile(Uri.file(path), bytes);
 }
 
 /**

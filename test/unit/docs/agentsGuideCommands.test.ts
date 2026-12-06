@@ -1820,5 +1820,132 @@ for (const shell of shells()) {
         });
       }
     });
+
+    // HK-20: the store reads folders at most 64 levels below a storage root (the root is level 0) and skips deeper
+    // ones, so a version file sits at most 65 levels below $hist. The project-wide blocks must stop at the same place.
+    describe('HK-20: project-wide blocks stop where the store stops reading', () => {
+      /** Folder levels the store still reads below a storage root. */
+      const READ_DEPTH = 64;
+
+      /** A storage root with an agent checkpoint at the top, one in a folder 64 levels down and one 65 levels down. */
+      interface DepthStore {
+        /** A project file with no history, for the blocks' `$file`. */
+        readonly file: string;
+        /** The version in the folder 64 levels below the storage root. */
+        readonly atLimit: string;
+        /** The version in the folder 65 levels below the storage root. */
+        readonly pastLimit: string;
+      }
+
+      /** `count` nested folders named `d` under `root`, short so 65 levels stay far below PATH_MAX. */
+      function nested(root: string, count: number): string {
+        return path.join(root, ...Array.from({ length: count }, () => 'd'));
+      }
+
+      /**
+       * Agent checkpoints made by the code, all saved today with the search text and no source file on disk: one at
+       * the top of the project, one whose folder is 64 levels below the storage root, one 65 levels below it.
+       */
+      async function depthStore(box: Box, options: CoreOptions): Promise<DepthStore> {
+        const core = coreFor(box, options);
+        const made = { kind: 'checkpoint', note: 'deep', source: 'agent' } as const;
+        await keep(core, path.join(box.root, 'top.ts'), todayAt(0, 0, 3), `${SEARCH_TEXT} top\n`, made);
+        const atLimitSource = path.join(nested(box.root, READ_DEPTH), 'a.ts');
+        const pastLimitSource = path.join(nested(box.root, READ_DEPTH + 1), 'b.ts');
+        const atLimit = await keep(core, atLimitSource, todayAt(0, 0, 5), `${SEARCH_TEXT} at the limit\n`, made);
+        const pastLimit = await keep(core, pastLimitSource, todayAt(0, 0, 7), `${SEARCH_TEXT} past the limit\n`, made);
+        for (const [source, levels] of [
+          [atLimitSource, READ_DEPTH],
+          [pastLimitSource, READ_DEPTH + 1],
+        ] as const) {
+          const loc = codeLocation(box, source, options);
+          const depth = path.relative(loc.storageRoot, loc.versionDir).split(path.sep).length;
+          assert.equal(depth, levels, `the fixture's version folder of ${source} is ${depth} levels below the storage root`);
+        }
+        const listed = (await storeVersions(box, options)).map((version) => version.versionPath);
+        assert.ok(listed.includes(atLimit), 'the store does not list the version 64 levels down');
+        assert.ok(fs.existsSync(pastLimit), 'the code kept no version 65 levels down');
+        assert.ok(!listed.includes(pastLimit), 'the store lists the version 65 levels down');
+        return { file: path.join(box.root, 'src', 'none.ts'), atLimit, pastLimit };
+      }
+
+      /** Fails unless `listed` names `atLimit` and not `pastLimit`. */
+      function assertBoundary(listed: readonly string[], store: DepthStore): void {
+        assert.ok(listed.includes(store.atLimit), `the block missed the version 64 levels down:\n${listed.join('\n')}`);
+        assert.ok(!listed.includes(store.pastLimit), 'the block listed the version 65 levels down, which the store does not read');
+      }
+
+      for (const mode of ['project', 'folder'] as const) {
+        it(`HK-20: recover-project lists the version 64 levels down and not the one 65 levels down, as the store does, in ${mode} mode`, async () => {
+          const box = makeBox();
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const store = await depthStore(box, options);
+          const expected = (await storeVersions(box, options))
+            .map((version) => version.versionPath)
+            .filter((versionPath) => fs.readFileSync(versionPath, 'utf8').includes(SEARCH_TEXT));
+          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recover-project')], {
+            shell,
+          });
+          const listed = linesOf(cleanStdout(result, 'recover-project'));
+          assertBoundary(listed, store);
+          assert.deepEqual(byteSorted(listed), byteSorted(expected));
+        });
+
+        it(`HK-20: recent lists today's version 64 levels down and not the one 65 levels down, as the store does, in ${mode} mode`, async () => {
+          const box = makeBox();
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const store = await depthStore(box, options);
+          const todayStamp = formatTimestamp(todayAt(12, 0, 0)).slice(0, 8);
+          const expected = (await storeVersions(box, options))
+            .filter((version) => version.timestamp.startsWith(todayStamp))
+            .sort((a, b) => b.time - a.time)
+            .map((version) => version.versionPath);
+          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recent')], { shell });
+          const recent = output(result, 'recent');
+          assert.equal(recent.stderr, '');
+          const listed = recent.stdout.split('\n').filter((line) => line.startsWith('/'));
+          assertBoundary(listed, store);
+          assert.deepEqual(listed, expected);
+        });
+
+        it(`HK-20: deleted lists the source of the version 64 levels down and not of the one 65 levels down, as the store does, in ${mode} mode`, async () => {
+          const box = makeBox();
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const store = await depthStore(box, options);
+          const expected = byteSorted(
+            (await coreFor(box, options).listFiles(box.project)).filter((history) => history.deleted).map((history) => history.sourcePath),
+          );
+          const atLimitSource = path.join(nested(box.root, READ_DEPTH), 'a.ts');
+          const pastLimitSource = path.join(nested(box.root, READ_DEPTH + 1), 'b.ts');
+          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
+          const listed = linesOf(cleanStdout(result, 'deleted'));
+          assert.ok(listed.includes(atLimitSource), `the block missed the source 64 levels down:\n${listed.join('\n')}`);
+          assert.ok(!listed.includes(pastLimitSource), 'the block listed the source 65 levels down, which the store does not read');
+          assert.deepEqual(listed, expected);
+        });
+
+        it(`HK-20: cleanup lists the agent sidecar 64 levels down and not the one 65 levels down, as the store does, in ${mode} mode`, async () => {
+          const box = makeBox();
+          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
+          const store = await depthStore(box, options);
+          const expected = (await storeVersions(box, options))
+            .filter((version) => version.source === 'agent')
+            .map((version) => version.versionPath + META_SUFFIX);
+          const result = run(
+            box,
+            [
+              ...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }),
+              assign({ vname: 'none_20000101000000.ts' }),
+              guidePart('cleanup'),
+            ],
+            { shell },
+          );
+          const listed = linesOf(output(result, 'cleanup').stdout);
+          assert.ok(listed.includes(store.atLimit + META_SUFFIX), `the block missed the sidecar 64 levels down:\n${listed.join('\n')}`);
+          assert.ok(!listed.includes(store.pastLimit + META_SUFFIX), 'the block listed the sidecar 65 levels down, which the store does not read');
+          assert.deepEqual(byteSorted(listed), byteSorted(expected));
+        });
+      }
+    });
   });
 }
