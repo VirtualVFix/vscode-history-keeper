@@ -2,7 +2,7 @@
   "name": "vscode-history-keeper",
   "displayName": "History Keeper",
   "description": "Keeps a copy of every file you save, so you can compare and restore old versions without git.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "virtualvfix",
   "author": "Mr.ToxFox",
   "license": "MIT",
