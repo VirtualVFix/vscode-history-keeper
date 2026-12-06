@@ -43,12 +43,14 @@ async function saveCheckpoint(deps: CommandDeps): Promise<void> {
     return;
   }
   const content = unsavedBytes(openDocument(path));
-  const outcome = await deps.store.saveVersion(path, {
-    kind: 'checkpoint',
-    force: true,
-    ...(note === '' ? {} : { note }),
-    ...(content === undefined ? {} : { content }),
-  });
+  const outcome = await deps.persist(
+    deps.store.saveVersion(path, {
+      kind: 'checkpoint',
+      force: true,
+      ...(note === '' ? {} : { note }),
+      ...(content === undefined ? {} : { content }),
+    }),
+  );
   if (outcome.saved) {
     deps.ui.info(`Saved a checkpoint of ${fileName}.`);
   } else {

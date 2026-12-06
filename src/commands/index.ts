@@ -34,6 +34,8 @@ export interface CommandDeps {
   saveUnrecorded(path: string, save: () => Thenable<boolean>): Promise<boolean>;
   /** Wraps work so the test hooks' `idle()` waits for it. */
   track<T>(work: Promise<T>): Promise<T>;
+  /** Wraps a version write the user already confirmed, so shutdown waits for it; never wrap a question. */
+  persist<T>(work: Promise<T>): Promise<T>;
   /** The locale for dates: `dateLocale`, else VS Code's language, checked. Read fresh on each call. */
   locale(): string | undefined;
 }
