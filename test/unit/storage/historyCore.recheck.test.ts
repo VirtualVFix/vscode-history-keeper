@@ -280,49 +280,6 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       assertArrivedVersionKept(h, FOLDER_FROM, FOLDER_TO);
     });
 
-    it('HK-06 parks a different label it took back under a temp name, and warns, when a third label takes the name before it can put it back', async () => {
-      const h = fileRename();
-      const label = `${FILE_TO}.meta.json`;
-      const THIRD = sidecarText({ kind: 'checkpoint', note: 'third label', source: 'agent' });
-      const isTempInDir = (filePath: string | undefined): boolean => filePath !== undefined && filePath.startsWith(`${DIR}/`) && filePath.endsWith(TEMP_SUFFIX);
-      const claim: Swap = { ran: false };
-      const putBack: Swap = { ran: false };
-      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
-        // Their label replaces our copy right before the rollback claims the name, so the claim takes theirs.
-        h.fs.onNext(
-          'rename',
-          (call) => call.path === label && isTempInDir(call.to),
-          () => {
-            h.fs.writeOutside(label, THEIRS);
-            claim.ran = true;
-            // A third label takes the name right before the rollback puts theirs back.
-            h.fs.onNext(
-              'rename',
-              (call) => isTempInDir(call.path) && call.to === label,
-              () => {
-                h.fs.writeOutside(label, THIRD);
-                putBack.ran = true;
-              },
-            );
-          },
-        );
-      });
-      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
-      assert.equal(claim.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
-      assert.equal(putBack.ran, true, 'the rollback never put back a label that was not its own with a rename from its temp name');
-      assert.equal(h.fs.text(label), THIRD, 'the third label at the destination was deleted or replaced');
-      const parked = tempFiles(h.fs.filePaths(DIR));
-      assert.equal(parked.length, 1, `expected their label parked under one temp name: ${JSON.stringify(parked)}`);
-      const [parkedPath = ''] = parked;
-      assert.equal(h.fs.text(parkedPath), THEIRS, 'the parked temp file does not hold their label');
-      const parkWarnings = h.log.warnings.filter((message) => message.includes(parkedPath) && message.includes(label) && message.includes('could not be put back'));
-      assert.equal(parkWarnings.length, 1, JSON.stringify(h.log.warnings));
-      assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
-      assert.equal(h.fs.text(FILE_FROM), 'our payload');
-      assert.equal(h.fs.text(`${FILE_FROM}.meta.json`), OURS);
-      assertArrivedVersionKept(h, FILE_FROM, FILE_TO);
-    });
-
     /** Whether `filePath` is a temp file in the folder of `labelPath`. */
     const isTempNextTo = (labelPath: string, filePath: string | undefined): boolean =>
       filePath !== undefined && filePath.startsWith(labelPath.slice(0, labelPath.lastIndexOf('/') + 1)) && filePath.endsWith(TEMP_SUFFIX);
@@ -332,12 +289,6 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       (labelPath: string) =>
       (call: FsCall): boolean =>
         call.op === 'rename' && call.path === labelPath && isTempNextTo(labelPath, call.to);
-
-    /** Whether a call is the rollback's put-back: a rename of a temp file in the folder of `labelPath` to `labelPath`. */
-    const isPutBack =
-      (labelPath: string) =>
-      (call: FsCall): boolean =>
-        call.op === 'rename' && call.to === labelPath && isTempNextTo(labelPath, call.path);
 
     /** Paths anywhere in `folder` that hold a temp name, as a file or as a folder on the way to one. */
     function tempPathsIn(h: ReturnType<typeof harness>, folder: string): string[] {
@@ -350,7 +301,158 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       assert.equal(h.fs.text(`${FILE_FROM}.meta.json`), OURS);
     }
 
-    it('HK-06 puts back a different label it claimed when reading the claimed file fails, and leaves no temp file', async () => {
+    /** A label a third writer puts at the label name. */
+    const THIRD = sidecarText({ kind: 'checkpoint', note: 'third label', source: 'agent' });
+
+    /** Every operation of the port, for an outside change that must hit whatever call comes next. */
+    const ANY_OPS: readonly FsOperation[] = [
+      'stat',
+      'readFile',
+      'writeFile',
+      'rename',
+      'delete',
+      'deleteFile',
+      'deleteEmptyFolder',
+      'readDirectory',
+      'createDirectory',
+      'realPath',
+    ];
+
+    /** Runs between the check of a host-like no-overwrite rename and the rename itself. */
+    type RenameGap = (from: string, to: string) => void;
+
+    /**
+     * Makes the fake's no-overwrite rename behave like VS Code's disk provider: it checks that the target is free, then
+     * renames with replace. `gap` runs between the two, so whatever it puts at the target is replaced and lost. A taken
+     * target still goes through the fake's own no-overwrite rename, which logs the call and rejects with EEXIST. Renames
+     * with overwrite are unchanged.
+     */
+    function renameLikeHost(fs: FakeFileSystem, gap: RenameGap): void {
+      const fakeRename = fs.rename.bind(fs);
+      fs.rename = async (from: string, to: string, overwrite?: boolean): Promise<void> => {
+        if (overwrite !== false || fs.isFile(to) || fs.isFolder(to)) {
+          return fakeRename(from, to, overwrite);
+        }
+        gap(from, to);
+        return fakeRename(from, to, true);
+      };
+    }
+
+    /** The one temp file in DIR, which holds exactly `text`: the claimed entry, parked. */
+    function parkedFile(h: ReturnType<typeof harness>, text: string): string {
+      const parked = tempPathsIn(h, DIR);
+      assert.equal(parked.length, 1, `expected the claimed label parked under one temp name: ${JSON.stringify(parked)}`);
+      const [parkedPath = ''] = parked;
+      assert.equal(h.fs.text(parkedPath), text, 'the parked temp file does not hold the exact bytes of the label the rollback claimed');
+      return parkedPath;
+    }
+
+    /**
+     * The warnings that name both `parkedPath` and `label`. The parked name starts with the label's, so the label must
+     * also appear apart from the parked path.
+     */
+    function parkWarnings(h: ReturnType<typeof harness>, parkedPath: string, label: string): string[] {
+      return h.log.warnings.filter((message) => message.includes(parkedPath) && message.split(parkedPath).join('').includes(label));
+    }
+
+    /** The renames onto `label` after the rollback's claim of it. Fails when the rollback never claimed the label. */
+    function renamesOntoLabelAfterClaim(h: ReturnType<typeof harness>, label: string): FsCall[] {
+      const renames = h.fs.callsOf('rename');
+      const claimIndex = renames.findIndex(isClaim(label));
+      assert.ok(claimIndex >= 0, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
+      return renames.slice(claimIndex + 1).filter((call) => call.to === label);
+    }
+
+    /** Nothing is at the label name: no file, no folder. */
+    function assertNothingAtLabel(h: ReturnType<typeof harness>, label: string): void {
+      assert.equal(h.fs.isFile(label) || h.fs.isFolder(label), false, 'an entry the rollback claimed is back at the label name');
+    }
+
+    it('HK-06 renames nothing onto the label name after the claim, so a third label that arrives in the gap of the host\'s no-overwrite rename is never overwritten', async () => {
+      const h = fileRename();
+      const label = `${FILE_TO}.meta.json`;
+      const claim: Swap = { ran: false };
+      const third: Swap = { ran: false };
+      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
+        // From the version clash on, renames behave like the host's. Installed only now, so the version that took the
+        // new name is still there when the version move checks it.
+        renameLikeHost(h.fs, (_from, to) => {
+          if (claim.ran && !third.ran && to === label) {
+            h.fs.writeOutside(label, THIRD);
+            third.ran = true;
+          }
+        });
+        // Their label replaces our copy right before the rollback claims the name, so the claim takes theirs.
+        h.fs.onNext('rename', isClaim(label), () => {
+          h.fs.writeOutside(label, THEIRS);
+          claim.ran = true;
+        });
+      });
+      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
+      if (third.ran) {
+        // A rename onto the label name ran, and the third label arrived in its gap: the host's rename replaced it.
+        assert.equal(h.fs.text(label), THIRD, 'the third label that arrived at the label name in the gap of the host\'s no-overwrite rename lost its bytes');
+      } else {
+        assertNothingAtLabel(h, label);
+      }
+      assert.equal(claim.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
+      const parkedPath = parkedFile(h, THEIRS);
+      assert.equal(parkWarnings(h, parkedPath, label).length, 1, JSON.stringify(h.log.warnings));
+      assert.deepEqual(renamesOntoLabelAfterClaim(h, label), [], 'a rename targeted the label name after the claim');
+      assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
+      assertSourcePairWhole(h);
+      assertArrivedVersionKept(h, FILE_FROM, FILE_TO);
+    });
+
+    it('HK-06 parks a different label it claimed under one temp name with its exact bytes, warns once naming both paths, and renames nothing back onto the label name', async () => {
+      const h = fileRename();
+      const label = `${FILE_TO}.meta.json`;
+      const swap: Swap = { ran: false };
+      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
+        h.fs.onNext('rename', isClaim(label), () => {
+          h.fs.writeOutside(label, THEIRS);
+          swap.ran = true;
+        });
+      });
+      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
+      assert.equal(swap.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
+      assertNothingAtLabel(h, label);
+      const parkedPath = parkedFile(h, THEIRS);
+      assert.equal(parkWarnings(h, parkedPath, label).length, 1, JSON.stringify(h.log.warnings));
+      assert.deepEqual(renamesOntoLabelAfterClaim(h, label), [], 'a rename targeted the label name after the claim');
+      assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
+      assertSourcePairWhole(h);
+      assertArrivedVersionKept(h, FILE_FROM, FILE_TO);
+    });
+
+    it('HK-06 parks a different label it claimed, and leaves a third label that takes the name right after the claim with its exact bytes', async () => {
+      const h = fileRename();
+      const label = `${FILE_TO}.meta.json`;
+      const claim: Swap = { ran: false };
+      const third: Swap = { ran: false };
+      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
+        h.fs.onNext('rename', isClaim(label), () => {
+          h.fs.writeOutside(label, THEIRS);
+          claim.ran = true;
+          // Armed by the claim, so it hits the first call after the claim, whatever that is.
+          h.fs.onNext(ANY_OPS, () => true, () => {
+            h.fs.writeOutside(label, THIRD);
+            third.ran = true;
+          });
+        });
+      });
+      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
+      assert.equal(claim.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
+      assert.equal(third.ran, true, 'setup: the rollback made no call after the claim, so the third label never arrived');
+      assert.equal(h.fs.text(label), THIRD, 'the third label at the label name was deleted or replaced');
+      const parkedPath = parkedFile(h, THEIRS);
+      assert.equal(parkWarnings(h, parkedPath, label).length, 1, JSON.stringify(h.log.warnings));
+      assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
+      assertSourcePairWhole(h);
+      assertArrivedVersionKept(h, FILE_FROM, FILE_TO);
+    });
+
+    it('HK-06 parks a different label it claimed under one temp name, and warns, when reading the claimed file fails', async () => {
       const h = fileRename();
       const label = `${FILE_TO}.meta.json`;
       // Their label has the size of ours, so only reading it tells the two apart.
@@ -370,8 +472,9 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
         h.fs.callsOf('readFile').some((call) => isTempNextTo(label, call.path)),
         'setup: the rollback never read the claimed file, so its failure was not tested',
       );
-      assert.equal(h.fs.text(label), SAME_SIZE, 'the label another writer put at the destination was not put back');
-      assert.deepEqual(tempPathsIn(h, DIR), [], 'a temp file was left in the destination folder');
+      assertNothingAtLabel(h, label);
+      const parkedPath = parkedFile(h, SAME_SIZE);
+      assert.equal(parkWarnings(h, parkedPath, label).length, 1, JSON.stringify(h.log.warnings));
       assertSourcePairWhole(h);
       assert.equal(h.fs.text(FILE_TO), 'their payload');
     });
@@ -387,29 +490,6 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       assert.equal(h.fs.text(parked[0] ?? ''), OURS);
       assertSourcePairWhole(h);
       assertArrivedVersionKept(h, FILE_FROM, FILE_TO);
-    });
-
-    it('HK-06 parks a different label it claimed, and warns, when putting it back fails for another reason than a taken name', async () => {
-      const h = fileRename();
-      const label = `${FILE_TO}.meta.json`;
-      const swap: Swap = { ran: false };
-      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
-        h.fs.onNext('rename', isClaim(label), () => {
-          h.fs.writeOutside(label, THEIRS);
-          swap.ran = true;
-          h.fs.failNext('rename', isPutBack(label));
-        });
-      });
-      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
-      assert.equal(swap.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
-      const parked = tempPathsIn(h, DIR);
-      assert.equal(parked.length, 1, `expected their label parked under one temp name: ${JSON.stringify(parked)}`);
-      const [parkedPath = ''] = parked;
-      assert.equal(h.fs.text(parkedPath), THEIRS, 'the parked temp file does not hold their label');
-      const parkWarnings = h.log.warnings.filter((message) => message.includes(parkedPath) && message.includes(label) && message.includes('could not be put back'));
-      assert.equal(parkWarnings.length, 1, JSON.stringify(h.log.warnings));
-      assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
-      assertSourcePairWhole(h);
     });
 
     it('HK-06 leaves its label copy at the new name, and warns, when the rollback cannot claim it', async () => {
@@ -503,7 +583,7 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       assertSourcePairWhole(h);
     });
 
-    it('HK-06 puts back a folder that took the label name before the rollback claimed it, with its contents, and leaves no temp entry', async () => {
+    it('HK-06 parks a folder that took the label name before the rollback claimed it, with its contents, under one temp name, and warns', async () => {
       const h = fileRename();
       const label = `${FILE_TO}.meta.json`;
       const swap: Swap = { ran: false };
@@ -516,9 +596,15 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       });
       await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
       assert.equal(swap.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
-      assert.equal(h.fs.isFolder(label), true, 'the folder at the label name was not put back');
-      assert.equal(h.fs.text(`${label}/inner/keep.txt`), 'not ours', 'the file inside the folder at the label name was lost');
-      assert.deepEqual(tempPathsIn(h, DIR), [], 'a temp entry was left in the destination folder');
+      assertNothingAtLabel(h, label);
+      const parkedFiles = tempPathsIn(h, DIR);
+      assert.equal(parkedFiles.length, 1, `expected the folder parked under one temp name with its one file: ${JSON.stringify(parkedFiles)}`);
+      const [parkedFile = ''] = parkedFiles;
+      const parkedFolder = parkedFile.slice(0, parkedFile.indexOf(TEMP_SUFFIX) + TEMP_SUFFIX.length);
+      assert.equal(parkedFile, `${parkedFolder}/inner/keep.txt`, 'the folder was not parked whole under a temp name');
+      assert.equal(h.fs.isFolder(parkedFolder), true);
+      assert.equal(h.fs.text(parkedFile), 'not ours', 'the file inside the parked folder was lost or changed');
+      assert.equal(parkWarnings(h, parkedFolder, label).length, 1, JSON.stringify(h.log.warnings));
       assert.deepEqual(filesHolding(h, OURS), [`${FILE_FROM}.meta.json`], 'a copy of our label was left behind');
       assertSourcePairWhole(h);
     });
