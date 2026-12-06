@@ -10,6 +10,7 @@ All notable changes to History Keeper are listed here, newest first.
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
 ## Unreleased
+- Fixed a burst of changes in one workspace folder dropping the changes made on disk in the other folders. Bursts are now counted per folder, and the warning names it.
 - Fixed Restore Deleted File writing over a file that came back while you picked a version. It now writes only when the file is still absent, and says so when it isn't.
 - Fixed Restore corrupting an open file that isn't UTF-8: it now reads the version in the file's encoding and keeps its BOM. When the two differ, Restore stops, names both encodings and asks you to close the file and run Restore again, which writes the version's bytes as they are.
 - Fixed History documents and diffs showing UTF-16 versions as garbled text. They now open as text.

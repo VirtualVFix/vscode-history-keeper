@@ -1,4 +1,6 @@
 // Spots a burst of changes on disk, like a branch switch or an install, so they are not captured one by one.
+import type { PlatformPath } from 'node:path';
+import { isInside } from '../storage/layout';
 
 /** Limits of a burst. */
 export interface BurstOptions {
@@ -188,4 +190,60 @@ function burstOf(members: readonly Entry[], lastArrival: number): Burst {
     arrivedMax: Math.max(...arrived),
     lastArrival,
   };
+}
+
+/** A group of changed paths that shares one burst detector: a workspace folder, or every file outside the folders. */
+export interface BurstGroup {
+  readonly key: string;
+  readonly name: string;
+}
+
+/** The name of the group of paths outside every workspace folder, as the burst warning says it. */
+const OUTSIDE_NAME = 'files outside the workspace folders';
+
+/** The key of that group. Folder keys start with `folder:`, so no folder can have this one. */
+const OUTSIDE_KEY = 'outside';
+
+/**
+ * The group of `path`: the outermost workspace folder that contains it, else the group of files outside the folders.
+ * Nested folders count as one group under the outer one, so a burst seen by its detector is the right drop decision for
+ * everything under it.
+ */
+export function burstGroupOf(path: string, folders: readonly { name: string; root: string }[], pathApi: PlatformPath): BurstGroup {
+  let best: { name: string; root: string } | undefined;
+  for (const folder of folders) {
+    const root = trimmedRoot(folder.root, pathApi);
+    if (isInside(path, root, pathApi) && (best === undefined || root.length < best.root.length)) {
+      best = { name: folder.name, root };
+    }
+  }
+  if (best === undefined) {
+    return { key: OUTSIDE_KEY, name: OUTSIDE_NAME };
+  }
+  // The same case rule as `isInside`, so one folder written two ways is one group.
+  const fold = pathApi.sep === '\\' ? best.root.toLowerCase() : best.root;
+  return { key: `folder:${fold}`, name: best.name };
+}
+
+/** `root` without a trailing separator, so a root written both ways is one group and the shortest root is the outermost. */
+function trimmedRoot(root: string, pathApi: PlatformPath): string {
+  // The root of the file system keeps its separator: it is all there is of it.
+  return root.length > 1 && root.endsWith(pathApi.sep) && pathApi.parse(root).root !== root ? root.slice(0, -pathApi.sep.length) : root;
+}
+
+/** A burst detector for each group, made on first use. */
+export class BurstDetectors {
+  private readonly byKey = new Map<string, BurstDetector>();
+
+  constructor(private readonly options: BurstOptions = DEFAULT_BURST) {}
+
+  /** The detector of `group`. */
+  of(group: BurstGroup): BurstDetector {
+    let detector = this.byKey.get(group.key);
+    if (detector === undefined) {
+      detector = new BurstDetector(this.options);
+      this.byKey.set(group.key, detector);
+    }
+    return detector;
+  }
 }

@@ -240,7 +240,7 @@ Another program can change a file while you work: a coding agent, a formatter ru
 | `all` | Any file in a workspace folder changes on disk |
 
 - The usual rules apply: `enabled`, `exclude`, `maxFileSizeMB` and the storage roots.
-- A burst of more than 20 files within 3 seconds, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` once when it starts. A burst shows itself at its 21st file, so the files that changed in the 3 seconds before it are skipped with it. The 3 seconds are judged by when the files changed, as the disk says, and by when the notices arrived. A burst whose notices come late or all at once is still recognised, and so is one that unpacks files with old change times.
+- A burst of more than 20 files within 3 seconds in one workspace folder, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk in <folder>: more than 20 files changed within 3 s.` once when it starts. Bursts are counted per workspace folder, so a build in one folder doesn't drop the changes made on disk in the others. A workspace folder inside another one counts with the outer folder. A burst shows itself at its 21st file, so that folder's files that changed in the 3 seconds before it are skipped with it. The 3 seconds are judged by when the files changed, as the disk says, and by when the notices arrived. A burst whose notices come late or all at once is still recognised, and so is one that unpacks files with old change times.
 - A file bigger than `maxFileSizeMB` is never read: its size is checked first.
 - A save, restore or rename that VS Code does itself doesn't count as a change on disk.
 - Files outside the workspace folders aren't watched.
@@ -391,7 +391,7 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Warning | `Left <old> where it is: <new> is a <folder, file or link> already.` | A link met a link at the new place. The old one stayed |
 | Warning | `Left <version> where it is: it is a folder, not a file.` | A delete or a purge found a folder where a version or a sidecar should be. It was not deleted |
 | Warning | `Left the versions of <old file> where they are: <new file> reaches the same history through a link.` | A rename found that both files share one history folder through a link |
-| Warning | `Skipped a burst of changes on disk: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch or an install causes it |
+| Warning | `Skipped a burst of changes on disk in <folder>: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch, a build or an install in that workspace folder causes it. The other folders keep their changes. Files outside the workspace folders count together, named `files outside the workspace folders` |
 | Warning | `Closed with history still being written. The last versions may be missing.` | A window closed or reloaded while versions were still being written, and the 4 seconds it waits ran out. The newest saves before closing may have no version. The files themselves are saved |
 | Warning | `Couldn't refresh history documents: <error>` | Close and open the version. Refresh the view |
 | Warning | `Couldn't check the version picked for compare: <error>` | Pick the version again |
@@ -452,6 +452,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - A second save in the same second replaces the first version, of any kind. A checkpoint is replaced too when a version is made in the same second.
 - Deleting a file outside the workspace folders, or under `files.watcherExclude`, doesn't mark its history as deleted in the History view until you run Refresh.
 - When one workspace folder sits inside another, versions of the inner folder's files that are kept in the outer project's storage don't show in the History view.
+- Nested workspace folders count as one group under the outer folder when bursts of changes on disk are counted: a burst in the inner folder skips the waiting changes of the outer one too, and the warning names the outer folder.
 - On VS Code versions where the workspace watcher follows `files.watcherExclude` (1.81 is one), versions that a program writes into a project's `.history` show only after the next Refresh once the ignore question has added `**/.history/**` there. Current stable VS Code still reports the change. Folder mode and `_external` are not affected.
 - "Not Now" on the ignore question is the same as "Never for This Project" once `.history` exists, because the question comes only when the folder is first created. Add the lines by hand to change your mind.
 - The safety version of a restore, made while the file has unsaved changes, is the editor's text in the file's encoding, with its BOM. A checkpoint made while the file has unsaved changes keeps the editor's text as UTF-8. When the file uses another encoding, that checkpoint is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.

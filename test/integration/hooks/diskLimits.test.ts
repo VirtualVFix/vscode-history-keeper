@@ -1,11 +1,11 @@
 // Limits of disk capture (`captureExternalChanges: all`): a file over `maxFileSizeMB` is never read, a changed size is
 // told apart without reading the newest version (HK-10), and a rolling burst keeps none of its files, not even the
 // ones that were quiet for a second before the burst showed or whose events came late, while two changes a few seconds
-// apart each keep a version (HK-17).
+// apart each keep a version (HK-17). A burst is counted per workspace folder: a build in one folder drops none of the
+// changes waiting in another, and its warning names the folder.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import type { HistoryStore } from '../../../src/contracts';
-import { BURST_LOG_LINE } from '../../../src/hooks/diskCapture';
 import type { Version } from '../../../src/model';
 import { Cleanup, closeAllEditors, hooksFixture, sleep, versionsOf, versionText, waitFor, type HooksFixture } from './helpers';
 import { hooksFile, settle } from './scenario';
@@ -180,8 +180,12 @@ describe('disk capture limits', () => {
           `${file} should keep its earlier save's text${captureTrace(hooks.logged, loggedBefore)}`,
         );
       }
-      const burstLines = hooks.logged.slice(loggedBefore).filter((line) => line === BURST_LOG_LINE);
-      assert.equal(burstLines.length, 1, `expected one burst log line, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`);
+      const burstLines = hooks.logged.slice(loggedBefore).filter(isBurstLine);
+      assert.deepEqual(
+        burstLines,
+        [expectedBurstLine('alpha')],
+        `expected one burst log line naming alpha, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`,
+      );
     }).timeout(40_000);
 
     it('HK-17: keeps one disk version of an isolated change on disk', async () => {
@@ -280,8 +284,12 @@ describe('disk capture limits', () => {
           `${file} should keep its earlier save's text${captureTrace(hooks.logged, loggedBefore)}`,
         );
       }
-      const burstLines = hooks.logged.slice(loggedBefore).filter((line) => line === BURST_LOG_LINE);
-      assert.equal(burstLines.length, 1, `expected one burst log line, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`);
+      const burstLines = hooks.logged.slice(loggedBefore).filter(isBurstLine);
+      assert.deepEqual(
+        burstLines,
+        [expectedBurstLine('alpha')],
+        `expected one burst log line naming alpha, got: ${JSON.stringify(hooks.logged.slice(loggedBefore))}`,
+      );
     }).timeout(60_000);
 
     it('HK-17: keeps one disk version of an isolated change whose change time is 2 s before its event', async () => {
@@ -305,6 +313,131 @@ describe('disk capture limits', () => {
       assert.equal(await versionText(store, only), 'changed on its own, seen late\n');
     }).timeout(30_000);
   });
+
+  describe('per-folder bursts', () => {
+    /** Paths of `count` new files under a fresh subfolder of `beta/hooks/`, not written yet. */
+    function betaBuildFiles(count: number): string[] {
+      const folder = `beta-build-${Date.now().toString(36)}`;
+      return Array.from({ length: count }, (_, index) => hooksFile('beta', `built-${index}`, '.js', folder));
+    }
+
+    /** Writes every file of `files` at once, as a build does, and deletes them and their history on clean-up. */
+    function writeAll(store: HistoryStore, files: readonly string[]): void {
+      for (const file of files) {
+        cleanup.writeFile(store, file, `built ${file}\n`);
+      }
+    }
+
+    /**
+     * Polls until `file` has a `disk` version of `text`, or `timeoutMs` passes. A slow runner's watcher can take seconds,
+     * so the caller fails with the capture trace rather than a bare timeout.
+     */
+    async function hasDiskVersionOf(store: HistoryStore, file: string, text: string, timeoutMs: number): Promise<boolean> {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        for (const version of await versionsOf(store, file)) {
+          if (version.kind === 'disk' && (await versionText(store, version)) === text) {
+            return true;
+          }
+        }
+        await sleep(100);
+      }
+      return false;
+    }
+
+    /** The files of `files` that got a `disk` version. */
+    async function withDiskVersions(store: HistoryStore, files: readonly string[]): Promise<string[]> {
+      const found: string[] = [];
+      for (const file of files) {
+        if ((await versionsOf(store, file)).some((version) => version.kind === 'disk')) {
+          found.push(file);
+        }
+      }
+      return found;
+    }
+
+    it('per-folder bursts: keeps the disk version of a change in alpha made while 25 files change at once in beta, and warns once naming beta', async () => {
+      const { store, hooks } = fixture;
+      // Runs last: lets beta's burst end (3 s without events) so the next test starts outside it.
+      cleanup.defer(() => settle(hooks, 3500));
+      await cleanup.setting('captureExternalChanges', 'off');
+      const tracked = hooksFile('alpha', 'agent-edit', '.md');
+      await fileWithHistory(store, tracked, '# Notes\n\nbefore the edit\n');
+      const built = betaBuildFiles(25);
+      // The setup's own events must be over before capture starts.
+      await settle(hooks, 1500);
+      await cleanup.setting('captureExternalChanges', 'all');
+      const loggedBefore = hooks.logged.length;
+
+      // The agent's edit in alpha and the build in beta land together.
+      fs.writeFileSync(tracked, '# Notes\n\nedited by an agent during a build\n');
+      writeAll(store, built);
+
+      const kept = await hasDiskVersionOf(store, tracked, '# Notes\n\nedited by an agent during a build\n', 20_000);
+      assert.ok(kept, `the change in alpha got no disk version with its new bytes${captureTrace(hooks.logged, loggedBefore)}`);
+      // Beta's captures and the burst's own events must be over before beta is checked.
+      await settle(hooks, 4500);
+
+      assert.deepEqual(
+        await withDiskVersions(store, built),
+        [],
+        `beta's burst files should keep no disk version${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+      assert.deepEqual(
+        hooks.logged.slice(loggedBefore).filter(isBurstLine),
+        [expectedBurstLine('beta')],
+        `expected one burst warning naming beta${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+    }).timeout(60_000);
+
+    it('per-folder bursts: keeps the disk version of a change in alpha whose capture is already waiting when 25 files change at once in beta', async () => {
+      const { store, hooks } = fixture;
+      // Runs last: lets beta's burst end (3 s without events) so the next test starts outside it.
+      cleanup.defer(() => settle(hooks, 3500));
+      await cleanup.setting('captureExternalChanges', 'off');
+      const tracked = hooksFile('alpha', 'held-edit', '.md');
+      await fileWithHistory(store, tracked, '# Plan\n\nbefore the edit\n');
+      const built = betaBuildFiles(25);
+      // The setup's own events must be over before capture starts.
+      await settle(hooks, 1500);
+      await cleanup.setting('captureExternalChanges', 'all');
+      const loggedBefore = hooks.logged.length;
+
+      fs.writeFileSync(tracked, '# Plan\n\nedited by an agent before a build\n');
+      // No line marks the start of a hold, so the test waits for alpha's last change line and then the quiet time plus a
+      // margin: by then the capture has read the bytes and holds them until about the change's arrival + 3 s.
+      const arrived = await heldCaptureArrival(hooks.logged, loggedBefore, tracked);
+      const holdEnd = arrived + 3000;
+      assert.ok(
+        Date.now() + 500 < holdEnd,
+        `setup not reached: alpha's capture holds until about ${new Date(holdEnd).toISOString()}, too soon to start beta's burst inside it${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+      writeAll(store, built);
+
+      const kept = await hasDiskVersionOf(store, tracked, '# Plan\n\nedited by an agent before a build\n', 20_000);
+      assert.ok(kept, `the held change in alpha got no disk version with its new bytes${captureTrace(hooks.logged, loggedBefore)}`);
+      // Beta's burst must have started while alpha's capture still held its bytes, or the test proved nothing.
+      const since = hooks.logged.slice(loggedBefore);
+      const burstAt = since.findIndex((line) => line.startsWith('Burst started by ') && line.includes(' in beta: '));
+      const keptAt = since.findIndex((line) => line.startsWith(`Capture of ${tracked} kept`));
+      assert.ok(
+        burstAt >= 0 && burstAt < keptAt,
+        `setup not reached: beta's burst should start before alpha's held capture is kept${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+      await settle(hooks, 4500);
+
+      assert.deepEqual(
+        await withDiskVersions(store, built),
+        [],
+        `beta's burst files should keep no disk version${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+      assert.deepEqual(
+        hooks.logged.slice(loggedBefore).filter(isBurstLine),
+        [expectedBurstLine('beta')],
+        `expected one burst warning naming beta${captureTrace(hooks.logged, loggedBefore)}`,
+      );
+    }).timeout(60_000);
+  });
 });
 
 /**
@@ -323,8 +456,79 @@ const CAPTURE_LOG_PREFIXES: readonly string[] = [
 function captureTrace(logged: readonly string[], from: number): string {
   const lines = logged
     .slice(from)
-    .filter((line) => line === BURST_LOG_LINE || CAPTURE_LOG_PREFIXES.some((prefix) => line.startsWith(prefix)));
+    .filter((line) => isBurstLine(line) || CAPTURE_LOG_PREFIXES.some((prefix) => line.startsWith(prefix)));
   return `\ndisk capture log (${lines.length} lines):\n${lines.join('\n')}`;
+}
+
+/** How every burst warning starts, whichever group it names. */
+const BURST_LINE_START = 'Skipped a burst of changes on disk';
+
+/**
+ * The warning logged once when a burst starts among the files of the workspace folder `folder`. Built from its text
+ * here, not imported, so the tests read the line as users see it.
+ */
+function expectedBurstLine(folder: string): string {
+  return `${BURST_LINE_START} in ${folder}: more than 20 files changed within 3 s.`;
+}
+
+/** Whether `line` is a burst warning of any group. */
+function isBurstLine(line: string): boolean {
+  return line.startsWith(BURST_LINE_START);
+}
+
+/** Quiet time of a change on disk before its capture reads it, plus a margin for a slow runner's timers. */
+const QUIET_WITH_MARGIN_MS = 1200;
+
+/**
+ * Waits until the capture of `path` holds its bytes: the last "Change on disk" line of `path` logged from index `from`
+ * on, then the quiet time plus a margin with no newer one. Returns the arrival time (ms) of that change, which the hold
+ * ends about 3 s after. Fails with the capture trace when no change line comes, or the capture ends before the wait does.
+ */
+async function heldCaptureArrival(logged: readonly string[], from: number, path: string): Promise<number> {
+  const changePrefix = `Change on disk ${path}: `;
+  const end = Date.now() + 10_000;
+  let seen = 0;
+  let line: string | undefined;
+  for (;;) {
+    const latest = logged.slice(from).filter((entry) => entry.startsWith(changePrefix)).pop();
+    if (latest !== undefined && latest !== line) {
+      line = latest;
+      seen = Date.now();
+    }
+    if (line !== undefined && Date.now() >= seen + QUIET_WITH_MARGIN_MS) {
+      break;
+    }
+    assert.ok(Date.now() < end, `setup not reached: no quiet change on disk of ${path} within 10 s${captureTrace(logged, from)}`);
+    await sleep(line === undefined ? 50 : Math.max(0, Math.min(50, seen + QUIET_WITH_MARGIN_MS - Date.now())));
+  }
+  assert.ok(
+    !logged.slice(from).some((entry) => entry.startsWith(`Capture of ${path} `)),
+    `setup not reached: the capture of ${path} ended before beta's burst${captureTrace(logged, from)}`,
+  );
+  const arrived = line === undefined ? undefined : arrivalOf(line, seen);
+  assert.ok(arrived !== undefined, `no arrival time in ${JSON.stringify(line)}${captureTrace(logged, from)}`);
+  return arrived;
+}
+
+/**
+ * The arrival time (ms) in a "Change on disk" line, which gives only the UTC time of day: the day is the one that puts it
+ * closest to `near`, so a test that runs over midnight still reads it right.
+ */
+function arrivalOf(line: string, near: number): number | undefined {
+  const match = /arrived (\d{2}):(\d{2}):(\d{2})\.(\d{3})/.exec(line);
+  if (match === null) {
+    return undefined;
+  }
+  const [, hours, minutes, seconds, millis] = match.map(Number);
+  if (hours === undefined || minutes === undefined || seconds === undefined || millis === undefined) {
+    return undefined;
+  }
+  const day = new Date(near);
+  const sameDay = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), hours, minutes, seconds, millis);
+  const dayMs = 24 * 60 * 60 * 1000;
+  return [sameDay - dayMs, sameDay, sameDay + dayMs].reduce((best, candidate) =>
+    Math.abs(candidate - near) < Math.abs(best - near) ? candidate : best,
+  );
 }
 
 /** Waits until the clock reads `time` (ms), or not at all when it's past. Keeps a timed sequence from drifting. */
