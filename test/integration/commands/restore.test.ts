@@ -1064,6 +1064,259 @@ describe('restore commands', () => {
         assert.equal(fs.readFileSync(path, 'utf8'), CURRENT);
       });
     });
+
+    // Restore checks the history settings right before it queues the safety save, but the store's write queue may be
+    // busy, so the save can wait. `gateSaveVersion` holds it before it reaches the store, as a busy queue would, while a
+    // setting changes. The answer was for the file as it was, so the store keeps nothing and Restore asks again.
+    describe('when the history settings change while the safety version waits (HK-11)', () => {
+      /** What a question saw of the file and its history when it was asked. */
+      interface AtQuestion {
+        readonly disk: string;
+        readonly beforeRestore: number;
+        /** The open document's text, or undefined when the file is closed. */
+        readonly document: string | undefined;
+      }
+
+      /** What `restoreWhileSafetyWaits` leaves for the assertions. */
+      interface SafetyWaitRun {
+        readonly path: string;
+        readonly older: Version;
+        readonly document: TextDocument | undefined;
+        readonly versionsBefore: readonly Version[];
+        readonly confirms: ConfirmCall[];
+        readonly asks: AskCall[];
+        /** One entry per question, usual or no-history, in the order they were asked. */
+        readonly atQuestions: AtQuestion[];
+      }
+
+      /** How a run starts and what changes while the safety version is held. */
+      interface SafetyWaitScript {
+        readonly open: boolean;
+        /** Whether the file is in `historyKeeper.exclude` before Restore starts. */
+        readonly excluded: boolean;
+        /** Runs while the safety version is held, and returns once this window reads the new setting. */
+        readonly change: (path: string, included: readonly string[]) => Promise<void>;
+        /** The answers to the usual questions, in order; any later one is Cancel. */
+        readonly confirmAnswers: readonly boolean[];
+        /** The answers to the no-history questions, in order; any later one is Cancel. */
+        readonly askAnswers: readonly (string | undefined)[];
+      }
+
+      /**
+       * Restores the older version of a file, open or not. The safety version Restore keeps after the first answer is
+       * held before it reaches the store until `change` ran; later ones go through at once. Each question records the file
+       * and its history as they are when it is asked, then gets its scripted answer.
+       */
+      async function restoreWhileSafetyWaits(prefix: string, script: SafetyWaitScript): Promise<SafetyWaitRun> {
+        const { path, older, document } = script.open ? await openFileWithVersions(prefix) : { ...(await fileWithVersions(prefix)), document: undefined };
+        const included = workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? [];
+        if (script.excluded) {
+          await excludeAndWait(path);
+        }
+        const versionsBefore = await store.listVersions(path);
+        const atQuestions: AtQuestion[] = [];
+        const seen = async (): Promise<void> => {
+          atQuestions.push({ disk: fs.readFileSync(path, 'utf8'), beforeRestore: (await beforeRestoreVersions(path)).length, document: document?.getText() });
+        };
+        const confirms: ConfirmCall[] = [];
+        cleanup.ui(hooks, 'confirm', async (message: string, detail: string | undefined, action: string) => {
+          confirms.push({ message, detail, action });
+          await seen();
+          return script.confirmAnswers[confirms.length - 1] ?? false;
+        });
+        const asks: AskCall[] = [];
+        const ask: HooksUi['ask'] = async <T extends string>(message: string, modal: boolean, detail: string | undefined, actions: readonly T[]) => {
+          asks.push({ message, modal, detail, actions: [...actions] });
+          await seen();
+          const chosen = script.askAnswers[asks.length - 1];
+          return actions.find((action) => action === chosen);
+        };
+        cleanup.ui(hooks, 'ask', ask);
+        const gate = gateSaveVersion(cleanup, store, 'beforeRestore');
+
+        const running = commands.executeCommand(COMMANDS.restore, versionTarget(older));
+        try {
+          await gate.waitHeld();
+          await script.change(path, included);
+        } finally {
+          gate.release();
+        }
+        await running;
+        await hooks.idle();
+        return { path, older, document, versionsBefore, confirms, asks, atQuestions };
+      }
+
+      /** Turns `enabled` to `never` and waits until this window reads it. */
+      async function disableWhileHeld(): Promise<void> {
+        await cleanup.setting('enabled', 'never');
+        await waitFor(() => workspace.getConfiguration(CONFIG_SECTION).get<string>('enabled') === 'never', 'enabled never to reach this window', 5000);
+      }
+
+      /** Puts `exclude` back to the list without the file and waits until this window reads it. */
+      async function includeWhileHeld(path: string, included: readonly string[]): Promise<void> {
+        await cleanup.setting('exclude', [...included]);
+        await waitFor(
+          () => !(workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
+          'the exclude setting without the file to reach this window',
+          5000,
+        );
+      }
+
+      for (const open of [true, false]) {
+        const state = open ? 'open' : 'closed';
+
+        it(`HK-11: leaves the ${state} file and its history unchanged and warns nothing when exclude gains the file while the safety version waits and the next question is cancelled`, async () => {
+          const { path, document, versionsBefore, asks } = await restoreWhileSafetyWaits(`hk11-wait-exclude-nothing-${state}`, {
+            open,
+            excluded: false,
+            change: excludeAndWait,
+            confirmAnswers: [true],
+            askAnswers: [undefined],
+          });
+
+          assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the file on disk was restored');
+          if (document !== undefined) {
+            assert.equal(document.getText(), CURRENT, 'the open document was restored');
+            assert.equal(document.isDirty, false, 'the open document was changed');
+          }
+          assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept for a file that is now excluded');
+          assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'the history changed');
+          assert.equal(asks.length, 1, `the excluded-file question was not asked: ${JSON.stringify(asks)}`);
+          assert.deepEqual(warnings(), [], 'Restore warned');
+        });
+
+        it(`HK-11: restores the ${state} file and keeps one copy, made after the second question, when exclude gains the file while the safety version waits and the second answer is Restore and Keep a Copy`, async () => {
+          const { path, document, asks, atQuestions } = await restoreWhileSafetyWaits(`hk11-wait-exclude-keep-copy-${state}`, {
+            open,
+            excluded: false,
+            change: excludeAndWait,
+            confirmAnswers: [true],
+            askAnswers: [KEEP_COPY],
+          });
+
+          assert.equal(asks.length, 1, `the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+          assert.deepEqual(
+            atQuestions[1],
+            { disk: CURRENT, beforeRestore: 0, document: open ? CURRENT : undefined },
+            'something was written to the file, its history or its open document before the second question',
+          );
+          assert.equal(fs.readFileSync(path, 'utf8'), FIRST, 'the file on disk was not restored');
+          if (document !== undefined) {
+            assert.equal(document.getText(), FIRST, 'the open document was not restored');
+          }
+          const safety = await beforeRestoreVersions(path);
+          assert.equal(safety.length, 1, `no single beforeRestore version: ${JSON.stringify(pathsOf(safety))}`);
+          const [kept] = safety;
+          assert.ok(kept);
+          assert.equal(await versionText(store, kept), CURRENT);
+          assert.deepEqual(warnings(), [], 'Restore warned');
+        });
+      }
+
+      it('HK-11: asks the excluded-file question again, without the folder-changed reason, when exclude gains the file while the safety version waits', async () => {
+        const { path, older, confirms, asks } = await restoreWhileSafetyWaits('hk11-wait-exclude-question', {
+          open: false,
+          excluded: false,
+          change: excludeAndWait,
+          confirmAnswers: [true],
+          askAnswers: [undefined],
+        });
+
+        assert.equal(confirms.length, 1, `setup: the usual restore question was not asked once: ${JSON.stringify(confirms)}`);
+        assert.equal(asks.length, 1, `the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+        assert.equal(asks[0]?.message, expectedQuestion(path, older, 'exclude'));
+        const detail = asks[0]?.detail ?? '';
+        assert.ok(!detail.includes(FOLDER_CHANGED), `the question carries the folder-changed reason: ${detail}`);
+      });
+
+      it('HK-11: keeps nothing, restores nothing and warns nothing when enabled turns to never while the safety version waits and the next question is cancelled', async () => {
+        const { path, versionsBefore } = await restoreWhileSafetyWaits('hk11-wait-disabled-nothing', {
+          open: false,
+          excluded: false,
+          change: disableWhileHeld,
+          confirmAnswers: [true],
+          askAnswers: [undefined],
+        });
+
+        assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the file was restored');
+        assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept while history is off');
+        assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'the history changed');
+        assert.deepEqual(warnings(), [], 'Restore warned');
+      });
+
+      it('HK-11: asks the history-off question again, without the folder-changed reason, when enabled turns to never while the safety version waits', async () => {
+        const { path, older, asks } = await restoreWhileSafetyWaits('hk11-wait-disabled-question', {
+          open: false,
+          excluded: false,
+          change: disableWhileHeld,
+          confirmAnswers: [true],
+          askAnswers: [undefined],
+        });
+
+        assert.equal(asks.length, 1, `the history-off question was not asked once: ${JSON.stringify(asks)}`);
+        assert.equal(asks[0]?.message, expectedQuestion(path, older, 'enabled'));
+        const detail = asks[0]?.detail ?? '';
+        assert.ok(!detail.includes(FOLDER_CHANGED), `the question carries the folder-changed reason: ${detail}`);
+      });
+
+      it('HK-11: keeps nothing, restores nothing and warns nothing when the excluded file gets history again while its safety copy waits and the next question is cancelled', async () => {
+        const { path, versionsBefore } = await restoreWhileSafetyWaits('hk11-wait-included-nothing', {
+          open: false,
+          excluded: true,
+          change: includeWhileHeld,
+          confirmAnswers: [false],
+          askAnswers: [KEEP_COPY],
+        });
+
+        assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the file was restored');
+        assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept under the old answer');
+        assert.deepEqual(pathsOf(await store.listVersions(path)), pathsOf(versionsBefore), 'the history changed');
+        assert.deepEqual(warnings(), [], 'Restore warned');
+      });
+
+      it('HK-11: asks the usual restore question with the usual detail alone when the excluded file gets history again while its safety copy waits', async () => {
+        const { asks, confirms } = await restoreWhileSafetyWaits('hk11-wait-included-question', {
+          open: false,
+          excluded: true,
+          change: includeWhileHeld,
+          confirmAnswers: [false],
+          askAnswers: [KEEP_COPY],
+        });
+
+        assert.equal(asks.length, 1, `setup: the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+        assert.equal(confirms.length, 1, `the usual restore question was not asked after the file got history again: ${JSON.stringify(confirms)}`);
+        assert.equal(confirms[0]?.detail, USUAL_DETAIL, 'the usual question does not carry the usual detail alone');
+      });
+
+      it('HK-11: restores an excluded file and keeps its deliberate copy when the file is still excluded once its safety copy waited', async () => {
+        const { path, asks, confirms } = await restoreWhileSafetyWaits('hk11-wait-still-excluded', {
+          open: false,
+          excluded: true,
+          // Another pattern comes in; the file stays excluded.
+          change: async () => {
+            const current = workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? [];
+            await cleanup.setting('exclude', [...current, '**/*.hk11-other']);
+            await waitFor(
+              () => (workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes('**/*.hk11-other'),
+              'the exclude setting to reach this window',
+              5000,
+            );
+          },
+          confirmAnswers: [],
+          askAnswers: [KEEP_COPY],
+        });
+
+        assert.equal(asks.length, 1, `the excluded-file question was not asked once: ${JSON.stringify(asks)}`);
+        assert.equal(confirms.length, 0, `the usual restore question was asked: ${JSON.stringify(confirms)}`);
+        assert.equal(fs.readFileSync(path, 'utf8'), FIRST, 'the file was not restored');
+        const safety = await beforeRestoreVersions(path);
+        assert.equal(safety.length, 1, `no single beforeRestore version: ${JSON.stringify(pathsOf(safety))}`);
+        const [kept] = safety;
+        assert.ok(kept);
+        assert.equal(await versionText(store, kept), CURRENT);
+        assert.deepEqual(warnings(), [], 'Restore warned');
+      });
+    });
   });
 
   describe('Restore Version... of a notebook', () => {

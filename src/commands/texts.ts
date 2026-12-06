@@ -32,5 +32,7 @@ export function notSavedText(reason: SkipReason, file: string): string {
       return `${file} has not changed since its last version.`;
     case 'moved':
       return `The history folder of ${file} changed, so no version was kept.`;
+    case 'eligibilityChanged':
+      return `Whether ${file} gets history changed, so no version was kept.`;
   }
 }

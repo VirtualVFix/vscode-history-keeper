@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
-import type { HistoryChange, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../../contracts';
+import type { HistoryChange, HistoryEligibility, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../../contracts';
 import {
   EXTERNAL_FOLDER,
   META_SUFFIX,
@@ -16,7 +16,9 @@ import {
   type Version,
   type VersionMeta,
 } from '../../model';
+import { historyVerdict } from '../rules/historyRules';
 import { BoundaryFileSystem } from './boundary';
+import { eligibilityOfVerdict } from './eligibility';
 import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot } from './historyMoves';
@@ -69,7 +71,7 @@ import { WriteQueue } from './writeQueue';
 /** The settings the store reads. Read again for every operation, so a change applies at once (except the target). */
 export type StoreSettings = Pick<
   Settings,
-  'storageMode' | 'storageFolder' | 'daysLimit' | 'maxVersionsPerFile' | 'maxFileSizeMB' | 'mergeWindow' | 'skipUnchanged'
+  'storageMode' | 'storageFolder' | 'daysLimit' | 'maxVersionsPerFile' | 'maxFileSizeMB' | 'mergeWindow' | 'skipUnchanged' | 'enabled' | 'exclude'
 >;
 
 /** What `HistoryCore` works with. */
@@ -761,6 +763,19 @@ export class HistoryCore {
     return this.deps.now?.() ?? Date.now();
   }
 
+  /** Whether `sourcePath` gets history under `settings` now, by the same inputs the hooks' `historyBlock` uses. */
+  private eligibilityOf(sourcePath: string, settings: StoreSettings): HistoryEligibility {
+    return eligibilityOfVerdict(
+      historyVerdict({
+        path: sourcePath,
+        enabled: settings.enabled,
+        exclude: settings.exclude,
+        projectRoot: this.projectFor(sourcePath)?.root,
+        isHistoryPath: this.isHistoryPath(sourcePath),
+      }),
+    );
+  }
+
   private async save(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
     if (this.isHistoryPath(sourcePath)) {
       return { saved: false, reason: 'insideStorage' };
@@ -771,14 +786,20 @@ export class HistoryCore {
       return { saved: false, reason: 'missing' };
     }
     const loc = this.locate(sourcePath);
-    // A storage move queued ahead of this save ran first, so the folder the user was told about is gone: keep nothing,
-    // and let the caller ask again about the new place. Checked before the source is read, so it wins over `missing` and
-    // `tooLarge` and costs no read. Nothing in the write queue runs before the write below, which uses this same `loc`,
-    // so the check still holds when the version is written.
+    // What the caller was told when it asked the user is checked again here, inside the queue, because the save waited
+    // behind other writes. A storage move that ran first took the folder away: keep nothing (`moved`). A change of
+    // `enabled` or `exclude` gave the file another eligibility: keep nothing (`eligibilityChanged`). In both cases the
+    // caller asks again about the new state. Both run before the source is read, so they win over `missing` and
+    // `tooLarge` and cost no read, and `moved` wins over `eligibilityChanged`. `loc` holds until the write, because
+    // only a queued move changes it. `enabled` and `exclude` are live settings: this check is the last point before the
+    // save starts reading the source, and a setting changed after it applies to the next save.
     if (request.versionDir !== undefined && loc.versionDir !== request.versionDir) {
       return { saved: false, reason: 'moved' };
     }
     const settings = this.deps.settings();
+    if (request.eligibility !== undefined && request.eligibility !== this.eligibilityOf(sourcePath, settings)) {
+      return { saved: false, reason: 'eligibilityChanged' };
+    }
     const content = await this.contentToSave(sourcePath, request, settings.maxFileSizeMB);
     if (typeof content === 'string') {
       return { saved: false, reason: content };

@@ -1,6 +1,7 @@
 // Restore Version and Restore Deleted File.
 import { commands, Range, Uri, workspace, WorkspaceEdit, type QuickPickItem, type TextDocument } from 'vscode';
 import { COMMANDS } from '../constants';
+import type { HistoryEligibility } from '../contracts';
 import { decodeText, detectEncoding, encodingLabel, type TextEncoding } from '../core/rules/encoding';
 import { formatVersionTime } from '../core/rules/timeFormat';
 import { historyBlock, type HistoryBlock } from '../hooks/historyAllowed';
@@ -183,7 +184,10 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
   }
 }
 
-/** How one turn of Restore ended: it is over, it asks again, or it asks again because the version folder changed. */
+/**
+ * How one turn of Restore ended: it is over, it asks again (the history block changed, before the write or while the
+ * safety save waited in the store), or it asks again because the version folder changed.
+ */
 type RestoreTurn = 'over' | 'askAgain' | 'moved';
 
 /** What one turn of Restore needs after the user answered: the answer, the question it was for, and the version's time. */
@@ -236,7 +240,7 @@ async function restoreAfterAnswer(deps: CommandDeps, picked: Version, { keepCopy
   if (changed !== undefined) {
     return changed;
   }
-  return writeRestored(deps, { version, bytes, keepCopy, target, stamp, versionDir: asked.versionDir });
+  return writeRestored(deps, { version, bytes, keepCopy, target, stamp, versionDir: asked.versionDir, eligibility: asked.block ?? 'allowed' });
 }
 
 /** What `writeRestored` needs: the version and its bytes, whether to keep a copy first, and how the file was read. */
@@ -250,23 +254,40 @@ interface RestoreWrite {
   readonly stamp: string | undefined;
   /** The version folder the question named: the safety version goes there or nowhere. */
   readonly versionDir: string;
+  /** Whether the file got history when the question was asked: the store checks it again when the safety save runs. */
+  readonly eligibility: HistoryEligibility;
 }
 
 /**
  * Keeps the current content when asked to, then writes `bytes` over the file: in its open document, or on disk.
- * `moved` when the store kept no safety version because the version folder moved after the question: nothing was
+ * `moved` when the store kept no safety version because the version folder moved after the question, and `askAgain`
+ * when it kept none because `enabled` or `exclude` changed what the file gets after the question: nothing was
  * written and Restore must ask again. `over` when Restore is finished, written or stopped with a warning.
  */
-async function writeRestored(deps: CommandDeps, { version, bytes, keepCopy, target, stamp, versionDir }: RestoreWrite): Promise<RestoreTurn> {
+async function writeRestored(
+  deps: CommandDeps,
+  { version, bytes, keepCopy, target, stamp, versionDir, eligibility }: RestoreWrite,
+): Promise<RestoreTurn> {
   const path = version.sourcePath;
   const fileName = fileNameOf(path);
   const content = target?.unsaved;
   if (keepCopy) {
     // A save in the same second is replaced by this safety version (the store's same-timestamp rule); the dirty text is what is kept.
-    const safety = await deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, versionDir, ...(content === undefined ? {} : { content }) });
+    const safety = await deps.store.saveVersion(path, {
+      kind: 'beforeRestore',
+      force: true,
+      versionDir,
+      eligibility,
+      ...(content === undefined ? {} : { content }),
+    });
     // A storage move ran between the question and this save: the user answered for a folder that is gone.
     if (!safety.saved && safety.reason === 'moved') {
       return 'moved';
+    }
+    // A setting changed while the save waited in the store's queue: the answer was for another question. The block shows
+    // in the new question, so it needs no lead.
+    if (!safety.saved && safety.reason === 'eligibilityChanged') {
+      return 'askAgain';
     }
     // A file that is already gone has nothing to keep. Anything else would lose the current content.
     if (!safety.saved && safety.reason !== 'missing') {

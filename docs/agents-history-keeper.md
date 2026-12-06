@@ -482,7 +482,7 @@ In `folder` mode, only the folder changes. `vdir` is `<storage folder>/alpha-<ha
 - [ ] The version folder of each file is the one Rule 6 gives. You checked it with `ls`.
 - [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it.
 - [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note and `"source": "agent"`. The sidecar was linked into place before the version.
-- [ ] You wrote temp files that end in `.hk-tmp`, linked them into place with `ln` and deleted the temp names. No `.hk-tmp` file is left in the folder.
+- [ ] You wrote temp files that end in `.hk-tmp`, linked them into place with `ln` and deleted the temp names. No `.hk-tmp` file of yours is left in the folder.
 - [ ] You wrote no checkpoint of a file bigger than `maxFileSizeMB`, of a secret, or when `enabled` is `never`.
 - [ ] You did not edit, rename, move or delete a version without `"source": "agent"`, or a `project.json`.
 - [ ] You deleted only checkpoints of your own, with their sidecars.

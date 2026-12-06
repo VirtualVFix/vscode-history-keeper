@@ -135,18 +135,52 @@ async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise
 }
 
 /**
- * Deletes the file at `filePath` when it still holds exactly `written`, the bytes this move put there. Anything else at
- * the path arrived from elsewhere and stays. Best effort: the caller is already reporting a failure or a clash.
+ * Takes back the label copy a move put at `label` (it wrote `written` there) when the version move did not happen.
+ *
+ * Nothing is deleted by the label's path after a check: another label can replace the file between the check and the
+ * delete, and the delete would remove it. So the name is claimed first, by renaming `label` to a staged name that only
+ * this call uses, without overwrite. What is at the staged name can no longer be replaced by anyone else, and the check
+ * and the delete work on it:
+ *
+ * - Nothing could be claimed (the rename fails): when the label's folder lists nothing at `label`, nothing more happens.
+ *   A copy that could not be claimed stays where it is, with a warning.
+ * - The claimed file holds `written`: it is the move's own copy, and is deleted under the staged name.
+ * - Anything else (including a file that can't be read) is another label, and is put back, again without overwrite.
+ * - A put-back that fails (for any reason: another entry, even a folder, may have taken the name meanwhile) leaves the
+ *   entry at the staged name, with a warning that names both paths, so nothing is lost.
+ *
+ * Best effort: the caller is already reporting a failure or a clash.
  */
-async function deleteIfWrittenByUs(deps: FolderDeps, filePath: string, written: Uint8Array): Promise<void> {
+async function takeBackLabelCopy(deps: FolderDeps, label: string, written: Uint8Array): Promise<void> {
+  const { fs, path } = deps;
+  const claimed = path.join(path.dirname(label), tempFileName(path.basename(label), randomBytes(4).toString('hex')));
   try {
-    const stat = await deps.fs.stat(filePath);
-    if (stat?.type === 'file' && stat.size === written.byteLength && sameBytes(await deps.fs.readFile(filePath), written)) {
-      await deps.fs.deleteFile(filePath);
-    }
+    await fs.rename(label, claimed, false);
   } catch {
-    // The label copy stays; the move's own result is what matters.
+    // A listing that fails counts as nothing there: the caller already reports the failed move or the clash.
+    const stillThere = await listedAt(deps, label).catch(() => undefined);
+    if (stillThere !== undefined) {
+      deps.log.warn(`Left ${label} where it is: the move could not take back its label copy from there.`);
+    }
+    return;
   }
+  const isOurCopy = await holdsBytes(deps, claimed, written).catch(() => false);
+  if (isOurCopy) {
+    // A failed delete leaves a temp file that listings ignore; it is never retried by path.
+    await fs.deleteFile(claimed).catch(() => undefined);
+    return;
+  }
+  try {
+    await fs.rename(claimed, label, false);
+  } catch {
+    deps.log.warn(`Kept the entry that was at ${label} as ${claimed}: it could not be put back.`);
+  }
+}
+
+/** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
+async function holdsBytes(deps: FolderDeps, filePath: string, bytes: Uint8Array): Promise<boolean> {
+  const stat = await deps.fs.stat(filePath);
+  return stat?.type === 'file' && stat.size === bytes.byteLength && sameBytes(await deps.fs.readFile(filePath), bytes);
 }
 
 /**
@@ -189,16 +223,17 @@ export async function existingAt(
  *
  * - Nothing at `to`: the sidecar is copied to its new name first (never replacing a label that is there), so the
  *   version never shows up without its label, then the version moves, then the source sidecar goes. A failed move
- *   deletes the copy again, only while it still holds the bytes this move wrote, and rethrows, so a retry finds the
- *   source pair whole.
+ *   takes the copy back (see `takeBackLabelCopy`: it claims the name by a rename, deletes the claimed file only when it
+ *   holds the bytes this move wrote, and puts any other label back) and rethrows, so a retry finds the source pair whole.
  * - A version without a sidecar onto a label with no version: the version stays, the label is someone's.
  * - A version at `to` with the same bytes, and a sidecar with the same bytes (or none on both sides): the source pair
  *   is dropped, the destination already has it.
  * - Any other version at `to`: the source pair stays where it is, with a warning that names both paths, and `from` is
  *   added to `ctx.left`.
  * - A folder or a link where the version or its sidecar would go: the pair stays, as above.
- * - Something arrives at the version's new name after the destination was listed: the move finds it taken, deletes its
- *   sidecar copy (it would label what arrived), and the pair stays, as above.
+ * - Something arrives at the version's new name after the destination was listed: the move finds it taken, takes its
+ *   sidecar copy back (it would label what arrived; a different label that replaced the copy stays), and the pair stays,
+ *   as above.
  * - `to` is `from` under another case on a case-insensitive disk: renamed, like any rename that only changes case.
  */
 export async function moveVersionPair(deps: FolderDeps, from: string, to: string, hints: PairHints, ctx: MergeContext): Promise<PairOutcome> {
@@ -251,14 +286,14 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
     // Best effort: the move's error is the one to report. A version at `to` with the source's bytes is this move's own
     // copy (only the delete of the source failed), and keeps the label it came with.
     if (!(await sameFileBytes(deps, from, to).catch(() => false))) {
-      await deleteIfWrittenByUs(deps, to + META_SUFFIX, label);
+      await takeBackLabelCopy(deps, to + META_SUFFIX, label);
     }
     throw error;
   }
   if (!moved) {
     // Something else took the version's new name: the label copy would label that, not this version. A label that
     // arrived with it is not our copy and stays.
-    await deleteIfWrittenByUs(deps, to + META_SUFFIX, label);
+    await takeBackLabelCopy(deps, to + META_SUFFIX, label);
     return leave(deps, ctx, from, `${to} was taken meanwhile.`);
   }
   await deleteIfFile(deps, from + META_SUFFIX);
