@@ -156,27 +156,64 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
     if (keepCopy === undefined) {
       return;
     }
-    // Read first: the safety version can merge with or replace the one being restored.
-    const bytes = await deps.store.readVersion(version);
-    const document = openDocument(path);
-    let target: OpenTarget | undefined;
-    if (document !== undefined) {
-      const read = await readOpenTarget(document, bytes);
-      // Stops before any write, the safety version included.
-      if (!read.ok) {
-        deps.ui.warn(encodingMismatchText(fileName, read.openedAs, time, read.versionEncoding));
-        return;
-      }
-      target = read;
-    }
-    // What a closed file looks like on disk before the safety version, to tell later that something else wrote it.
-    const stamp = target === undefined ? await diskStamp(path) : undefined;
-    // Nothing is awaited between this check and the start of the safety write.
-    if (sameAsked(askedAbout(deps, path), asked)) {
-      await writeRestored(deps, { version, bytes, keepCopy, target, stamp });
+    // From the answer on, everything runs as persistent work: a window that closes now still finds the safety version
+    // and the restored content on disk once deactivation finishes. Only the question above may be left unanswered.
+    if (await deps.persist(restoreAfterAnswer(deps, version, { keepCopy, asked, time }))) {
       return;
     }
   }
+}
+
+/** What one turn of Restore needs after the user answered: the answer, the question it was for, and the version's time. */
+interface Answered {
+  readonly keepCopy: boolean;
+  readonly asked: Asked;
+  readonly time: string;
+}
+
+/**
+ * `picked` as it sits now: the version of its file with the same time and version file name. A storage move gives the
+ * same version a new folder, so the `versionPath` the user picked from may be gone. Undefined when it was deleted or
+ * purged meanwhile.
+ */
+async function versionNow(deps: CommandDeps, picked: Version): Promise<Version | undefined> {
+  const fileName = fileNameOf(picked.versionPath);
+  return (await deps.store.listVersions(picked.sourcePath)).find((version) => version.time === picked.time && fileNameOf(version.versionPath) === fileName);
+}
+
+/**
+ * One turn of Restore after the answer. True when Restore is over, false when the answer no longer holds (the question
+ * changed or the version folder moved) and Restore must ask again.
+ */
+async function restoreAfterAnswer(deps: CommandDeps, picked: Version, { keepCopy, asked, time }: Answered): Promise<boolean> {
+  const path = picked.sourcePath;
+  // Looked up again in every turn: a storage move while the question was open (or between two turns) took the version
+  // to a new folder, and reading it from the old `versionPath` would fail.
+  const version = await versionNow(deps, picked);
+  if (version === undefined) {
+    deps.ui.warn(`The version from ${time} of ${fileNameOf(path)} is gone. Nothing was restored.`);
+    return true;
+  }
+  // Read first: the safety version can merge with or replace the one being restored.
+  const bytes = await deps.store.readVersion(version);
+  const document = openDocument(path);
+  let target: OpenTarget | undefined;
+  if (document !== undefined) {
+    const read = await readOpenTarget(document, bytes);
+    // Stops before any write, the safety version included.
+    if (!read.ok) {
+      deps.ui.warn(encodingMismatchText(fileNameOf(path), read.openedAs, time, read.versionEncoding));
+      return true;
+    }
+    target = read;
+  }
+  // What a closed file looks like on disk before the safety version, to tell later that something else wrote it.
+  const stamp = target === undefined ? await diskStamp(path) : undefined;
+  // Nothing is awaited between this check and the start of the safety write.
+  if (!sameAsked(askedAbout(deps, path), asked)) {
+    return false;
+  }
+  return writeRestored(deps, { version, bytes, keepCopy, target, stamp, versionDir: asked.versionDir });
 }
 
 /** What `writeRestored` needs: the version and its bytes, whether to keep a copy first, and how the file was read. */
@@ -188,27 +225,37 @@ interface RestoreWrite {
   readonly target: OpenTarget | undefined;
   /** `diskStamp` of the file when it had no open text document. */
   readonly stamp: string | undefined;
+  /** The version folder the question named: the safety version goes there or nowhere. */
+  readonly versionDir: string;
 }
 
-/** Keeps the current content when asked to, then writes `bytes` over the file: in its open document, or on disk. */
-async function writeRestored(deps: CommandDeps, { version, bytes, keepCopy, target, stamp }: RestoreWrite): Promise<void> {
+/**
+ * Keeps the current content when asked to, then writes `bytes` over the file: in its open document, or on disk.
+ * False when the store kept no safety version because the version folder moved after the question: nothing was written
+ * and Restore must ask again. True when Restore is over, written or stopped with a warning.
+ */
+async function writeRestored(deps: CommandDeps, { version, bytes, keepCopy, target, stamp, versionDir }: RestoreWrite): Promise<boolean> {
   const path = version.sourcePath;
   const fileName = fileNameOf(path);
   const content = target?.unsaved;
   if (keepCopy) {
     // A save in the same second is replaced by this safety version (the store's same-timestamp rule); the dirty text is what is kept.
-    const safety = await deps.persist(deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, ...(content === undefined ? {} : { content }) }));
+    const safety = await deps.store.saveVersion(path, { kind: 'beforeRestore', force: true, versionDir, ...(content === undefined ? {} : { content }) });
+    // A storage move ran between the question and this save: the user answered for a folder that is gone.
+    if (!safety.saved && safety.reason === 'moved') {
+      return false;
+    }
     // A file that is already gone has nothing to keep. Anything else would lose the current content.
     if (!safety.saved && safety.reason !== 'missing') {
       deps.ui.warn(`${notSavedText(safety.reason, fileName)} Nothing was restored.`);
-      return;
+      return true;
     }
   }
   if (target !== undefined) {
     if (!(await replaceOpenDocument(deps, target))) {
       deps.ui.warn(changedWhileRestoringText(fileName));
     }
-    return;
+    return true;
   }
   // The folder comes first, so that nothing is awaited between the last check below and the start of the write.
   await ensureFolderOf(path);
@@ -216,18 +263,19 @@ async function writeRestored(deps: CommandDeps, { version, bytes, keepCopy, targ
   // The user may have edited the notebook while the question and the safety version were under way.
   if (openNotebook(path)?.isDirty) {
     deps.ui.warn(unsavedNotebookText(fileName, 'restore'));
-    return;
+    return true;
   }
   // The file may have been opened (edited or not) or rewritten on disk during the safety version: writing over it would
   // drop what the editor or the other writer put there.
   if (openDocument(path) !== undefined || after !== stamp) {
     deps.ui.warn(changedWhileRestoringText(fileName));
-    return;
+    return true;
   }
   // Also a clean open notebook: its bytes are on disk, and VS Code reloads it after the write. Nothing is awaited
   // between the checks above and the start of the write.
   deps.expectedWrites.expect(path, Date.now());
   await startWriteFile(path, bytes);
+  return true;
 }
 
 async function restore(deps: CommandDeps, arg: unknown): Promise<void> {

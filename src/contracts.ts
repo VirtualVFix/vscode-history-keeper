@@ -37,6 +37,11 @@ export interface SaveRequest {
   readonly time?: number;
   /** Keep it even when `skipUnchanged` or `mergeWindow` would not: safety versions and checkpoints. */
   readonly force?: boolean;
+  /**
+   * The version folder the user was told the version goes to. When the file's version folder is another one at write
+   * time (a storage move ran first), nothing is kept and the reason is `moved`.
+   */
+  readonly versionDir?: string;
 }
 
 /** Why `saveVersion` kept nothing. */
@@ -48,7 +53,9 @@ export type SkipReason =
   /** No content given and the source file doesn't exist. */
   | 'missing'
   /** The source is inside a storage root. */
-  | 'insideStorage';
+  | 'insideStorage'
+  /** `versionDir` was given and the file's version folder is another one now. */
+  | 'moved';
 
 /** What `saveVersion` did. */
 export type SaveOutcome =

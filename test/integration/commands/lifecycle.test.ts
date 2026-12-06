@@ -15,7 +15,18 @@ import { COMMANDS, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import { Cleanup, closeAllEditors, hooksFixture, recordMessages, waitFor } from '../hooks/helpers';
-import { addVersions, commandFile, gateSaveVersion, stubConfirm, stubInput, uniqueName, versionTarget, type SaveGate } from './helpers';
+import {
+  addVersions,
+  commandFile,
+  gateReadVersion,
+  gateSaveVersion,
+  stubConfirm,
+  stubInput,
+  uniqueName,
+  versionTarget,
+  type ReadGate,
+  type SaveGate,
+} from './helpers';
 
 const SAVED_TEXT = 'saved right before the window closed ✓\n';
 /** What a file holds when Save Checkpoint keeps it right before the window closes. */
@@ -253,6 +264,30 @@ describe('deactivation', () => {
       await deactivating;
     }
 
+    /**
+     * Restore Version..., confirmed, of a new file in `alpha/commands` holding `CURRENT_TEXT` with one older version,
+     * once Restore reads that version and the store holds the read: the answer is in and nothing is written yet. With
+     * `open`, the file is open in the active editor first. The caller releases the gate.
+     */
+    async function restoreWhileReadHolds(prefix: string, open: boolean): Promise<RunningCommand & { gate: ReadGate }> {
+      stubConfirm(cleanup, hooks, true);
+      const path = commandFile(cleanup, store, 'alpha', uniqueName(prefix, '.txt'), CURRENT_TEXT);
+      const [older] = await addVersions(store, path, [OLDER_TEXT]);
+      assert.ok(older);
+      if (open) {
+        await window.showTextDocument(await workspace.openTextDocument(Uri.file(path)));
+      }
+      const gate = gateReadVersion(cleanup, store, older);
+      try {
+        const running = commands.executeCommand(COMMANDS.restore, versionTarget(older));
+        await gate.waitHeld();
+        return { path, running, gate };
+      } catch (error) {
+        gate.release();
+        throw error;
+      }
+    }
+
     beforeEach(() => {
       recordMessages(cleanup, hooks);
     });
@@ -295,6 +330,39 @@ describe('deactivation', () => {
       // Only the safety version holds the text the file had before Restore.
       const texts = versionTextsOnDisk(command.path);
       assert.ok(texts.includes(CURRENT_TEXT), `no version holds the text from before the restore: ${JSON.stringify(texts)}`);
+    });
+
+    // Between the answer and the safety version, Restore reads the version, the open document or the file's stamp. A
+    // window that closes in that gap must still get the safety version and the restore.
+    it('HK-16: does not finish deactivation while a confirmed restore is still reading the version', async () => {
+      const module = liveExtensionModule();
+      const command = await restoreWhileReadHolds('lifecycle-restore-reading', false);
+
+      const settledEarly = await deactivateSettlesWhileHeld(module, command);
+
+      assert.equal(settledEarly, false, 'deactivate finished while the confirmed restore was still reading the version');
+    });
+
+    it('HK-16: has the safety version and the restored content on disk once deactivation finishes when the window closes while a confirmed restore reads the version', async () => {
+      const module = liveExtensionModule();
+      const command = await restoreWhileReadHolds('lifecycle-restore-reading-on-disk', false);
+
+      await deactivateThenRelease(module, command);
+
+      // Read right away, with no `idle()`: what deactivation waited for is all a closing window gets.
+      const texts = versionTextsOnDisk(command.path);
+      const onDisk = fs.readFileSync(command.path, 'utf8');
+      assert.ok(texts.includes(CURRENT_TEXT), `no version holds the text from before the restore: ${JSON.stringify(texts)}`);
+      assert.equal(onDisk, OLDER_TEXT, 'the file does not hold the restored version');
+    });
+
+    it('HK-16: does not finish deactivation while a confirmed restore of a file open in an editor is still reading the version', async () => {
+      const module = liveExtensionModule();
+      const command = await restoreWhileReadHolds('lifecycle-restore-reading-open', true);
+
+      const settledEarly = await deactivateSettlesWhileHeld(module, command);
+
+      assert.equal(settledEarly, false, 'deactivate finished while the confirmed restore of an open file was still reading the version');
     });
 
     it('finishes deactivation quickly while the checkpoint note is still unanswered', async () => {

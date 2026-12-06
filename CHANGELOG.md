@@ -41,6 +41,9 @@ All notable changes to History Keeper are listed here, newest first.
 - Fixed a burst of changes on disk whose notices arrive late or bunched together: it is now recognised by the files' own change times too, so its files get no versions.
 - Fixed the size limit being checked after the file was read. It is checked first, for saves and for changes made outside VS Code.
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
+- Fixed Restore writing its safety version to another history folder than the one in its question. When a storage move finishes first, Restore writes nothing and asks again.
+- Fixed closing or reloading a window losing a confirmed Restore. Closing now waits for all of it, from your answer through the safety version to the restored file, within the same 4 seconds.
+- Changed the agents guide: it says that a version on disk can come later than 3 seconds on a slow machine, that a burst is judged by the files' change times too, and that a file's versions can sit in two places during an unfinished storage move.
 
 ## 0.1.1
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.

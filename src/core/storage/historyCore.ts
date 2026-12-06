@@ -770,6 +770,14 @@ export class HistoryCore {
     if (this.isProjectRoot(sourcePath)) {
       return { saved: false, reason: 'missing' };
     }
+    const loc = this.locate(sourcePath);
+    // A storage move queued ahead of this save ran first, so the folder the user was told about is gone: keep nothing,
+    // and let the caller ask again about the new place. Checked before the source is read, so it wins over `missing` and
+    // `tooLarge` and costs no read. Nothing in the write queue runs before the write below, which uses this same `loc`,
+    // so the check still holds when the version is written.
+    if (request.versionDir !== undefined && loc.versionDir !== request.versionDir) {
+      return { saved: false, reason: 'moved' };
+    }
     const settings = this.deps.settings();
     const content = await this.contentToSave(sourcePath, request, settings.maxFileSizeMB);
     if (typeof content === 'string') {
@@ -777,7 +785,6 @@ export class HistoryCore {
     }
 
     const time = Math.floor((request.time ?? this.now()) / 1000) * 1000;
-    const loc = this.locate(sourcePath);
     const timestamp = formatTimestamp(time);
     const versionName = versionFileName(loc, timestamp);
     const versionPath = this.path.join(loc.versionDir, versionName);

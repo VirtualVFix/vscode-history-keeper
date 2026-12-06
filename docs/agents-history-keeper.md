@@ -231,13 +231,13 @@ fi
 ```
 
 ### 4. Your edits get history
-Use it when you edit files on disk, outside VS Code's own save. While the project is open in a VS Code window, History Keeper watches its folders. About 3 seconds after the last change to a file, it keeps a version of kind `disk` ("Changed on disk", a pencil icon). The user can review and undo each of your edits per file, without git.
+Use it when you edit files on disk, outside VS Code's own save. While the project is open in a VS Code window, History Keeper watches its folders. About 3 seconds after the last change to a file, it keeps a version of kind `disk` ("Changed on disk", a pencil icon). On a slow or busy machine it can take longer: it waits 3 seconds from the moment it hears of the change, and waits more while related events keep arriving. The user can review and undo each of your edits per file, without git.
 
 1. Read `historyKeeper.captureExternalChanges` (Rule 2). `tracked` is the default: it keeps changes to files that already have history or are open in an editor. `all` keeps every file. `off` keeps nothing.
 2. With `tracked`, a file the user never saved or opened has no history yet. Write a checkpoint of it first (scenario 3). The checkpoint gives it history, and your edit is then kept as a `disk` version.
 3. Edit the files. Leave about two seconds between two edits of one file when you want each one kept: each gets its own version, about 3 seconds after it. Edits within one second fold into one version. A version is kept only when the content differs from the newest version. When `historyKeeper.mergeWindow` is above 0, a `disk` version within that many seconds of the newest `disk` version replaces it, so leave more time than that between edits, or write a checkpoint (scenario 3) of a state you want to keep.
-4. Don't change more than 20 files within 3 seconds. A burst like that, a branch switch or an install, is skipped. For a big edit, write checkpoints first (scenario 3) and work in batches.
-5. Wait about 4 seconds after your last write, then look at the newest version of a file you changed. Its sidecar says `"kind": "disk"`. Without a VS Code window that has the project open, nothing is captured. Then tell the user, and rely on a checkpoint.
+4. Don't change more than 20 files within 3 seconds. A burst like that, a branch switch or an install, is skipped. The extension judges a burst by the files' change times as well as by when the events arrive, so a burst still counts when its events reach the extension late or spread out. Files with old change times, as an archive gives them, count by when they arrive too. For a big edit, write checkpoints first (scenario 3) and work in batches.
+5. Wait about 4 seconds after your last write, then look at the newest version of a file you changed. Its sidecar says `"kind": "disk"`. When there is none yet, wait a few seconds more and look again, because a slow machine can keep the version later. Don't rely on a `disk` version before that. Without a VS Code window that has the project open, nothing is captured. Then tell the user, and rely on a checkpoint.
 6. A `disk` version has no `source`: the extension can't tell who wrote the file. Don't treat it as yours, and don't delete it (Rule 13).
 
 Step 5:
@@ -332,6 +332,8 @@ fi
    | In the project, `folder` mode | `<storage folder>/<name>-<hash>/<the file's folder inside the project>` |
    | Outside the project, both modes | `<storage folder>/_external/<the file's full folder, without the leading />` |
 
+   While a storage move is unfinished (it stopped part way, or waits for a retry or a reload), a file's versions can sit in more than one place: where the storage settings pointed before, and where they point now. The History view reads them all, and new versions go to the old place. The files on disk don't show that a move is unfinished, so when a version you expect is missing, ask the user whether a storage move is unfinished and where history was kept before, and look there too. Don't write checkpoints while a move is unfinished: tell the user, and wait until it's done.
+
 7. A version is named `<name>_<yyyyMMddHHmmss><ext>`, in the folder that mirrors the source file's folder. The time is local time, to the second, as `date +%Y%m%d%H%M%S` prints it. The source file name splits at its last dot into `<name>` and `<ext>` (with its dot), unless the dot starts the name:
 
    | Source file | Version |
@@ -393,7 +395,7 @@ fi
     if grep -q '"source": "agent"' "$s"; then rm -f -- "${s%.meta.json}" "$s"; fi
     ```
 
-14. Changes you make on disk get a `disk` version only while a VS Code window has the project open, only inside the workspace folders, and about 3 seconds after the last change to that file. A burst of more than 20 files within 3 seconds is skipped, with the files that changed in the 3 seconds before it. Files outside the workspace folders are not watched.
+14. Changes you make on disk get a `disk` version only while a VS Code window has the project open, only inside the workspace folders, and about 3 seconds after the last change to that file. The wait can run longer on a slow or busy machine: it counts from the arrival of the event, and grows while related events keep arriving. A burst of more than 20 files within 3 seconds is skipped, with the files that changed in the 3 seconds before it. A burst is judged by the files' change times as well as by arrival, so a burst that reaches the extension late or bunched is still skipped, and writes spread out by arrival don't avoid it. Files with back-dated change times, as an archive gives them, count by arrival too. Files outside the workspace folders are not watched.
 15. In `project` mode, `.history` sits inside the project. Don't commit it. When the project's `.gitignore` doesn't list it, offer to add `.history/`, and don't stage it with a blanket `git add`. A command that deletes ignored files, like `git clean -x` or `git clean -X`, deletes the history too. Don't run it without telling the user.
 16. The shell blocks work on macOS and Linux. On Windows, apply the same rules by hand: the names, the layout, the sidecar and the order of the writes are the same, and the hash input is the root path as VS Code writes it, with a lower case drive letter.
 17. Tell the user what you wrote: the files, the version names or their times, and the note. Tell them that History: Restore Version... brings a checkpoint back.
@@ -484,6 +486,6 @@ In `folder` mode, only the folder changes. `vdir` is `<storage folder>/alpha-<ha
 - [ ] You wrote no checkpoint of a file bigger than `maxFileSizeMB`, of a secret, or when `enabled` is `never`.
 - [ ] You did not edit, rename, move or delete a version without `"source": "agent"`, or a `project.json`.
 - [ ] You deleted only checkpoints of your own, with their sidecars.
-- [ ] For edits on disk, you checked `captureExternalChanges`, kept bursts under 20 files in 3 seconds, and looked at the newest version about 4 seconds after your last write.
+- [ ] For edits on disk, you checked `captureExternalChanges`, kept bursts under 20 files in 3 seconds, and looked at the newest version about 4 seconds after your last write, then again a few seconds later when it was missing.
 - [ ] In `project` mode, `.history` is not staged for a commit, and `.gitignore` lists it, or the user was told it doesn't.
 - [ ] You told the user which files you wrote history for, and what the notes say.
