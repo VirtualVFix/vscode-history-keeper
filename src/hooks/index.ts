@@ -118,6 +118,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
       expectedWrites,
       saveUnrecorded: (path, save) => saveHooks.saveUnrecorded(path, save),
       track,
+      persist: trackPersistence,
       locale: () => resolveLocale(readSettings().dateLocale, env.language),
     }),
   );

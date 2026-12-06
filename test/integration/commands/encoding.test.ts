@@ -1,7 +1,8 @@
 // Versions that are not UTF-8: history documents show them decoded, and Restore Version keeps the file's encoding and
 // byte order mark, or stops before writing anything when the open document and the version differ in encoding. An
 // empty version fits any encoding, the version's line endings reach the disk as they are, and closing the file is the
-// way to restore a version in another encoding.
+// way to restore a version in another encoding. A UTF-16 mark in front of a body that does not decode without loss
+// counts as an unknown encoding.
 import * as assert from 'node:assert/strict';
 import { commands, Range, Uri, window, workspace, type TextDocument } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
@@ -32,6 +33,8 @@ const CURRENT_TEXT = 'current café ✓\n';
 const UNSAVED_TEXT = 'unsaved ñandú ✓\n';
 /** The byte order mark as a character, which a decoder that keeps the mark leaves at the start of the text. */
 const BOM_CHAR = String.fromCharCode(0xfeff);
+/** U+FFFD, what a decoder puts in place of bytes it can't read. */
+const REPLACEMENT_CHAR = String.fromCharCode(0xfffd);
 
 describe('restore and history documents of versions that are not UTF-8', () => {
   const cleanup = new Cleanup();
@@ -396,6 +399,80 @@ describe('restore and history documents of versions that are not UTF-8', () => {
       await restore(version);
 
       assert.equal(diskHex(path), hex(utf16le(VERSION_TEXT)));
+    });
+  });
+
+  // A byte order mark names the encoding only when the body after it decodes without loss. A UTF-16 body of odd length
+  // or with an unpaired surrogate would come back with U+FFFD in it, so such a version counts as an unknown encoding.
+  describe('Restore Version... of a version with a UTF-16 LE mark whose body does not decode without loss', () => {
+    const ODD_TEXT = 'hi ünïcode';
+    /** `FF FE`, the UTF-16 LE units of `ODD_TEXT`, then one byte `21` that is half a code unit. */
+    const ODD_LENGTH = new Uint8Array([...utf16le(ODD_TEXT), 0x21]);
+    /** `FF FE`, "hi", a lone high surrogate D800, then "!": the surrogate has no low half after it. */
+    const UNPAIRED_SURROGATE = new Uint8Array([...utf16le('hi'), 0x00, 0xd8, 0x21, 0x00]);
+
+    /** The warning Restore gives when a file open as UTF-16 LE gets a version in an unknown encoding. */
+    function unknownWarning(path: string, version: Version): string {
+      const name = baseName(path);
+      const time = formatVersionTime(version.time, TEST_LOCALE);
+      return (
+        `${name} is open as UTF-16 LE, and its version from ${time} is an unknown encoding. Nothing was restored. ` +
+        `Close ${name} and run Restore again to write the version's bytes as they are.`
+      );
+    }
+
+    /** An open UTF-16 LE file holding `CURRENT_TEXT` and a version holding `versionBytes`, after Restore Version... of it. */
+    async function restoreToOpenUtf16(prefix: string, versionBytes: Uint8Array): Promise<{ path: string; version: Version; document: TextDocument }> {
+      const { path, version } = await fileWithVersion(prefix, utf16le(CURRENT_TEXT), versionBytes);
+      const document = await openAs(path, CURRENT_TEXT);
+      stubConfirm(cleanup, hooks, true);
+      await restore(version);
+      return { path, version, document };
+    }
+
+    it('leaves an open UTF-16 LE document and its file alone when the version has an odd byte after its UTF-16 LE body', async () => {
+      const { path, document } = await restoreToOpenUtf16('encoding-lossy-odd-file', ODD_LENGTH);
+
+      assert.equal(diskHex(path), hex(utf16le(CURRENT_TEXT)), 'the file on disk was changed');
+      assert.equal(document.getText(), CURRENT_TEXT, 'the document text was changed');
+      assert.equal(document.isDirty, false, 'the document was left dirty');
+    });
+
+    it('keeps no beforeRestore version when the version has an odd byte after its UTF-16 LE body', async () => {
+      const { path } = await restoreToOpenUtf16('encoding-lossy-odd-history', ODD_LENGTH);
+
+      assert.deepEqual(await beforeRestoreVersions(path), []);
+    });
+
+    it('warns that a version with an odd byte after its UTF-16 LE body is an unknown encoding and says to close the file and restore again', async () => {
+      const { path, version } = await restoreToOpenUtf16('encoding-lossy-odd-warn', ODD_LENGTH);
+
+      assert.deepEqual(warnings(), [unknownWarning(path, version)], `messages: ${JSON.stringify(messages)}`);
+    });
+
+    it('leaves an open UTF-16 LE document and its file alone when the version has an unpaired surrogate', async () => {
+      const { path, document } = await restoreToOpenUtf16('encoding-lossy-surrogate-file', UNPAIRED_SURROGATE);
+
+      assert.equal(diskHex(path), hex(utf16le(CURRENT_TEXT)), 'the file on disk was changed');
+      assert.equal(document.getText(), CURRENT_TEXT, 'the document text was changed');
+      assert.equal(document.isDirty, false, 'the document was left dirty');
+    });
+
+    it('writes the bytes of a version with an odd byte after its UTF-16 LE body as they are when the file is not open', async () => {
+      const { path, version } = await fileWithVersion('encoding-lossy-odd-closed', utf16le(CURRENT_TEXT), ODD_LENGTH);
+      stubConfirm(cleanup, hooks, true);
+
+      await restore(version);
+
+      assert.equal(diskHex(path), hex(ODD_LENGTH));
+    });
+
+    it('shows a version with an odd byte after its UTF-16 LE body decoded as UTF-16 LE, with U+FFFD for the odd byte', async () => {
+      const { version } = await fileWithVersion('encoding-lossy-odd-document', utf16le(CURRENT_TEXT), ODD_LENGTH);
+
+      const document = await workspace.openTextDocument(historyUri(version.versionPath));
+
+      assertDecoded(document.getText(), ODD_TEXT + REPLACEMENT_CHAR);
     });
   });
 });

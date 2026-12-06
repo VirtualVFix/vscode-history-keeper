@@ -1,5 +1,6 @@
-// Graceful shutdown: the extension's `deactivate` waits for history a save has already queued, within the time the
-// host gives an extension to shut down.
+// Graceful shutdown: the extension's `deactivate` waits for history a save has already queued, and for the version a
+// confirmed Save Checkpoint or Restore is writing, within the time the host gives an extension to shut down. It does
+// not wait for a question the user has not answered.
 //
 // These tests call the live module's `deactivate` while the extension keeps running. That only works because
 // `deactivate` is a pure wait: it disposes nothing and turns no later work away, so the tests after these still find
@@ -9,14 +10,20 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as nodePath from 'node:path';
-import { extensions, Range, Uri, window, workspace } from 'vscode';
-import { EXTENSION_ID } from '../../../src/constants';
+import { commands, extensions, Range, Uri, window, workspace } from 'vscode';
+import { COMMANDS, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
-import { Cleanup, closeAllEditors, hooksFixture } from '../hooks/helpers';
-import { commandFile, gateSaveVersion, uniqueName, type SaveGate } from './helpers';
+import { Cleanup, closeAllEditors, hooksFixture, recordMessages, waitFor } from '../hooks/helpers';
+import { addVersions, commandFile, gateSaveVersion, stubConfirm, stubInput, uniqueName, versionTarget, type SaveGate } from './helpers';
 
 const SAVED_TEXT = 'saved right before the window closed ✓\n';
+/** What a file holds when Save Checkpoint keeps it right before the window closes. */
+const CHECKPOINT_TEXT = 'checkpoint right before the window closed ✓\n';
+/** What a file holds when Restore keeps it as the safety version right before the window closes. */
+const CURRENT_TEXT = 'current text, kept before the restore ✓\n';
+/** The older version Restore brings back. */
+const OLDER_TEXT = 'older version ✓\n';
 
 /** How long `deactivate` may take before the test calls it stuck: the host's budget is about 5 s, the fix waits about 4 s. */
 const SHUTDOWN_LIMIT_MS = 6000;
@@ -162,5 +169,182 @@ describe('deactivation', () => {
     }
 
     assert.ok(settled, `deactivate did not finish within ${SHUTDOWN_LIMIT_MS} ms`);
+  });
+
+  // Save Checkpoint and Restore write a version the user already asked for. Once the answer is in, that write joins what
+  // deactivation waits for. The questions before it stay outside: a window must not wait for a user who isn't there.
+  describe('commands', () => {
+    /** How long `deactivate` may take when only an unanswered question is pending: well under the 4 s it waits for writes. */
+    const PROMPT_LIMIT_MS = 1000;
+
+    /** A command started and not yet finished, and the file it works on. */
+    interface RunningCommand {
+      readonly path: string;
+      readonly running: Thenable<unknown>;
+    }
+
+    /** A new file in `alpha/commands` holding `CHECKPOINT_TEXT`, open in the active editor, with Save Checkpoint started. */
+    async function startCheckpoint(prefix: string): Promise<RunningCommand> {
+      const path = commandFile(cleanup, store, 'alpha', uniqueName(prefix, '.txt'), CHECKPOINT_TEXT);
+      await window.showTextDocument(await workspace.openTextDocument(Uri.file(path)));
+      return { path, running: commands.executeCommand(COMMANDS.saveCheckpoint) };
+    }
+
+    /** A new file in `alpha/commands` holding `CURRENT_TEXT` with one older version, not open, with Restore Version... of it started. */
+    async function startRestore(prefix: string): Promise<RunningCommand> {
+      const path = commandFile(cleanup, store, 'alpha', uniqueName(prefix, '.txt'), CURRENT_TEXT);
+      const [older] = await addVersions(store, path, [OLDER_TEXT]);
+      assert.ok(older);
+      return { path, running: commands.executeCommand(COMMANDS.restore, versionTarget(older)) };
+    }
+
+    /** Save Checkpoint with a note, once its version has reached the store, which holds it. The caller releases the gate. */
+    async function checkpointWhileStoreHolds(prefix: string): Promise<RunningCommand & { gate: SaveGate }> {
+      stubInput(cleanup, hooks, 'before the window closed');
+      const gate = gateSaveVersion(cleanup, store, 'checkpoint');
+      try {
+        const command = await startCheckpoint(prefix);
+        await gate.waitHeld();
+        return { ...command, gate };
+      } catch (error) {
+        gate.release();
+        throw error;
+      }
+    }
+
+    /** Restore Version..., confirmed, once its safety version has reached the store, which holds it. The caller releases the gate. */
+    async function restoreWhileStoreHolds(prefix: string): Promise<RunningCommand & { gate: SaveGate }> {
+      stubConfirm(cleanup, hooks, true);
+      const gate = gateSaveVersion(cleanup, store, 'beforeRestore');
+      try {
+        const command = await startRestore(prefix);
+        await gate.waitHeld();
+        return { ...command, gate };
+      } catch (error) {
+        gate.release();
+        throw error;
+      }
+    }
+
+    /** Whether `deactivate` finishes within 300 ms while `gate` holds the command's version; the gate is let go after. */
+    async function deactivateSettlesWhileHeld(module: ExtensionModule, command: RunningCommand & { gate: SaveGate }): Promise<boolean> {
+      let settledEarly: boolean;
+      let deactivating: Promise<unknown> | undefined;
+      try {
+        deactivating = startDeactivate(module);
+        settledEarly = await settlesWithin(deactivating, 300);
+      } finally {
+        command.gate.release();
+      }
+      await deactivating;
+      await command.running;
+      return settledEarly;
+    }
+
+    /** Starts `deactivate` while `gate` holds the command's version, lets the gate go, and waits for `deactivate` only. */
+    async function deactivateThenRelease(module: ExtensionModule, command: RunningCommand & { gate: SaveGate }): Promise<void> {
+      let deactivating: Promise<unknown>;
+      try {
+        deactivating = startDeactivate(module);
+      } finally {
+        command.gate.release();
+      }
+      // Not the command: the caller reads what deactivation alone waited for. `afterEach` waits for the rest.
+      await deactivating;
+    }
+
+    beforeEach(() => {
+      recordMessages(cleanup, hooks);
+    });
+
+    it('does not finish deactivation while a confirmed checkpoint is still being written', async () => {
+      const module = liveExtensionModule();
+      const command = await checkpointWhileStoreHolds('lifecycle-checkpoint-pending');
+
+      const settledEarly = await deactivateSettlesWhileHeld(module, command);
+
+      assert.equal(settledEarly, false, 'deactivate finished while the checkpoint was still on its way to disk');
+    });
+
+    it('has the checkpoint on disk once deactivation finishes', async () => {
+      const module = liveExtensionModule();
+      const command = await checkpointWhileStoreHolds('lifecycle-checkpoint-on-disk');
+
+      await deactivateThenRelease(module, command);
+
+      // Read right away, with no `idle()`: what deactivation waited for is all a closing window gets.
+      const texts = versionTextsOnDisk(command.path);
+      assert.ok(texts.includes(CHECKPOINT_TEXT), `no version holds the checkpoint text: ${JSON.stringify(texts)}`);
+    });
+
+    it('does not finish deactivation while the safety version of a confirmed restore is still being written', async () => {
+      const module = liveExtensionModule();
+      const command = await restoreWhileStoreHolds('lifecycle-restore-pending');
+
+      const settledEarly = await deactivateSettlesWhileHeld(module, command);
+
+      assert.equal(settledEarly, false, 'deactivate finished while the safety version was still on its way to disk');
+    });
+
+    it('has the safety version of a confirmed restore on disk once deactivation finishes', async () => {
+      const module = liveExtensionModule();
+      const command = await restoreWhileStoreHolds('lifecycle-restore-on-disk');
+
+      await deactivateThenRelease(module, command);
+
+      // Only the safety version holds the text the file had before Restore.
+      const texts = versionTextsOnDisk(command.path);
+      assert.ok(texts.includes(CURRENT_TEXT), `no version holds the text from before the restore: ${JSON.stringify(texts)}`);
+    });
+
+    it('finishes deactivation quickly while the checkpoint note is still unanswered', async () => {
+      const module = liveExtensionModule();
+      let answer: (note: string | undefined) => void = () => undefined;
+      const pending = new Promise<string | undefined>((resolve) => {
+        answer = resolve;
+      });
+      let asked = 0;
+      cleanup.ui(hooks, 'input', () => {
+        asked += 1;
+        return pending;
+      });
+      let settled: boolean;
+      let command: RunningCommand | undefined;
+      try {
+        command = await startCheckpoint('lifecycle-checkpoint-unanswered');
+        await waitFor(() => asked > 0, 'Save Checkpoint to ask for the note', 4000);
+        settled = await settlesWithin(startDeactivate(module), PROMPT_LIMIT_MS);
+      } finally {
+        answer(undefined);
+        await command?.running;
+      }
+
+      assert.ok(settled, `deactivate waited for the unanswered note for more than ${PROMPT_LIMIT_MS} ms`);
+    });
+
+    it('finishes deactivation quickly while the restore question is still unanswered', async () => {
+      const module = liveExtensionModule();
+      let answer: (confirmed: boolean) => void = () => undefined;
+      const pending = new Promise<boolean>((resolve) => {
+        answer = resolve;
+      });
+      let asked = 0;
+      cleanup.ui(hooks, 'confirm', () => {
+        asked += 1;
+        return pending;
+      });
+      let settled: boolean;
+      let command: RunningCommand | undefined;
+      try {
+        command = await startRestore('lifecycle-restore-unanswered');
+        await waitFor(() => asked > 0, 'Restore to ask its question', 4000);
+        settled = await settlesWithin(startDeactivate(module), PROMPT_LIMIT_MS);
+      } finally {
+        answer(false);
+        await command?.running;
+      }
+
+      assert.ok(settled, `deactivate waited for the unanswered question for more than ${PROMPT_LIMIT_MS} ms`);
+    });
   });
 });

@@ -1,7 +1,8 @@
-// The encoding of a version's bytes: a byte order mark decides, else valid UTF-8, else unknown. Decoding drops the
-// mark, encoding writes it, and the two give back the same text and the same encoding.
+// The encoding of a version's bytes: a byte order mark decides when the body after it decodes losslessly, else valid
+// UTF-8, else unknown. Decoding drops the mark, encoding writes it, and the two give back the same text and the same
+// encoding. displayText shows any bytes, lossless or not, for reading only.
 import * as assert from 'node:assert/strict';
-import { decodeText, detectEncoding, encodeText, encodingLabel, type TextEncoding } from '../../../src/core/rules/encoding';
+import { decodeText, detectEncoding, displayText, encodeText, encodingLabel, type TextEncoding } from '../../../src/core/rules/encoding';
 
 /** Text with a Latin letter, a symbol from the BMP, a character outside it (a surrogate pair) and a CRLF. */
 const TEXT = 'héllo ✓ 𝄞\r\n';
@@ -129,6 +130,76 @@ describe('detectEncoding', () => {
   });
 });
 
+// HK-02: a mark names the encoding only when the body after it decodes losslessly with a fatal decoder. Anything else
+// is unknown, so restore never turns a bad byte into U+FFFD and writes that back.
+describe('detectEncoding: a mark counts only when the body after it decodes losslessly', () => {
+  // The odd-length cases with text before the last byte are under decodeText, where they replaced the old U+FFFD tests.
+  it('HK-02: gives undefined for a UTF-16LE mark followed by a single byte', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, [0x41])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16BE mark followed by a single byte', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, [0x41])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16LE body with a high surrogate followed by a plain character', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, utf16le('a'), [0x00, 0xd8], utf16le('b'))), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16LE body that ends with a high surrogate', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, utf16le('ab'), [0x3d, 0xd8])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16LE body with a low surrogate that no high one comes before', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, utf16le('a'), [0x1e, 0xdd], utf16le('b'))), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16BE body with a high surrogate followed by a plain character', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, utf16be('a'), [0xd8, 0x00], utf16be('b'))), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16BE body that ends with a high surrogate', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, utf16be('ab'), [0xd8, 0x3d])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-16BE body with a low surrogate that no high one comes before', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, utf16be('a'), [0xdd, 0x1e], utf16be('b'))), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-8 mark followed by a Latin-1 byte that is not valid UTF-8', () => {
+    assert.equal(detectEncoding(bytes(UTF8_BOM, utf8('caf'), [0xe9, 0x0a])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-8 mark followed by UTF-8 cut off in the middle of a character', () => {
+    assert.equal(detectEncoding(bytes(UTF8_BOM, utf8('ok '), [0xe2, 0x9c])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-8 mark followed by an overlong UTF-8 form', () => {
+    assert.equal(detectEncoding(bytes(UTF8_BOM, [0xc0, 0xaf])), undefined);
+  });
+
+  it('HK-02: gives undefined for a UTF-8 mark followed by an encoded surrogate', () => {
+    assert.equal(detectEncoding(bytes(UTF8_BOM, [0x61, 0xed, 0xa0, 0x80])), undefined);
+  });
+
+  it('HK-02: still reads UTF-16LE when the body ends with a whole surrogate pair', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, utf16le('a 𝄞'))), 'utf16le');
+  });
+
+  it('HK-02: still reads UTF-16BE when the body ends with a whole surrogate pair', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, utf16be('a 𝄞'))), 'utf16be');
+  });
+
+  it('HK-02: still reads UTF-8 with a mark when the body is valid UTF-8 with an astral character', () => {
+    assert.equal(detectEncoding(bytes(UTF8_BOM, utf8('a 𝄞'))), 'utf8bom');
+  });
+
+  it('HK-02: checks only the bytes of a view, not a bad byte in the larger buffer after it', () => {
+    const whole = bytes(UTF16LE_BOM, utf16le('hi'), [0x21]);
+    assert.equal(detectEncoding(whole.subarray(0, whole.length - 1)), 'utf16le');
+  });
+});
+
 describe('decodeText', () => {
   it('decodes UTF-16LE with non-ASCII text and an astral character exactly, without the mark', () => {
     assert.equal(decodeText(bytes(UTF16LE_BOM, utf16le(TEXT)), 'utf16le'), TEXT);
@@ -160,17 +231,92 @@ describe('decodeText', () => {
     assert.equal(decodeText(bytes(UTF16BE_BOM), 'utf16be'), '');
   });
 
-  it('decodes a UTF-16LE body of odd length without throwing, with a replacement character for the last byte', () => {
-    assert.equal(decodeText(bytes(UTF16LE_BOM, utf16le('hi'), [0x21]), 'utf16le'), `hi${REPLACEMENT}`);
+  // HK-02: an odd-length UTF-16 body used to decode here with U+FFFD for its last byte. Such bytes are unknown now
+  // (see the HK-02 detectEncoding tests), so decodeText never gets them: restore copies them as they are.
+  it('HK-02: calls a UTF-16LE snapshot with a body of odd length unknown, so restore never decodes it', () => {
+    assert.equal(detectEncoding(bytes(UTF16LE_BOM, utf16le('hi'), [0x21])), undefined);
   });
 
-  it('decodes a UTF-16BE body of odd length without throwing, with a replacement character for the last byte', () => {
-    assert.equal(decodeText(bytes(UTF16BE_BOM, utf16be('hi'), [0x00]), 'utf16be'), `hi${REPLACEMENT}`);
+  it('HK-02: calls a UTF-16BE snapshot with a body of odd length unknown, so restore never decodes it', () => {
+    assert.equal(detectEncoding(bytes(UTF16BE_BOM, utf16be('hi'), [0x00])), undefined);
   });
 
   it('decodes a view that starts partway into a larger buffer from its own first byte', () => {
     const whole = bytes(utf8('junk'), UTF16LE_BOM, utf16le(TEXT));
     assert.equal(decodeText(whole.subarray(4), 'utf16le'), TEXT);
+  });
+});
+
+// HK-02: what a history document shows. Lossless bytes show their exact text. Bytes that start with a UTF-16 mark but
+// are not lossless still show in the marked byte order, U+FFFD for the bad bytes, so a diff reads. Any other unknown
+// bytes show as UTF-8 with replacement characters.
+describe('displayText', () => {
+  it('HK-02: shows UTF-16LE with a mark as its exact text, without the mark', () => {
+    assert.equal(displayText(bytes(UTF16LE_BOM, utf16le(TEXT))), TEXT);
+  });
+
+  it('HK-02: shows UTF-16BE with a mark as its exact text, without the mark', () => {
+    assert.equal(displayText(bytes(UTF16BE_BOM, utf16be(TEXT))), TEXT);
+  });
+
+  it('HK-02: shows UTF-8 with a mark as its exact text, without the mark', () => {
+    assert.equal(displayText(bytes(UTF8_BOM, utf8(TEXT))), TEXT);
+  });
+
+  it('HK-02: shows plain UTF-8 as its exact text', () => {
+    assert.equal(displayText(bytes(utf8(TEXT))), TEXT);
+  });
+
+  it('HK-02: shows an empty file as an empty string', () => {
+    assert.equal(displayText(new Uint8Array(0)), '');
+  });
+
+  it('HK-02: shows a file that holds only a UTF-16LE mark as an empty string', () => {
+    assert.equal(displayText(bytes(UTF16LE_BOM)), '');
+  });
+
+  it('HK-02: shows a UTF-16LE body of odd length in little-endian order with U+FFFD for the last byte', () => {
+    assert.equal(displayText(bytes(UTF16LE_BOM, utf16le('hi'), [0x21])), `hi${REPLACEMENT}`);
+  });
+
+  it('HK-02: shows a UTF-16BE body of odd length in big-endian order with U+FFFD for the last byte', () => {
+    assert.equal(displayText(bytes(UTF16BE_BOM, utf16be('hi'), [0x00])), `hi${REPLACEMENT}`);
+  });
+
+  it('HK-02: shows a UTF-16LE mark followed by a single byte as one U+FFFD', () => {
+    assert.equal(displayText(bytes(UTF16LE_BOM, [0x41])), REPLACEMENT);
+  });
+
+  it('HK-02: shows a UTF-16LE body with an unpaired high surrogate in little-endian order with U+FFFD in its place', () => {
+    assert.equal(displayText(bytes(UTF16LE_BOM, utf16le('a'), [0x00, 0xd8], utf16le('b'))), `a${REPLACEMENT}b`);
+  });
+
+  it('HK-02: shows a UTF-16BE body with an unpaired high surrogate in big-endian order with U+FFFD in its place', () => {
+    assert.equal(displayText(bytes(UTF16BE_BOM, utf16be('a'), [0xd8, 0x00], utf16be('b'))), `a${REPLACEMENT}b`);
+  });
+
+  it('HK-02: shows a UTF-16BE body with a lone low surrogate in big-endian order with U+FFFD in its place', () => {
+    assert.equal(displayText(bytes(UTF16BE_BOM, utf16be('a'), [0xdd, 0x1e], utf16be('b'))), `a${REPLACEMENT}b`);
+  });
+
+  it('HK-02: shows Latin-1 bytes without a mark as UTF-8 with U+FFFD for the bad byte', () => {
+    assert.equal(displayText(bytes([0x63, 0x61, 0x66, 0xe9, 0x0a])), `caf${REPLACEMENT}\n`);
+  });
+
+  it('HK-02: shows ASCII text without a mark that holds a NUL byte as UTF-8, NUL and all', () => {
+    assert.equal(displayText(bytes(utf8('a'), [0x00], utf8('b\n'))), 'a\u0000b\n');
+  });
+
+  // Whether the UTF-8 mark itself shows as U+FEFF is left open: only the body is pinned.
+  it('HK-02: shows a UTF-8 mark followed by invalid UTF-8 as UTF-8 with U+FFFD for the bad byte', () => {
+    const shown = displayText(bytes(UTF8_BOM, utf8('caf'), [0xe9, 0x0a]));
+    const body = shown.startsWith(String.fromCharCode(0xfeff)) ? shown.slice(1) : shown;
+    assert.equal(body, `caf${REPLACEMENT}\n`);
+  });
+
+  it('HK-02: shows the bytes of a view that starts partway into a larger buffer from its own first byte', () => {
+    const whole = bytes(utf8('junk'), UTF16LE_BOM, utf16le('hi'), [0x21]);
+    assert.equal(displayText(whole.subarray(4)), `hi${REPLACEMENT}`);
   });
 });
 

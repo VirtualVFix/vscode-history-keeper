@@ -3,8 +3,11 @@
 // next to it, so one fake can crash on attempt 1 and pass on attempt 2. A hanging attempt starts a child and a
 // grandchild in its own process group, the way VS Code starts its helpers, and records every PID so a test can
 // check the script killed them all. An attempt can also leave a process behind that holds the script's pipes
-// after the fake exits, and each later attempt notes which earlier PIDs still ran when it started. Shared by
-// ciIntegration.test.ts and workflows.test.ts; not a test file.
+// after the fake exits, and each later attempt notes which earlier PIDs still ran when it started. Every process the
+// fake starts, the leftover and the `sh` helpers included, watches a guard PID (by default the process that installed
+// the fake, the mocha run) and exits on its own once the guard is gone, with a 10 minute limit in case the PID is
+// reused. So a run that is killed leaves nothing behind, and the script under test still has to kill the trees itself
+// while the guard is alive. Shared by ciIntegration.test.ts and workflows.test.ts; not a test file.
 import * as assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -60,18 +63,20 @@ export interface FakeAttempt {
   signal?: 'SIGTERM' | 'SIGKILL';
   /**
    * Starts a child, which starts a grandchild in its own process group, then hangs. All three ignore SIGTERM and
-   * SIGINT, so only SIGKILL ends them.
+   * SIGINT, so only SIGKILL ends them, or the end of the guard process.
    */
   hang?: boolean;
   /**
    * With `hang`, also starts this many `sh` processes, each in its own process group, that ignore SIGTERM and
-   * SIGINT and run until killed. A kill of the whole tree then has more processes to signal after the fake itself.
+   * SIGINT and run until killed or until the guard process is gone. A kill of the whole tree then has more
+   * processes to signal after the fake itself.
    */
   helpers?: number;
   /**
-   * Starts a process that inherits the fake's stdout and stderr, ignores SIGTERM and SIGINT and lives 60 s, then
-   * goes on as planned and exits without waiting for it: a helper that outlives the test command and holds the
-   * script's pipes. `same-group` keeps it in the fake's process group, `own-group` gives it its own.
+   * Starts a process that inherits the fake's stdout and stderr, ignores SIGTERM and SIGINT and lives 60 s, or until
+   * the guard process is gone, then goes on as planned and exits without waiting for it: a helper that outlives the
+   * test command and holds the script's pipes. `same-group` keeps it in the fake's process group, `own-group` gives
+   * it its own.
    */
   leftover?: 'same-group' | 'own-group';
 }
@@ -113,8 +118,39 @@ export interface FakeIntegration {
   sightings(): FakeSighting[];
 }
 
+/** Where a Node source gets the guard watcher. */
+const GUARD_MARKER = '// GUARD_WATCH';
+
+/** The placeholder for the guard PID in every source and in the helpers' shell command. */
+const GUARD_PID_MARKER = '__GUARD_PID__';
+
+/** How many seconds a process lives at most, in case the guard's PID is reused by another process. */
+const HARD_LIMIT_SECONDS = 600;
+
+// The timers are unref'd so they never keep a process alive that would end anyway. ESRCH means the guard is gone;
+// EPERM means it exists but isn't ours, which still counts as alive.
+const GUARD_WATCH = String.raw`const GUARD_PID = ${GUARD_PID_MARKER};
+function guardAlive() {
+  try {
+    process.kill(GUARD_PID, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+setInterval(() => {
+  if (!guardAlive()) process.exit(0);
+}, 250).unref();
+setTimeout(() => process.exit(0), ${HARD_LIMIT_SECONDS * 1000}).unref();`;
+
+/** Puts the guard watcher and the guard PID into a Node source. */
+function withGuard(source: string, guardPid: number): string {
+  return source.replace(GUARD_MARKER, () => GUARD_WATCH).split(GUARD_PID_MARKER).join(String(guardPid));
+}
+
 // Plain CommonJS, run by the node that runs the tests.
 const FAKE_SOURCE = String.raw`'use strict';
+${GUARD_MARKER}
 const fs = require('fs');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
@@ -165,7 +201,9 @@ function run(spec) {
     spawn(process.execPath, [path.join(dir, 'fake-child.cjs'), String(attempt)], { stdio: 'inherit' });
     // The folder is the shell's $0, so it is on the command line a cleanup checks before a kill.
     for (let i = 0; i < (spec.helpers || 0); i++) {
-      const helper = spawn('/bin/sh', ['-c', 'trap "" TERM INT; while :; do sleep 1; done', dir], { stdio: 'inherit', detached: true });
+      // It leaves once the guard is gone or after the hard limit, like the Node processes.
+      const loop = 'trap "" TERM INT; n=0; while kill -0 ' + GUARD_PID + ' 2>/dev/null && [ $n -lt ${HARD_LIMIT_SECONDS} ]; do sleep 1; n=$((n+1)); done';
+      const helper = spawn('/bin/sh', ['-c', loop, dir], { stdio: 'inherit', detached: true });
       fs.appendFileSync(pidsFile, attempt + ' helper ' + helper.pid + '\n');
     }
     setInterval(() => {}, 1000);
@@ -194,6 +232,7 @@ function run(spec) {
 `;
 
 const CHILD_SOURCE = String.raw`'use strict';
+${GUARD_MARKER}
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -207,6 +246,7 @@ setInterval(() => {}, 1000);
 `;
 
 const GRANDCHILD_SOURCE = String.raw`'use strict';
+${GUARD_MARKER}
 const fs = require('fs');
 const path = require('path');
 process.on('SIGTERM', () => {});
@@ -217,18 +257,32 @@ setInterval(() => {}, 1000);
 
 // The fake records this one's PID itself, so the PID is on file before the fake exits.
 const LEFTOVER_SOURCE = String.raw`'use strict';
+${GUARD_MARKER}
 process.on('SIGTERM', () => {});
 process.on('SIGINT', () => {});
 setTimeout(() => process.exit(0), 60000);
 `;
 
-/** Writes a fake test command into `dir` that follows `plan`, one entry per attempt. A further attempt exits 99. */
-export function installFakeIntegration(dir: string, plan: readonly FakeAttempt[]): FakeIntegration {
+/** How a fake test command is installed. */
+export interface FakeInstallOptions {
+  /**
+   * The PID every process of the fake watches: they all exit on their own once it is gone. Defaults to the process
+   * that installs the fake.
+   */
+  guardPid?: number;
+}
+
+/**
+ * Writes a fake test command into `dir` that follows `plan`, one entry per attempt. A further attempt exits 99.
+ * Every process it starts ends by itself once the guard process is gone.
+ */
+export function installFakeIntegration(dir: string, plan: readonly FakeAttempt[], options: FakeInstallOptions = {}): FakeIntegration {
+  const guardPid = options.guardPid ?? process.pid;
   writeFileSync(path.join(dir, 'plan.json'), `${JSON.stringify(plan, null, 2)}\n`);
-  writeFileSync(path.join(dir, 'fake-integration.cjs'), FAKE_SOURCE);
-  writeFileSync(path.join(dir, 'fake-child.cjs'), CHILD_SOURCE);
-  writeFileSync(path.join(dir, 'fake-grandchild.cjs'), GRANDCHILD_SOURCE);
-  writeFileSync(path.join(dir, 'fake-leftover.cjs'), LEFTOVER_SOURCE);
+  writeFileSync(path.join(dir, 'fake-integration.cjs'), withGuard(FAKE_SOURCE, guardPid));
+  writeFileSync(path.join(dir, 'fake-child.cjs'), withGuard(CHILD_SOURCE, guardPid));
+  writeFileSync(path.join(dir, 'fake-grandchild.cjs'), withGuard(GRANDCHILD_SOURCE, guardPid));
+  writeFileSync(path.join(dir, 'fake-leftover.cjs'), withGuard(LEFTOVER_SOURCE, guardPid));
   return {
     dir,
     command: [process.execPath, path.join(dir, 'fake-integration.cjs')],

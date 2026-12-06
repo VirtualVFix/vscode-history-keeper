@@ -3,7 +3,7 @@
 // falls back to its default command never starts a real VS Code from a unit test.
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
@@ -692,6 +692,61 @@ describe('scripts/ci-integration.mjs', function () {
       assert.equal(recorded.length, 3, `the fake did not start its helpers in time: ${JSON.stringify(recorded)}`);
       const alive = await waitUntilGone(recorded.map((p) => p.pid));
       assert.deepEqual(alive, [], `still running after the script exited: ${JSON.stringify(recorded.filter((p) => alive.includes(p.pid)))}`);
+    });
+  });
+
+  // Where `ps` is denied, the cleanup above can't check a command line and kills nothing. Every process the fake
+  // starts must then end on its own once the process that guards it is gone, checked with kill(pid, 0) only.
+  describe('test hygiene: fake processes end on their own once their guard process is gone', function () {
+    this.timeout(20_000);
+
+    /** A stand-in parent: reads one JSON command line on stdin, starts it with no stdio, then stays alive. */
+    const PARENT_SOURCE = [
+      "'use strict';",
+      "const { spawn } = require('child_process');",
+      "let input = '';",
+      "process.stdin.on('data', (chunk) => {",
+      '  input += chunk;',
+      "  const end = input.indexOf('\\n');",
+      '  if (end < 0) return;',
+      '  const [command, ...args] = JSON.parse(input.slice(0, end));',
+      "  spawn(command, args, { stdio: 'ignore' });",
+      '  process.stdin.pause();',
+      '});',
+      'setInterval(() => {}, 1000);',
+      '',
+    ].join('\n');
+
+    it('test hygiene: once the guard process is SIGKILLed, the fake, its child, grandchild, helpers and leftover are all gone within 5 s', async () => {
+      const dir = makeTempDir();
+      const parentScript = path.join(dir, 'stand-in-parent.cjs');
+      writeFileSync(parentScript, PARENT_SOURCE);
+      const parent = spawn(process.execPath, [parentScript], { stdio: ['pipe', 'ignore', 'ignore'] });
+      const parentExit = new Promise<void>((resolve) => parent.on('exit', () => resolve()));
+      try {
+        assert.ok(parent.pid !== undefined, 'the stand-in parent did not start');
+        const fake = installFakeIntegration(dir, [{ hang: true, helpers: 2, leftover: 'own-group' }], { guardPid: parent.pid });
+        parent.stdin.write(`${JSON.stringify(fake.command)}\n`);
+        const deadline = Date.now() + 5000;
+        while (fake.pids().length < 6 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        const recorded = fake.pids();
+        assert.deepEqual(
+          recorded.map((p) => p.role).sort(),
+          ['child', 'fake', 'grandchild', 'helper', 'helper', 'leftover'],
+          `the fake did not start all its processes in time: ${JSON.stringify(recorded)}`,
+        );
+        parent.kill('SIGKILL');
+        // Reaped, so kill(pid, 0) on the guard fails: a zombie still counts as alive.
+        await parentExit;
+        const alive = await waitUntilGone(recorded.map((p) => p.pid), 5000);
+        assert.deepEqual(alive, [], `still running 5 s after the guard was gone: ${JSON.stringify(recorded.filter((p) => alive.includes(p.pid)))}`);
+      } finally {
+        if (parent.exitCode === null && parent.signalCode === null) {
+          parent.kill('SIGKILL');
+        }
+      }
     });
   });
 
