@@ -232,12 +232,56 @@ describe('release guide (docs/release-history-keeper.md)', () => {
       const found = sentences(region(/\bCI\b/)).filter((s) => /\bV-01\b/.test(s) && /\brevers\w*/i.test(s));
       assert.ok(found.length > 0, 'the CI section must say this reverses part of V-01');
     });
+  });
 
-    it('HK-27: says each run covers the multi-root, single-folder and empty-window setups', () => {
+  describe('HK-24 (63a7ee6): the untrusted test setup', () => {
+    it('HK-24 (63a7ee6): says each run covers the multi-root, single-folder, empty-window and untrusted (Restricted Mode) setups', () => {
       const text = proseOnly(region(/\bCI\b/));
       assert.match(text, /\bmulti-root\b/i, 'the CI section must name the multi-root setup');
       assert.match(text, /\bsingle[- ]folder\b/i, 'the CI section must name the single-folder setup');
       assert.match(text, /\b(empty[- ]window|no folder)\b/i, 'the CI section must name the empty-window setup');
+      assert.match(text, /\bRestricted Mode\b/, 'the CI section must name the untrusted setup, in Restricted Mode');
+      assert.match(text, /\b(untrusted|not trusted)\b/i, 'the CI section must say the Restricted Mode setup opens a workspace that is not trusted');
+    });
+
+    it('HK-24 (63a7ee6): says the restricted setup installs the packaged .vsix into a fresh extensions folder on every run', () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          /\b(Restricted Mode|untrusted|restricted setup)\b/i.test(block) &&
+          /\binstall\w*/i.test(block) &&
+          /\.vsix\b|\bpackag\w*/i.test(block) &&
+          /\b(fresh|new|own)\b[^.]*\bextensions folder\b/i.test(block) &&
+          /\b(every|each) run\b|\bper run\b/i.test(block),
+      );
+      assert.ok(found.length > 0, 'no paragraph of the CI section says the restricted setup installs the packaged .vsix into a fresh extensions folder on every run');
+    });
+
+    it("HK-24 (63a7ee6): says why a development extension isn't enough: VS Code doesn't apply the trust gate to one", () => {
+      const found = sentences(region(/\bCI\b/)).filter(
+        (s) => /\bdevelopment extension\b/i.test(s) && /\btrust\b/i.test(s) && /\b(skip\w*|bypass\w*|never|not)\b|n't\b/i.test(s),
+      );
+      assert.ok(found.length > 0, "the CI section must say VS Code doesn't gate a development extension on workspace trust");
+    });
+
+    it("HK-24 (63a7ee6): says the install goes through that VS Code version's own command line and a failed install fails the run", () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) => /\binstall\w*/i.test(block) && /\bcommand line\b|\bCLI\b/.test(block) && /\bfail\w*/i.test(block),
+      );
+      assert.ok(found.length > 0, "the CI section must say the .vsix is installed with that VS Code's command line, and that a failed install fails the run");
+    });
+
+    it('HK-24 (63a7ee6): says the restricted setup relies on a launch wrapper that drops --disable-workspace-trust, and that its first test fails if that stops working', () => {
+      const found = proseBlocks(region(/\bCI\b/)).filter(
+        (block) =>
+          block.includes('`--disable-workspace-trust`') &&
+          /\b(wrap\w*|launch\w*)\b/i.test(block) &&
+          /\bfirst test\b[^.]*\bfail\w*|\bfail\w*[^.]*\bfirst test\b/i.test(block),
+      );
+      assert.ok(
+        found.length > 0,
+        'no paragraph in the CI section says the test runner adds --disable-workspace-trust, that the config wraps the launch ' +
+          'so only the restricted window loses it, and that the first test of the restricted setup fails when that stops working',
+      );
     });
   });
 
@@ -369,6 +413,93 @@ describe('release guide (docs/release-history-keeper.md)', () => {
       ] as const) {
         assert.match(text, pattern, `the retry text must name ${what}`);
       }
+    });
+  });
+
+  describe('HK-27 (63a7ee6): lockfile version fields', () => {
+    const LOCKFILE = /package-lock\.json|\blockfile\b/i;
+
+    it("HK-27 (63a7ee6): says the release stops when the lockfile's version fields don't match the release version", () => {
+      const found = sentences(releaseDoc()).filter(
+        (s) =>
+          LOCKFILE.test(s) &&
+          /\bversion\b/i.test(s) &&
+          /\b(match\w*|equal\w*|same as)\b|\b(isn't|is not|aren't|are not|doesn't|does not|don't|do not)\b/i.test(s) &&
+          /\b(new|release|bumped) version\b|\$VERSION\b|<version>/i.test(s) &&
+          /\b(stop\w*|fail\w*|refus\w*)\b/i.test(s),
+      );
+      assert.ok(found.length > 0, 'no sentence says a lockfile version field that does not match the release version stops the release');
+    });
+
+    it('HK-27 (63a7ee6): names both lockfile fields the release checks, version and packages[""].version', () => {
+      const text = proseBlocks(releaseDoc())
+        .filter((block) => LOCKFILE.test(block))
+        .join('\n');
+      assert.match(text, /packages\[""\]\.version/, 'the doc does not name packages[""].version');
+      assert.match(text, /\b(top-level|both)\b[^.]*\bversion\b|`version`/i, 'the doc does not name the top-level version field');
+    });
+  });
+
+  describe('HK-30 (63a7ee6): one recorded .vsix', () => {
+    it('HK-30 (63a7ee6): says the build uploads exactly one .vsix, the one named after the new version', () => {
+      const found = sentences(releaseDoc()).filter((s) => /\b(exactly|only) one\b/i.test(s) && /\.vsix\b/.test(s));
+      assert.ok(found.length > 0, 'no sentence says the build keeps exactly one .vsix');
+      assert.ok(
+        found.some((s) => /vscode-history-keeper-<version>\.vsix|\bversion\w*\b/i.test(s)),
+        `the sentence does not say the .vsix is the versioned one: ${found.join(' | ')}`,
+      );
+    });
+
+    it('HK-30 (63a7ee6): says both the GitHub Release step and the Marketplace publish check the .vsix name and SHA-256 against release-asset.json', () => {
+      const found = proseBlocks(releaseDoc()).filter(
+        (block) => block.includes('release-asset.json') && /SHA-256/.test(block) && /\bname\b/i.test(block) && /\bGitHub Release\b/.test(block) && /\bMarketplace\b/.test(block),
+      );
+      assert.ok(found.length > 0, 'no paragraph says the GitHub Release step and the Marketplace publish both check name and SHA-256 against release-asset.json');
+    });
+
+    it('HK-30 (63a7ee6): says the publish job checks the .vsix against release-asset.json before it publishes', () => {
+      const publish = proseBlocks(releaseDoc()).filter((block) => /`publish`/.test(block) && /\bMarketplace\b/.test(block));
+      assert.ok(publish.length > 0, 'no paragraph describes the publish job');
+      assert.ok(
+        publish.some((block) => block.includes('release-asset.json') && /\b(check\w*|verif\w*)\b/i.test(block)),
+        `the publish job's description does not say it checks the .vsix against release-asset.json: ${publish.join(' | ')}`,
+      );
+    });
+
+    it('HK-30 (63a7ee6): names release-github.mjs verify as the check', () => {
+      assert.match(releaseDoc(), /release-github\.mjs verify\b/, 'the doc does not name `release-github.mjs verify`');
+    });
+
+    it('HK-30 (63a7ee6): says a second .vsix stops the release or the publish', () => {
+      const found = sentences(releaseDoc()).filter(
+        (s) =>
+          /\b(second|another|extra|more than one|two)\b[^.]*\.vsix\b|\.vsix\b[^.]*\b(second|another|extra|more than one)\b/i.test(s) && /\b(stop\w*|fail\w*|refus\w*)\b/i.test(s),
+      );
+      assert.ok(found.length > 0, 'no sentence says a second .vsix stops the run');
+    });
+  });
+
+  describe('HK-26 (63a7ee6): a failed download while checking an existing asset', () => {
+    const RETRY = /\b(retry|retrying|re-?run)\w*/i;
+    const DOWNLOAD_FAILED = /\bdownload\w*\b[^.]*\bfail\w*|\bfail\w*\b[^.]*\bdownload\w*/i;
+
+    it('HK-26 (63a7ee6): says a failed download of an existing asset never replaces it', () => {
+      const found = sentences(region(RETRY)).filter(
+        (s) => DOWNLOAD_FAILED.test(s) && /\b(never|not|doesn't|does not|won't|nothing)\b[^.]*\b(replac\w*|upload\w*|clobber\w*)/i.test(s),
+      );
+      assert.ok(found.length > 0, 'the retry text does not say a failed download leaves the asset in place');
+    });
+
+    it('HK-26 (63a7ee6): says the script retries the download before it stops', () => {
+      const found = sentences(region(RETRY)).filter(
+        (s) => /\bdownload\w*/i.test(s) && /\b(retr(y|ies|ied)|tries\b[^.]*\bagain|(three|3) (attempts|tries|times))\b/i.test(s),
+      );
+      assert.ok(found.length > 0, 'the retry text does not say the download is retried');
+    });
+
+    it('HK-26 (63a7ee6): says a re-run is the way on after the download kept failing', () => {
+      const found = sentences(region(RETRY)).filter((s) => DOWNLOAD_FAILED.test(s) && /\bre-?run\w*/i.test(s));
+      assert.ok(found.length > 0, 'the retry text does not say to re-run after a failed download');
     });
   });
 

@@ -6,24 +6,32 @@
 //   node scripts/release-github.mjs record <vsix> <json>
 //     Build job. Writes { "name", "sha256" } of the .vsix to <json>, so the release job can tell the file it
 //     publishes from the file that was built and tested.
+//   node scripts/release-github.mjs verify <version> [<record>]
+//     Release job and publish job, before they use the .vsix. <record> (default release-asset.json) must name
+//     <name>-<version>.vsix, with <name> from ./package.json and <version> as given. That must be the only .vsix in
+//     the working directory, and its SHA-256 must be the recorded one. Runs no git and no gh.
 //   node scripts/release-github.mjs check-tag <version>
-//     Release job, before the push. The .vsix here must match release-asset.json. When tag v<version> already
-//     exists (an earlier attempt pushed and then failed), it must be ours: right on top of the tested commit
-//     ($GITHUB_SHA), changing only package.json, package-lock.json and CHANGELOG.md, and holding exactly the
-//     bytes the build made. Then it appends tagged=true to $GITHUB_OUTPUT, so the push is skipped.
+//     Release job, before the push. Runs the same check as verify first. When tag v<version> already exists (an
+//     earlier attempt pushed and then failed), it must be ours: right on top of the tested commit ($GITHUB_SHA),
+//     changing only package.json, package-lock.json and CHANGELOG.md, and holding exactly the bytes the build
+//     made. Then it appends tagged=true to $GITHUB_OUTPUT, so the push is skipped.
 //   node scripts/release-github.mjs github-release <version>
-//     Release job, after the push. Makes sure GitHub Release v<version> holds the recorded .vsix and the notes
-//     of release-notes.md (an existing release with other notes gets them replaced; one trailing newline more or
-//     less doesn't count), then publishes it. Needs GH_TOKEN, release-notes.md and release-asset.json in the
-//     working directory.
+//     Release job, after the push. Runs the same check as verify before any gh call. Makes sure GitHub Release
+//     v<version> holds the recorded .vsix and the notes of release-notes.md (an existing release with other notes
+//     gets them replaced; one trailing newline more or less doesn't count), then publishes it. Needs GH_TOKEN,
+//     release-notes.md and release-asset.json in the working directory. A failed download of the listed asset is
+//     retried, then the run stops without replacing the asset or publishing: only a missing or unfinished asset or
+//     confirmed wrong bytes are replaced.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const RECORD_FILE = 'release-asset.json';
 const NOTES_FILE = 'release-notes.md';
+// A listed asset that won't download gets this many attempts, with pauses of 1 s, 2 s, ... between them.
+const DOWNLOAD_ATTEMPTS = 3;
 // The files the release commit changes, and the only ones a tag of ours may differ in.
 const RELEASE_FILES = ['package.json', 'package-lock.json', 'CHANGELOG.md'];
 
@@ -63,36 +71,82 @@ function run(program, args) {
 const git = (...args) => run('git', args).toString('utf8').trim();
 const gh = (...args) => run('gh', args).toString('utf8');
 
-/** Reads release-asset.json and checks the .vsix it names is here. */
-function readRecord() {
-  if (!existsSync(RECORD_FILE)) {
-    fail(`${RECORD_FILE} is missing.`);
+/** Reads the record file and checks its name and digest are well formed. */
+function readRecord(recordFile) {
+  if (!existsSync(recordFile)) {
+    fail(`${recordFile} is missing.`);
   }
   let record;
   try {
-    record = JSON.parse(readFileSync(RECORD_FILE, 'utf8'));
+    record = JSON.parse(readFileSync(recordFile, 'utf8'));
   } catch {
-    fail(`${RECORD_FILE} is not valid JSON.`);
+    fail(`${recordFile} is not valid JSON.`);
   }
   const { name, sha256 } = record ?? {};
   // A plain .vsix name that can't be read as a gh option: it goes to `gh release upload` and `download` as an argument.
   if (typeof name !== 'string' || !/^[\w.-]+\.vsix$/.test(name) || name.startsWith('-')) {
-    fail(`${RECORD_FILE} needs a "name" of letters, digits, "_", "." and "-" that ends in .vsix and doesn't start with "-".`);
+    fail(`${recordFile} needs a "name" of letters, digits, "_", "." and "-" that ends in .vsix and doesn't start with "-".`);
   }
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
-    fail(`${RECORD_FILE} needs a "sha256" of 64 lowercase hex digits.`);
-  }
-  if (!existsSync(name)) {
-    fail(`${name} named in ${RECORD_FILE} is not in the working directory.`);
+    fail(`${recordFile} needs a "sha256" of 64 lowercase hex digits.`);
   }
   return { name, sha256 };
 }
 
-/** Fails unless the local .vsix is the file the record describes. */
-function checkLocalAsset({ name, sha256 }) {
-  if (sha256Of(readFileSync(name)) !== sha256) {
-    fail(`${name} is not the .vsix recorded in ${RECORD_FILE}.`);
+/** The "name" of ./package.json. Only the name: in the publish job the version there is the tested commit's. */
+function packageName() {
+  if (!existsSync('package.json')) {
+    fail('package.json is missing.');
   }
+  let name;
+  try {
+    name = JSON.parse(readFileSync('package.json', 'utf8'))?.name;
+  } catch {
+    fail('package.json is not valid JSON.');
+  }
+  if (typeof name !== 'string' || name === '') {
+    fail('package.json has no "name".');
+  }
+  return name;
+}
+
+/** The names of the .vsix files in the working directory, sorted. */
+function localVsixFiles() {
+  return readdirSync('.', { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.vsix'))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/**
+ * Fails unless the record names <package name>-<version>.vsix, that is the only .vsix here and its SHA-256 is the
+ * recorded one. Without this, a wildcard upload or a stray file could put another package next to the tested one.
+ * Returns the record.
+ */
+function verifyVsix(version, recordFile) {
+  const entry = readRecord(recordFile);
+  const expected = `${packageName()}-${version}.vsix`;
+  if (entry.name !== expected) {
+    fail(`${recordFile} names ${entry.name}, but version ${version} has the .vsix ${expected}.`);
+  }
+  const files = localVsixFiles();
+  if (files.length !== 1 || files[0] !== entry.name) {
+    const found = files.length === 0 ? 'none' : files.join(', ');
+    fail(`Expected exactly one .vsix here, ${entry.name} (named in ${recordFile}). Found ${files.length}: ${found}.`);
+  }
+  if (sha256Of(readFileSync(entry.name)) !== entry.sha256) {
+    fail(`${entry.name} is not the .vsix recorded in ${recordFile}.`);
+  }
+  return entry;
+}
+
+/** The verify command: prints one line when the .vsix is the recorded one. */
+function verify(version, recordFile = RECORD_FILE) {
+  if (!version) {
+    fail('usage: verify <version> [<record>]');
+  }
+  const { name } = verifyVsix(version, recordFile);
+  console.log(`${name} is the .vsix recorded in ${recordFile}.`);
 }
 
 function record(vsix, jsonFile) {
@@ -152,7 +206,7 @@ function checkTag(version) {
   if (!version) {
     fail('usage: check-tag <version>');
   }
-  checkLocalAsset(readRecord());
+  verifyVsix(version, RECORD_FILE);
   const tag = `v${version}`;
   if (!tagExists(tag)) {
     return;
@@ -181,22 +235,52 @@ function viewRelease(tag) {
   }
 }
 
-/** Whether the asset on the release downloads to exactly the recorded bytes. */
-function assetMatches(tag, { name, sha256 }, release, dir) {
-  // A starter (an upload that never finished) is listed but can't be downloaded: that counts as wrong too.
-  if (!release.assets.some((asset) => asset.name === name)) {
+/** Pauses the whole script. The script is synchronous, so this blocks instead of awaiting a timer. */
+function sleep(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+/**
+ * Downloads the asset into `file`, making up to DOWNLOAD_ATTEMPTS attempts with growing pauses. A failed download can
+ * be a network error that says nothing about the asset, so after the last attempt the run stops instead of guessing:
+ * replacing a good published asset because GitHub was briefly unreachable would be the worse mistake. `outcome` tells
+ * what the stop leaves behind, since that depends on whether the run has uploaded yet. `advice` is an extra sentence
+ * for the way out when every re-run would stop here too.
+ */
+function downloadAsset(tag, name, file, { outcome, advice = '' }) {
+  let lastError;
+  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+    // A download that broke off can leave a partial file, and gh refuses to write over an existing one.
+    rmSync(file, { force: true });
+    try {
+      gh('release', 'download', tag, '--pattern', name, '--dir', path.dirname(file));
+      return;
+    } catch (error) {
+      if (!(error instanceof CommandFailure)) {
+        throw error;
+      }
+      lastError = error;
+      if (attempt < DOWNLOAD_ATTEMPTS) {
+        sleep(attempt * 1000);
+      }
+    }
+  }
+  fail(`Downloading ${name} from ${tag} failed ${DOWNLOAD_ATTEMPTS} times, so it can't be checked. ${outcome} Re-run the failed jobs.${advice} Last error: ${lastError.message}`);
+}
+
+/**
+ * Whether the asset on the release downloads to exactly the recorded bytes. Stops the run when it can't be downloaded,
+ * with `messages` ({ outcome, advice }, see downloadAsset) for the report.
+ */
+function assetMatches(tag, { name, sha256 }, release, dir, messages) {
+  const listed = release.assets.find((asset) => asset.name === name);
+  // GitHub reports `uploaded` for a finished asset and `starter` or `open` for an upload that never finished. Such an
+  // asset can't be downloaded and the upload replaces it. A missing state counts as uploaded.
+  if (listed === undefined || (listed.state !== undefined && listed.state !== 'uploaded')) {
     return false;
   }
   const file = path.join(dir, name);
-  rmSync(file, { force: true });
-  try {
-    gh('release', 'download', tag, '--pattern', name, '--dir', dir);
-  } catch (error) {
-    if (error instanceof CommandFailure) {
-      return false;
-    }
-    throw error;
-  }
+  downloadAsset(tag, name, file, messages);
   return existsSync(file) && sha256Of(readFileSync(file)) === sha256;
 }
 
@@ -204,13 +288,19 @@ function assetMatches(tag, { name, sha256 }, release, dir) {
 function ensureAsset(tag, entry, release) {
   const dir = mkdtempSync(path.join(process.env.RUNNER_TEMP || tmpdir(), 'release-asset-'));
   try {
-    if (assetMatches(tag, entry, release, dir)) {
+    const beforeUpload = {
+      outcome: `The asset on ${tag} was not replaced.`,
+      // A listed asset that can never be downloaded would stop every re-run here, so the way out is to remove it.
+      advice: ' If it keeps failing, delete the asset on the release page and re-run: the next run uploads it again.',
+    };
+    if (assetMatches(tag, entry, release, dir, beforeUpload)) {
       return;
     }
     // --clobber replaces a truncated or half-uploaded asset of the same name.
     gh('release', 'upload', tag, entry.name, '--clobber');
     // The release view from before the upload is stale, so the asset is taken as listed and the download decides.
-    if (!assetMatches(tag, entry, { assets: [{ name: entry.name }] }, dir)) {
+    const afterUpload = `The asset was uploaded, but the uploaded file couldn't be checked, so this run doesn't publish ${tag}.`;
+    if (!assetMatches(tag, entry, { assets: [{ name: entry.name }] }, dir, { outcome: afterUpload })) {
       fail(`${entry.name} on ${tag} is not the recorded .vsix after the upload.`);
     }
   } finally {
@@ -243,9 +333,8 @@ function githubRelease(version) {
   if (!version) {
     fail('usage: github-release <version>');
   }
-  const entry = readRecord();
   // Before anything on GitHub changes: an upload of a file other than the recorded one must never start.
-  checkLocalAsset(entry);
+  const entry = verifyVsix(version, RECORD_FILE);
   const tag = `v${version}`;
   let release = viewRelease(tag);
   if (release === null) {
@@ -266,12 +355,14 @@ function main(command, args) {
   switch (command) {
     case 'record':
       return record(...args);
+    case 'verify':
+      return verify(...args);
     case 'check-tag':
       return checkTag(args[0]);
     case 'github-release':
       return githubRelease(args[0]);
     default:
-      return fail(`unknown command "${command ?? ''}". Use record, check-tag or github-release.`);
+      return fail(`unknown command "${command ?? ''}". Use record, verify, check-tag or github-release.`);
   }
 }
 
