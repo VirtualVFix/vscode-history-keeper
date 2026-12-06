@@ -13,6 +13,12 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 - [Releases](https://github.com/VirtualVFix/vscode-history-keeper/releases)
 
+## More extensions
+| Extension | What it does |
+|-----------|--------------|
+| [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
+| [Bookmark Hub](https://github.com/VirtualVFix/vscode-bookmark-hub) | Bookmarks in your files, with every project's bookmarks in one side bar |
+
 ## Contents
 - [Install](#install)
 - [What it does](#what-it-does)
@@ -32,7 +38,6 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
 - [Keybindings](#keybindings)
 - [Output channel](#output-channel)
 - [For AI agents](#for-ai-agents)
-- [More extensions](#more-extensions)
 - [Limits](#limits)
 
 ## Install
@@ -410,12 +415,6 @@ https://github.com/VirtualVFix/vscode-history-keeper/blob/main/docs/agents-histo
 ```
 
 Agents that can't fetch web pages need the text itself: copy the guide's Scenarios, Rules and Checklist sections into the same file instead.
-
-## More extensions
-| Extension | What it does |
-|-----------|--------------|
-| [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
-| [Bookmark Hub](https://github.com/VirtualVFix/vscode-bookmark-hub) | Bookmarks in your files, with every project's bookmarks in one side bar |
 
 ## Limits
 - History Keeper copies files you save or that change on disk. Binary files edited in custom editors, like images, get no history, because it listens to saves of text files and notebooks.
