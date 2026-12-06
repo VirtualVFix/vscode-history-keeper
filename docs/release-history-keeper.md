@@ -4,6 +4,7 @@
 > [CHANGELOG.md](../CHANGELOG.md): the changes of each version, and the Unreleased section the release workflow reads
 > [ci.yml](../.github/workflows/ci.yml): checks every push to `main` and every pull request
 > [release.yml](../.github/workflows/release.yml): bumps the version and publishes a release
+> [ci-integration.mjs](../scripts/ci-integration.mjs): runs the integration tests with a time limit per attempt, and reruns once after a file watcher crash on 1.81.0
 > [release-changelog.mjs](../scripts/release-changelog.mjs): turns Unreleased into the new version and writes the release notes
 > [release-github.mjs](../scripts/release-github.mjs): records the `.vsix` digest, checks an earlier attempt's tag and makes the GitHub Release hold the recorded `.vsix` and the notes of `release-notes.md`
 
@@ -24,7 +25,13 @@ How History Keeper is checked, versioned and released. Two GitHub Actions workfl
 3. The identity check, see below
 4. `npm run package`, with the `.vsix` kept as the `vsix` artifact of the run
 
-`integration` runs `npm run test:integration` once on the newest VS Code (`stable`) and once on `1.81.0`, the oldest version History Keeper supports. Both runs must pass. One failing doesn't cancel the other, so each result shows. Each run covers all three test setups: the multi-root workspace, the single folder and the empty window with no folder.
+`integration` runs one job on the newest VS Code (`stable`) and one on `1.81.0`, the oldest version History Keeper supports. Each job runs `npm run test:integration`. Both integration jobs must pass. One failing doesn't cancel the other, so each result shows. Each run covers all three test setups: the multi-root workspace, the single folder and the empty window with no folder.
+
+The job starts the tests through `scripts/ci-integration.mjs`, which runs `npm run test:integration` for one VS Code version. Each attempt has a time limit of 15 minutes. Normal runs take 3 to 7 minutes. A run that hits the limit froze, so the script kills it with VS Code and all its helper processes, and the run fails. The job has a 40-minute timeout as a backstop, in case the script itself hangs.
+
+On `1.81.0` only, the script runs the tests once more when an attempt failed or froze and VS Code's own log shows that its file watcher process crashed. It reruns only once. VS Code 1.81's file watcher crashes now and then on GitHub's macOS runners, and the watcher tests then wait for events that never come. The `stable` run never reruns, because a failure there is a real one. A failure without the crash fails at once.
+
+A rerun shows as a warning on the run, in its summary, and the warning names the crash. The last line of the log says how many attempts ran and how each ended. A warning with a green result means the rerun passed, and nothing needs doing. Repeated warnings mean the 1.81 file watcher problem is getting worse, and they are worth a look.
 
 Every action in both workflows is pinned to a full commit SHA, with its version in a comment.
 
