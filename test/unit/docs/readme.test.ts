@@ -31,6 +31,7 @@ function readme(): string {
 /** The H2s of the README, in the order the curator's outline gives them. */
 const H2_ORDER: readonly string[] = [
   'Links',
+  'More extensions',
   'Contents',
   'Install',
   'What it does',
@@ -45,9 +46,11 @@ const H2_ORDER: readonly string[] = [
   'Keybindings',
   'Output channel',
   'For AI agents',
-  'More extensions',
   'Limits',
 ];
+
+/** The sections the Contents list leaves out: the ones above it and itself. */
+const NOT_IN_CONTENTS: readonly string[] = ['Links', 'More extensions', 'Contents'];
 
 /** The H3s under `## Storage`, in order. */
 const STORAGE_H3S: readonly string[] = ['Project mode', 'Folder mode', 'Files outside the workspace', 'File layout', 'Moving history'];
@@ -291,9 +294,16 @@ describe('README (README.md)', () => {
       assert.deepEqual(headingTexts(sectionText(readme(), 'Storage'), 3), STORAGE_H3S);
     });
 
-    it('puts ## Contents right after ## Links', () => {
+    it('puts ## More extensions right after ## Links', () => {
       const h2s = headingTexts(readme(), 2);
-      assert.equal(h2s[h2s.indexOf('Links') + 1], 'Contents');
+      assert.ok(h2s.includes('Links'), 'no ## Links');
+      assert.equal(h2s[h2s.indexOf('Links') + 1], 'More extensions');
+    });
+
+    it('puts ## Contents right after ## More extensions', () => {
+      const h2s = headingTexts(readme(), 2);
+      assert.ok(h2s.includes('More extensions'), 'no ## More extensions');
+      assert.equal(h2s[h2s.indexOf('More extensions') + 1], 'Contents');
     });
 
     it('has anchor links only inside ## Contents', () => {
@@ -337,16 +347,21 @@ describe('README (README.md)', () => {
         });
     }
 
-    /** The ## and ### headings outside code blocks, except Links and Contents. */
+    /** The ## and ### headings outside code blocks, except Links, More extensions and Contents. */
     function listedHeadings(): { level: number; text: string; slug: string }[] {
       const all = docHeadings(readme());
       const slugs = headingSlugs(all.map((h) => h.text));
       return all
         .map((h, i) => ({ level: h.level, text: h.text, slug: slugs[i] ?? '' }))
-        .filter((h) => (h.level === 2 || h.level === 3) && h.text !== 'Links' && h.text !== 'Contents');
+        .filter((h) => (h.level === 2 || h.level === 3) && !NOT_IN_CONTENTS.includes(h.text));
     }
 
-    it('lists every ## and ### heading except Links and Contents, in order, with ### nested two spaces', () => {
+    it('leaves More extensions out of the Contents list', () => {
+      const linked = contentsEntries().filter((e) => e.text === 'More extensions' || e.anchor === 'more-extensions');
+      assert.deepEqual(linked, []);
+    });
+
+    it('lists every ## and ### heading except Links, More extensions and Contents, in order, with ### nested two spaces', () => {
       assert.deepEqual(
         contentsEntries().map((e) => [e.depth, e.text]),
         listedHeadings().map((h) => [h.level - 2, h.text]),

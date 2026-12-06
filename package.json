@@ -367,7 +367,7 @@
         {
           "id": "historyKeeper",
           "title": "History Keeper",
-          "icon": "$(history)"
+          "icon": "images/activitybar.svg"
         }
       ]
     },

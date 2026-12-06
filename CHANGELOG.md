@@ -29,6 +29,7 @@ All notable changes to History Keeper are listed here, newest first.
 - Fixed a storage root with a folder named `project.json`: the folder is left alone and warned about once, and `project.json` files are never merged into one another.
 - Fixed changes made outside VS Code. A version is kept about 3 seconds after the last change, once no burst has started, so a burst that shows itself late no longer leaves versions. Edits 2 seconds apart both get a version.
 - Fixed the size limit being checked after the file was read. It is checked first, for saves and for changes made outside VS Code.
+- Changed the activity bar icon: it is drawn to fill its space, like other icons.
 
 ## 0.1.1
 - Changed the default of `historyKeeper.tree.location` to `historyKeeper`: the History view has its own activity bar icon and fills the side bar. Set it to `explorer` to put it back in the Explorer.
