@@ -558,6 +558,11 @@
           "default": "tracked",
           "markdownDescription": "Keep versions of changes made outside VS Code. A burst of many files at once, like a branch switch, is skipped."
         },
+        "historyKeeper.watchOutsideFiles": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges` and `exclude`."
+        },
         "historyKeeper.suggestIgnore": {
           "type": "boolean",
           "default": true,

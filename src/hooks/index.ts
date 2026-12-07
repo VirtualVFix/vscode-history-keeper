@@ -39,6 +39,13 @@ export interface HooksTestHooks {
   clearSelectedForCompare(): void;
   /** Replaces the History view's selection for Compare Selected from the palette; undefined puts the real one back. */
   overrideSelection(versions: readonly Version[] | undefined): void;
+  /**
+   * The outside files watched now: open in a tab or in the recent list, outside every workspace folder, and allowed by
+   * the rules. Empty while watching outside files is off.
+   */
+  watchedOutsideFiles(): readonly string[];
+  /** The recent list of outside files exactly as `workspaceState` holds it, or undefined when it holds none. */
+  storedOutsideFiles(): unknown;
 }
 
 /** What `activateHooks` returns: the shared activation, plus a way to wait for history that is being written. */
@@ -88,13 +95,20 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
   const expectedWrites = new ExpectedWrites();
   const compareSelection = new CompareSelectionState(store, recordingLog);
   const ignoreQuestion = new IgnoreQuestion({ store, ui, log: recordingLog, state: context.workspaceState, expectedWrites, track, inTest });
-  const saveHooks = new SaveHooks({ store, log: recordingLog, expectedWrites, track: trackPersistence });
+  // Made before the save hooks, which tell it about the versions they keep.
+  const diskCapture = new DiskCapture({ store, log: recordingLog, expectedWrites, state: context.workspaceState, track, trackPersistence });
+  const saveHooks = new SaveHooks({
+    store,
+    log: recordingLog,
+    expectedWrites,
+    noteOutsideVersion: (path) => diskCapture.noteOutsideVersion(path),
+    track: trackPersistence,
+  });
   // Test mode only: replaces the History view's selection for Compare Selected from the palette.
   let selectionOverride: readonly Version[] | undefined;
   const hooksSelection: VersionSelection = {
     selected: () => (inTest && selectionOverride !== undefined ? selectionOverride : selection.selected()),
   };
-  const diskCapture = new DiskCapture({ store, log: recordingLog, expectedWrites, track: trackPersistence });
   const storageSwitch = new StorageSwitch({
     store,
     ui,
@@ -152,6 +166,8 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     overrideSelection: (versions) => {
       selectionOverride = versions;
     },
+    watchedOutsideFiles: () => diskCapture.watchedOutsideFiles(),
+    storedOutsideFiles: () => diskCapture.storedOutsideFiles(),
   };
   return { testHooks, whenPersisted };
 }) satisfies ActivateHooks;

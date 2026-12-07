@@ -16,6 +16,7 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
   saveOriginal: 'saveOriginal',
   trackRenames: 'trackRenames',
   captureExternalChanges: 'captureExternalChanges',
+  watchOutsideFiles: 'watchOutsideFiles',
   suggestIgnore: 'suggestIgnore',
   dateLocale: 'dateLocale',
   treeLocation: 'tree.location',

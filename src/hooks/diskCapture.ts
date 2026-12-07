@@ -1,5 +1,5 @@
 // Changes on disk: files that another program wrote get a `disk` version, once they have been quiet for a second.
-import { RelativePattern, workspace, type Disposable, type FileStat, type FileSystemWatcher, type Uri } from 'vscode';
+import { RelativePattern, workspace, type Disposable, type FileStat, type FileSystemWatcher, type Memento, type Uri } from 'vscode';
 import * as nodePath from 'node:path';
 import type { HistoryStore, Log } from '../contracts';
 import { burstGroupOf, BurstDetectors, type BurstGroup, type ChangeTimes } from '../core/rules/burst';
@@ -13,6 +13,7 @@ import { errorText } from './errorText';
 import { isFileStat, readBytes, statPath } from './fsAccess';
 import { historyAllowed } from './historyAllowed';
 import { isOpenInTab } from './openTabs';
+import { OutsideWatch } from './outsideWatch';
 
 /** How long a file must stay unchanged before its change is captured. */
 const QUIET_MS = 1000;
@@ -28,15 +29,19 @@ export interface DiskCaptureDeps {
   readonly store: HistoryStore;
   readonly log: Log;
   readonly expectedWrites: ExpectedWrites;
-  /** Makes `idle()` wait for `work`. */
+  /** Holds the recent list of outside files. */
+  readonly state: Memento;
+  /** Makes `idle()` wait for `work`, and nothing else. */
   track<T>(work: Promise<T>): Promise<T>;
+  /** Makes `idle()` and shutdown wait for `work`: captures write history. */
+  trackPersistence<T>(work: Promise<T>): Promise<T>;
 }
 
-/** One watcher per workspace folder, and the quiet timer and burst detector behind them. */
+/** One watcher per workspace folder, one per folder of the watched outside files, and the quiet timer and burst detector behind them. */
 export class DiskCapture implements Disposable {
   /** The first wait: no change of the path for `QUIET_MS`. Then its bytes are read and held for the burst window. */
   private readonly quiet = new QuietTimer<string>(QUIET_MS, (path) => {
-    void this.deps.track(this.capture(path));
+    void this.deps.trackPersistence(this.capture(path));
   });
   /** When each path waiting for its quiet time changed last and when that was reported, for the burst check at capture time. */
   private readonly lastChange = new Map<string, WaitingChange>();
@@ -55,10 +60,39 @@ export class DiskCapture implements Disposable {
   private disposed = false;
   private watchers: FileSystemWatcher[] = [];
   private readonly foldersSubscription: Disposable;
+  /** The files outside the workspace folders that are watched. Their changes go through the same `onChange` as the folders'. */
+  private readonly outside: OutsideWatch;
+  /** Every watcher event, of the folders and of the outside files: shutdown waits for it, as a capture writes history. */
+  private readonly onWatcherEvent = (uri: Uri): void => {
+    void this.deps.trackPersistence(this.onChange(uri));
+  };
 
   constructor(private readonly deps: DiskCaptureDeps) {
     this.rebuildWatchers();
     this.foldersSubscription = workspace.onDidChangeWorkspaceFolders(() => this.rebuildWatchers());
+    this.outside = new OutsideWatch({
+      store: deps.store,
+      log: deps.log,
+      state: deps.state,
+      onChange: this.onWatcherEvent,
+      track: deps.track,
+      trackPersistence: deps.trackPersistence,
+    });
+  }
+
+  /** The outside files watched now, for tests. */
+  watchedOutsideFiles(): readonly string[] {
+    return this.outside.watchedFiles();
+  }
+
+  /** The recent list of outside files as `workspaceState` holds it, for tests. */
+  storedOutsideFiles(): unknown {
+    return this.outside.storedList();
+  }
+
+  /** A version of `path` was kept (by a save or by disk capture). An outside file is watched from then on. */
+  noteOutsideVersion(path: string): void {
+    this.outside.noteVersion(path);
   }
 
   /** Whether a change is waiting for its quiet time, or a capture holds bytes until its burst window closes. */
@@ -66,16 +100,13 @@ export class DiskCapture implements Disposable {
     return this.quiet.pending() > 0 || this.holding > 0;
   }
 
-  /** One watcher on every file of each folder. Files outside the folders are not watched. */
+  /** One watcher on every file of each folder. Files outside the folders are `outside`'s. */
   private rebuildWatchers(): void {
     this.disposeWatchers();
     for (const folder of workspace.workspaceFolders ?? []) {
       const watcher = workspace.createFileSystemWatcher(new RelativePattern(folder, '**/*'), false, false, true);
-      const onEvent = (uri: Uri): void => {
-        void this.deps.track(this.onChange(uri));
-      };
-      watcher.onDidCreate(onEvent);
-      watcher.onDidChange(onEvent);
+      watcher.onDidCreate(this.onWatcherEvent);
+      watcher.onDidChange(this.onWatcherEvent);
       this.watchers.push(watcher);
     }
   }
@@ -257,6 +288,7 @@ export class DiskCapture implements Disposable {
       const outcome = await store.saveVersion(path, { kind: 'disk', content, time });
       if (outcome.saved || outcome.reason === 'deferred') {
         this.logDecision(path, times, outcome.saved ? 'kept' : 'kept for the end of the window', deadline);
+        this.outside.noteVersion(path);
       }
     } catch (error) {
       this.deps.log.error(`Couldn't keep a version of the change on disk in ${path}: ${errorText(error)}`);
@@ -304,6 +336,7 @@ export class DiskCapture implements Disposable {
     this.endPauses(false);
     this.disposeWatchers();
     this.foldersSubscription.dispose();
+    this.outside.dispose();
   }
 }
 

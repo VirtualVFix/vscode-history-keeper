@@ -128,7 +128,7 @@ A file that no workspace folder contains gets history too, when `historyKeeper.e
 - Changing `storage.mode` doesn't move `_external`. Changing `storage.folder` does, through the question under Moving history.
 - Every window and every project shares one `_external` folder, so the History view never lists all of it. The Current File filter shows the active file's versions wherever they live, and the compare, restore and checkpoint commands work on the active file.
 - To turn this off, set `historyKeeper.enabled` to `workspace`. Then only files inside a workspace folder get history.
-- Files outside the workspace folders are not watched for changes on disk.
+- Changes made outside VS Code to these files are kept too, while the file is open in a tab or got a version in this window. See Changes made outside VS Code.
 
 ### File layout
 Inside a storage root, the layout mirrors the project: `<folder in the project>/<name>_<yyyyMMddHHmmss><ext>`. The time is local time, to the second. The file name splits into name and extension at the last dot, unless the dot starts the name:
@@ -244,8 +244,15 @@ Another program can change a file while you work: a coding agent, a formatter ru
 - A burst of more than 20 files within 3 seconds in one workspace folder, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk in <folder>: more than 20 files changed within 3 s.` once when it starts. Bursts are counted per workspace folder, so a build in one folder doesn't drop the changes made on disk in the others. A workspace folder inside another one counts with the outer folder. A burst shows itself at its 21st file, so that folder's files that changed in the 3 seconds before it are skipped with it. The 3 seconds are judged by when the files changed, as the disk says, and by when the notices arrived. A burst whose notices come late or all at once is still recognised, and so is one that unpacks files with old change times.
 - A file bigger than `maxFileSizeMB` is never read: its size is checked first.
 - A save, restore or rename that VS Code does itself doesn't count as a change on disk.
-- Files outside the workspace folders aren't watched.
 - The version of a change on disk can be held until the end of the file's time window. See `historyKeeper.mergeWindow` under Settings.
+
+Files outside the workspace folders are watched too, when `historyKeeper.watchOutsideFiles` is on (the default). A file is watched while it is open in a tab, or when it got a version in this window: you saved it, or a change on disk was kept.
+
+- The rules are the same as for the workspace's files: `captureExternalChanges` (`tracked` means the file has history or is open in a tab), `exclude`, `maxFileSizeMB` and `enabled`. Nothing outside is watched when `enabled` isn't `always`, or when `captureExternalChanges` is `off`.
+- The window remembers up to 100 such files across reloads, newest first, in its workspace state. A file that is gone drops off the list when the window opens or another file joins it.
+- There is one watcher per folder of these files, and it isn't recursive. Other files in those folders are ignored, and they don't count toward a burst.
+- All outside files share one burst group, `files outside the workspace folders`, with the same limit of 20 files within 3 seconds.
+- Each window watches its own files. Two windows that watch one outside file may both keep a change, and the second is usually skipped because the content equals the newest version.
 
 History Keeper also watches the storage roots. A version or a sidecar that a program writes there, like a checkpoint from an agent, shows in the History view within a moment, and with its note and kind. A name that doesn't match the version format is ignored.
 
@@ -300,6 +307,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.saveOriginal` | `true`, `false` | `true` | Before the first save of a file without history, keep the version that is on disk |
 | `historyKeeper.trackRenames` | `true`, `false` | `true` | Move a file's history when you rename or move the file or its folder in VS Code |
 | `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Keep versions of changes made outside VS Code. See Changes made outside VS Code |
+| `historyKeeper.watchOutsideFiles` | `true`, `false` | `true` | Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges` and `exclude`. See Changes made outside VS Code |
 | `historyKeeper.suggestIgnore` | `true`, `false` | `true` | Offer to keep `.history` out of git and search the first time a project gets one |
 | `historyKeeper.dateLocale` | Locale tag, like `en-GB` | `""` | Locale for dates. Empty uses VS Code's display language |
 | `historyKeeper.tree.location` | `historyKeeper`, `explorer` | `historyKeeper` | Where the History view shows: in its own container in the activity bar, or as a section of the Explorer |
@@ -423,6 +431,8 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Error | `Couldn't keep a version of the change on disk in <file>: <error>` | The same. Check that the storage folder can be written to |
 | Error | `Couldn't write the held version of <path>: <error>` | The version held for the end of the file's time window was not kept, so the last change of that window has no version. The file itself is fine. Check that the storage folder can be written to |
 | Error | `Couldn't end the version window of <path>: <error>` | Ending a file's time window failed, and a held version may be missing. Check that the storage folder can be written to |
+| Error | `Couldn't store the list of outside files: <error>` | The list of outside files that this window watches could not be saved. After a reload, a file that is not open may be missing from the watched files until it gets another version |
+| Error | `Couldn't update the watched outside files: <error>` | The watched outside files may be out of date. The next tab change or setting change tries again |
 | Error | `Couldn't move the history of <old path> to <new path>: <error>` | A rename left the history where it was. Run Relocate Project, or move the files by hand |
 | Error | `Couldn't change the storage: <error>` | The mode or folder change failed. Nothing was deleted. The move also stops when its progress can't be written down, before the next storage folder starts to move, so check that the storage folder can be written to. When a move stopped part way, the text ends with how many storage folders moved ("Moved: 2 of 5 roots."), and the next window asks "Finish moving the history?". Check the new folder, then change the setting again |
 | Error | `Couldn't look for the history folders of the projects: <error>` | The ignore question may not come |
@@ -469,6 +479,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - A version held for the end of a window never replaces a version of the same second that isn't a plain save: a checkpoint, an original, a safety version, a version with a note or an agent version. The held version is skipped, with a line in the Output channel at debug level.
 - Versions are named by the second, so with `mergeWindow` above 0 a window whose changes all fall in its first second gives one version: the version kept at the end of the window replaces the first, when that is a plain save. For the same reason, a checkpoint or a safety version made in the same second as a held version written just before it replaces that held version.
 - A crash or a kill of VS Code can lose up to one window of the latest state, because a held version is only in memory until the window ends. The file itself still has that state. Closing or reloading the window writes the held versions.
+- A window watches only its own outside files. Files outside the workspace folders are watched when they are open in a tab or got a version in this window, so a change made outside VS Code to one that you never opened or saved there gets no version.
 - Deleting a file outside the workspace folders, or under `files.watcherExclude`, doesn't mark its history as deleted in the History view until you run Refresh.
 - When one workspace folder sits inside another, versions of the inner folder's files that are kept in the outer project's storage don't show in the History view.
 - Nested workspace folders count as one group under the outer folder when bursts of changes on disk are counted: a burst in the inner folder skips the waiting changes of the outer one too, and the warning names the outer folder.

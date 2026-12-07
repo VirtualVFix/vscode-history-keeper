@@ -107,6 +107,8 @@ export interface Settings {
   readonly saveOriginal: boolean;
   readonly trackRenames: boolean;
   readonly captureExternalChanges: CaptureMode;
+  /** Watch files outside the workspace folders that are open or got a version in this window, for changes made outside VS Code. */
+  readonly watchOutsideFiles: boolean;
   readonly suggestIgnore: boolean;
   /** Empty uses VS Code's language. */
   readonly dateLocale: string;
@@ -128,6 +130,7 @@ export const DEFAULT_SETTINGS: Settings = {
   saveOriginal: true,
   trackRenames: true,
   captureExternalChanges: 'tracked',
+  watchOutsideFiles: true,
   suggestIgnore: true,
   dateLocale: '',
   treeLocation: 'historyKeeper',
