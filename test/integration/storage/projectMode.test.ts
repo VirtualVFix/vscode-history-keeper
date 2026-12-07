@@ -1,4 +1,4 @@
-// Saving in `project` mode: where versions land on disk and the rules saveVersion applies.
+// Saving in `project` mode with `storage.archive` off: where plain versions land on disk and the rules saveVersion applies.
 import * as assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -12,6 +12,7 @@ import {
   timestampOf,
   track,
   unique,
+  usePlainFiles,
   waitFor,
   wholeSecond,
   writeSource,
@@ -31,6 +32,8 @@ describe('storage: saving in project mode', () => {
 
   beforeEach(async () => {
     env = await setUpStorage();
+    // These tests read the plain layout on disk. Saving into monthly archives has its own suite (archives.test.ts).
+    await usePlainFiles();
     id = unique();
   });
   afterEach(cleanupStorage);

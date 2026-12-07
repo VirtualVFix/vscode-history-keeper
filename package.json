@@ -488,6 +488,19 @@
           "scope": "machine",
           "markdownDescription": "Folder for `folder` mode and for files outside the workspace. An absolute path, `~` allowed. Empty uses a folder in VS Code's storage for this extension."
         },
+        "historyKeeper.storage.archive": {
+          "type": "string",
+          "enum": [
+            "monthly",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Write new versions into one zip per storage folder and month, `history-YYYY-MM.zip`.",
+            "Write new versions as plain files. Versions already in zips are still shown."
+          ],
+          "default": "monthly",
+          "markdownDescription": "How new versions are stored. History in zips and in plain files is always read."
+        },
         "historyKeeper.exclude": {
           "type": "array",
           "items": {

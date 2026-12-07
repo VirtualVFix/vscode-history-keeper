@@ -58,6 +58,36 @@ describe('parseSettings', () => {
   });
 });
 
+describe('parseSettings: storage.archive', () => {
+  it('defaults to monthly', () => {
+    assert.equal(DEFAULT_SETTINGS.storageArchive, 'monthly');
+  });
+
+  it('reads monthly when storage.archive is not set', () => {
+    assert.equal(parse({}).storageArchive, 'monthly');
+  });
+
+  it('keeps monthly', () => {
+    assert.equal(parse({ 'storage.archive': 'monthly' }).storageArchive, 'monthly');
+  });
+
+  it('keeps off', () => {
+    assert.equal(parse({ 'storage.archive': 'off' }).storageArchive, 'off');
+  });
+
+  it('falls back to monthly for an unknown value', () => {
+    for (const value of ['Off', 'OFF', ' off', 'daily', 'none', '']) {
+      assert.equal(parse({ 'storage.archive': value }).storageArchive, 'monthly', JSON.stringify(value));
+    }
+  });
+
+  it('falls back to monthly for a value that is not a string', () => {
+    for (const value of [0, false, true, null, ['off'], { off: true }]) {
+      assert.equal(parse({ 'storage.archive': value }).storageArchive, 'monthly', JSON.stringify(value));
+    }
+  });
+});
+
 describe('parseSettings: mergeWindow', () => {
   it('defaults to 5 seconds', () => {
     assert.equal(DEFAULT_SETTINGS.mergeWindow, 5);

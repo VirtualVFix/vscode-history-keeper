@@ -7,8 +7,9 @@ import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
 import { STATE_KEYS } from '../constants';
-import { DEFAULT_STORAGE_SUBFOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
+import { DEFAULT_STORAGE_SUBFOLDER, PROJECT_HISTORY_FOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
 import { readSettings } from '../shared/settings';
+import { NodeArchiveFiles, nodeArchiveHost } from './archiveFiles';
 import { createVscodeFileSystem } from './vscodeFileSystem';
 
 /** How long watcher events collect before one change fires. */
@@ -47,7 +48,7 @@ export class VscodeHistoryStore implements HistoryStore {
 
   readonly onDidChange: Event<HistoryChange> = this.emitter.event;
 
-  constructor(context: ExtensionContext, log: Log) {
+  constructor(context: ExtensionContext, private readonly log: Log) {
     this.core = new HistoryCore({
       fs: this.fs,
       projects: currentProjects,
@@ -55,6 +56,13 @@ export class VscodeHistoryStore implements HistoryStore {
       home: homedir(),
       fallbackFolder: path.join(context.globalStorageUri.fsPath, DEFAULT_STORAGE_SUBFOLDER),
       log,
+      archive: {
+        files: new NodeArchiveFiles(),
+        host: nodeArchiveHost(),
+        // A project's own `.history` is a folder the repository can fill: until the workspace is trusted its archives are
+        // read, never repaired or written.
+        mayWriteArchives: (root) => workspace.isTrusted || !currentProjects().some((project) => root === path.join(project.root, PROJECT_HISTORY_FOLDER)),
+      },
       notify: (change) => this.emitter.fire(change),
       // A storage move that stops part way survives a reload in the workspace state.
       moveJournal: {
@@ -226,6 +234,23 @@ export class VscodeHistoryStore implements HistoryStore {
     const change = this.core.changeFor(uri.fsPath) ?? this.changeForRealPath(uri.fsPath);
     if (change !== undefined) {
       this.batcher.add(change);
+      return;
+    }
+    // A month's archive says what changed in it only when it is read, so the answer comes later.
+    void this.addArchiveChange(uri.fsPath);
+  }
+
+  /** Adds what changed in the archive at `changedPath`, if it is one, to the batch. A failed read is only logged. */
+  private async addArchiveChange(changedPath: string): Promise<void> {
+    try {
+      const change = await this.core.archiveChangeFor(changedPath);
+      const aliased = this.rootPathOf(changedPath);
+      const found = change ?? (aliased === undefined ? undefined : await this.core.archiveChangeFor(aliased));
+      if (found !== undefined && !this.disposed) {
+        this.batcher.add(found);
+      }
+    } catch (error) {
+      this.log.debug(`Couldn't read what changed in ${changedPath}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -234,9 +259,15 @@ export class VscodeHistoryStore implements HistoryStore {
    * link: a watcher may report the real path.
    */
   private changeForRealPath(changedPath: string): HistoryChange | undefined {
+    const mapped = this.rootPathOf(changedPath);
+    return mapped === undefined ? undefined : this.core.changeFor(mapped);
+  }
+
+  /** The path under the storage root's own path that `changedPath`, under the root's real path, stands for. */
+  private rootPathOf(changedPath: string): string | undefined {
     for (const { root, real } of this.aliases) {
       if (isInside(changedPath, real, path)) {
-        return this.core.changeFor(path.join(root, path.relative(real, changedPath)));
+        return path.join(root, path.relative(real, changedPath));
       }
     }
     return undefined;

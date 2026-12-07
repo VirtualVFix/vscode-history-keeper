@@ -19,6 +19,7 @@ import type { Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
 import { Cleanup, closeAllEditors, hooksFixture, projectPath, recordMessages, sleep, versionText, waitFor, type UiCall } from '../hooks/helpers';
 import { fixtureText, recordAsk, type AskCall } from '../hooks/scenario';
+import { versionFolderOf } from '../storage/archiveHelpers';
 import {
   addVersions,
   baseName,
@@ -35,6 +36,7 @@ import {
   tempFolder,
   TEST_LOCALE,
   uniqueName,
+  userSetting,
   versionTarget,
   writeToTempFolder,
   type ConfirmCall,
@@ -520,6 +522,8 @@ describe('restore commands', () => {
     // save takes the version being restored to a new folder too, so the second turn must read it from there. The store
     // writes in a temp folder for this test and the move goes to another one, so the window's own history never moves.
     it('HK-11 store side: restores the version from its new folder and keeps one safety version there when a real storage move runs between the answer and the safety save', async () => {
+      // A storage move refuses roots that hold archives in this version, so the versions here are plain files.
+      await userSetting(cleanup, 'storage.archive', 'off');
       await writeToTempFolder(cleanup, store, hooks, 'hk11-real-move-from');
       // Made before the file, so clean-up deletes it only after the file's history, which waits for the move.
       const destination = tempFolder(cleanup, 'hk11-real-move-to');
@@ -871,7 +875,8 @@ describe('restore commands', () => {
         assert.equal(safety.length, 1, 'no single beforeRestore version');
         const [kept] = safety;
         assert.ok(kept);
-        assert.equal(nodePath.dirname(kept.versionPath), store.locate(path).versionDir);
+        // The version folder the copy belongs to, through the month's archive or not.
+        assert.equal(versionFolderOf(kept.versionPath), store.locate(path).versionDir);
         assert.equal(await versionText(store, kept), CURRENT);
       });
     }

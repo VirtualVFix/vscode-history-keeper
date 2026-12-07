@@ -1,7 +1,8 @@
 // Renames in VS Code move a file's history to the new path, unless `trackRenames` is off.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
-import { Uri, workspace, WorkspaceEdit } from 'vscode';
+import { ConfigurationTarget, Uri, workspace, WorkspaceEdit } from 'vscode';
+import { CONFIG_SECTION } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import { Cleanup, closeAllEditors, hooksFixture, versionsOf, waitFor, type HooksFixture } from './helpers';
 import { hooksFile, settle } from './scenario';
@@ -42,6 +43,9 @@ describe('renames', () => {
 
   it('moves the history of a file renamed in VS Code to the new path', async () => {
     const { store, hooks } = fixture;
+    // History in archives doesn't move in this version: this test moves plain versions.
+    await cleanup.setting('storage.archive', 'off', ConfigurationTarget.Global);
+    await waitFor(() => workspace.getConfiguration(CONFIG_SECTION).get('storage.archive') === 'off', 'storage.archive off to reach this window', 5000);
     const { oldPath, newPath } = await renamePair(store, 'rename');
     const count = (await versionsOf(store, oldPath)).length;
 

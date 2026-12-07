@@ -1,4 +1,5 @@
-// `folder` mode: each project's versions live in `<storage folder>/<base>-<hash>`, which holds a `project.json`.
+// `folder` mode: each project's versions live in `<storage folder>/<base>-<hash>`, which holds a `project.json`. The
+// tests keep plain versions (`storage.archive` off) and read them on disk.
 import * as assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +15,7 @@ import {
   trackedAlphaHistoryFiles,
   unique,
   useFolderMode,
+  usePlainFiles,
   writeSource,
   type StorageEnv,
 } from './helpers';
@@ -25,6 +27,8 @@ describe('storage: folder mode', () => {
 
   beforeEach(async () => {
     env = await setUpStorage();
+    // These tests read the plain layout on disk.
+    await usePlainFiles();
     id = unique();
     folder = tempDir('folder-mode');
     await useFolderMode(env.store, folder);

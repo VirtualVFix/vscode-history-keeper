@@ -35,17 +35,26 @@ describe('e2e: restoring', function () {
     return { source, document: await openFile(source), rows };
   }
 
+  /** The text of a row's version, read through the store: a new version is in the month's archive. */
+  async function rowText(e: TreeEnv, row: VersionRow): Promise<string> {
+    return new TextDecoder().decode(await e.store.readVersion(row.node.version));
+  }
+
   /** The row of the version holding `text`. */
-  function rowWithText(rows: readonly VersionRow[], text: string): VersionRow {
-    const row = rows.find((candidate) => readFileSync(candidate.node.version.versionPath, 'utf8') === text);
-    assert.ok(row, `no row of a version holding ${JSON.stringify(text)}`);
-    return row;
+  async function rowWithText(e: TreeEnv, rows: readonly VersionRow[], text: string): Promise<VersionRow> {
+    for (const row of rows) {
+      if ((await rowText(e, row)) === text) {
+        return row;
+      }
+    }
+    assert.fail(`no row of a version holding ${JSON.stringify(text)}`);
   }
 
   /** Restores the version holding `text` from its row menu, answering Restore to the question. */
   async function restoreFromRow(e: TreeEnv, rows: readonly VersionRow[], text: string): Promise<void> {
+    const row = await rowWithText(e, rows, text);
     stubConfirm(cleanup, e.hooks, true);
-    await commands.executeCommand(COMMANDS.restore, rowWithText(rows, text).node);
+    await commands.executeCommand(COMMANDS.restore, row.node);
     await e.hooks.idle();
   }
 
@@ -74,7 +83,9 @@ describe('e2e: restoring', function () {
       );
       const safety = versionRows(after).filter((row) => row.node.version.kind === 'beforeRestore');
       assert.equal(safety.length, 1, 'expected one beforeRestore row');
-      assert.equal(readFileSync(safety[0]?.node.version.versionPath ?? '', 'utf8'), 'second save\n');
+      const [kept] = safety;
+      assert.ok(kept);
+      assert.equal(await rowText(env, kept), 'second save\n');
     });
 
     it('brings the text from before the restore back with one undo', async () => {
@@ -130,7 +141,8 @@ describe('e2e: restoring', function () {
 
   describe('renames', () => {
     it('shows every version of a file renamed in VS Code under its new name in Current File', async () => {
-      env = await setUpE2e({ trackRenames: true });
+      // History in archives doesn't move in this version: the file keeps plain versions.
+      env = await setUpE2e({ trackRenames: true, 'storage.archive': 'off' });
       const { source, rows } = await savedTwice(env, 'rename-from');
       const before = rows.map((row) => row.node.version.timestamp);
       const renamed = track(join(env.alpha.root, 'src', `hk-e2e-rename-to-${unique()}.ts`));

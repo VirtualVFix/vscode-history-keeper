@@ -1,6 +1,7 @@
 // End to end, "Saving a file creates a version in .history/ with the classic naming" and "Unchanged saves add no
-// versions. daysLimit (including 0), maxVersionsPerFile and maxFileSizeMB work": a user edits and saves in the editor,
-// and the test reads the version files on disk.
+// versions. daysLimit (including 0), maxVersionsPerFile and maxFileSizeMB work": a user edits and saves in the editor.
+// The classic layout test reads the version files on disk with `storage.archive` off; the others read through the store,
+// with new versions in the month's archive next to classic version files an earlier session left.
 import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -23,14 +24,25 @@ describe('e2e: saving', function () {
   /** alpha's `.history/src`, where the versions of `alpha/src/*` live in `project` mode. */
   const historySrc = (e: TreeEnv): string => join(e.alpha.root, PROJECT_HISTORY_FOLDER, 'src');
 
-  /** The text of each version file of `source`, oldest first. */
-  function versionTexts(e: TreeEnv, source: string): string[] {
-    return versionFilesIn(historySrc(e), source).map((file) => readFileSync(file.path, 'utf8'));
+  /** The text of each version of `source` the store lists, plain and archived, oldest first. */
+  async function versionTexts(e: TreeEnv, source: string): Promise<string[]> {
+    const versions = [...(await e.store.listVersions(source))].reverse();
+    const texts: string[] = [];
+    for (const version of versions) {
+      texts.push(new TextDecoder().decode(await e.store.readVersion(version)));
+    }
+    return texts;
+  }
+
+  /** The version paths of `source` the store lists, newest first. */
+  async function versionPathsOf(e: TreeEnv, source: string): Promise<string[]> {
+    return (await e.store.listVersions(source)).map((version) => version.versionPath);
   }
 
   describe('the classic layout', () => {
     it('keeps a save of src/<name>.test.ts as .history/src/<name>.test_<yyyyMMddHHmmss>.ts holding the saved text', async () => {
-      env = await setUpE2e();
+      // The classic layout is what `storage.archive: off` writes; the default puts new versions into a month's archive.
+      env = await setUpE2e({ 'storage.archive': 'off' });
       const source = freshFile(env.alpha.root, 'classic', '.test.ts', 'on disk\n');
       const before = localTimestamp(Math.floor(Date.now() / 1000) * 1000);
 
@@ -49,7 +61,7 @@ describe('e2e: saving', function () {
       env = await setUpE2e();
       const source = freshFile(env.alpha.root, 'unchanged', '.ts', 'on disk\n');
       await editAndSave(env.hooks, source, 'kept\n');
-      const before = versionFilesIn(historySrc(env), source).map((file) => file.path);
+      const before = await versionPathsOf(env, source);
       assert.ok(before.length > 0, 'setup: the first save kept no version');
       // A save a second later gets its own timestamp, so a kept version could not hide by replacing the first one.
       await sleep(1100);
@@ -61,10 +73,7 @@ describe('e2e: saving', function () {
       assert.ok(await document.save(), 'the save failed');
       await env.hooks.idle();
 
-      assert.deepEqual(
-        versionFilesIn(historySrc(env), source).map((file) => file.path),
-        before,
-      );
+      assert.deepEqual(await versionPathsOf(env, source), before);
     });
   });
 
@@ -79,7 +88,7 @@ describe('e2e: saving', function () {
 
       assert.equal(existsSync(old), false, 'the 40 day old version is still there');
       assert.equal(existsSync(young), true, 'the 10 day old version was dropped');
-      assert.deepEqual(versionTexts(env, source), ['10 days ago\n', 'saved today\n']);
+      assert.deepEqual(await versionTexts(env, source), ['10 days ago\n', 'saved today\n']);
     });
 
     it('keeps a version of any age on a save with daysLimit 0', async () => {
@@ -90,7 +99,7 @@ describe('e2e: saving', function () {
       await editAndSave(env.hooks, source, 'saved today\n');
 
       assert.equal(existsSync(ancient), true, 'the 800 day old version was dropped');
-      assert.deepEqual(versionTexts(env, source), ['800 days ago\n', 'saved today\n']);
+      assert.deepEqual(await versionTexts(env, source), ['800 days ago\n', 'saved today\n']);
     });
   });
 
@@ -105,7 +114,7 @@ describe('e2e: saving', function () {
 
       await editAndSave(env.hooks, source, 'saved now\n');
 
-      assert.deepEqual(versionTexts(env, source), ['2h ago\n', '1h ago\n', 'saved now\n']);
+      assert.deepEqual(await versionTexts(env, source), ['2h ago\n', '1h ago\n', 'saved now\n']);
     });
   });
 
@@ -120,8 +129,8 @@ describe('e2e: saving', function () {
       await editAndSave(env.hooks, small, 'small save\n');
 
       assert.equal(readFileSync(large, 'utf8'), `${'b'.repeat(8192)}\n`, 'setup: the save did not reach the disk');
-      assert.deepEqual(versionFilesIn(historySrc(env), large), []);
-      assert.ok(versionTexts(env, small).includes('small save\n'), 'the small file under the same limit got no version');
+      assert.deepEqual(await versionPathsOf(env, large), []);
+      assert.ok((await versionTexts(env, small)).includes('small save\n'), 'the small file under the same limit got no version');
     });
   });
 });

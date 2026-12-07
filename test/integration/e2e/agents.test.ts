@@ -105,22 +105,31 @@ describe('e2e: agent scenarios', function () {
       writeClassicVersion(historySrc(env), source, Date.now() - 3_600_000, 'written by the user\n');
       await showFile(env.tree, source);
 
-      const isAgentDiskRow = (row: VersionRow): boolean =>
-        row.node.version.kind === 'disk' && readFileSync(row.node.version.versionPath, 'utf8') === 'written by the agent\n';
+      // Read through the store: the disk version goes into the month's archive.
+      const { store, tree } = env;
+      const isAgentDiskRow = async (row: VersionRow): Promise<boolean> =>
+        row.node.version.kind === 'disk' && new TextDecoder().decode(await store.readVersion(row.node.version)) === 'written by the agent\n';
+      const someAgentDiskRow = async (): Promise<boolean> => {
+        for (const row of versionRows(await tree.rows())) {
+          if (await isAgentDiskRow(row)) {
+            return true;
+          }
+        }
+        return false;
+      };
 
       // A second write of the same bytes after a missed event adds no second version: it equals the newest one.
-      await writeUntilSeen(
-        'a disk version row holding the text the agent wrote',
-        () => writeByRename(source, 'written by the agent\n'),
-        async () => versionRows(await env?.tree.rows() ?? []).some(isAgentDiskRow),
-      );
+      await writeUntilSeen('a disk version row holding the text the agent wrote', () => writeByRename(source, 'written by the agent\n'), someAgentDiskRow);
 
       const rows = await env.tree.rows();
       assert.equal(versionRows(rows).filter((row) => row.node.version.kind === 'disk').length, 1, 'expected one disk version');
     });
   });
 
+  // The agent here reads version files with plain file tools, so these saves stay plain files (`storage.archive` off).
   describe('bringing back a deleted file', () => {
+    const PLAIN: Readonly<Record<string, unknown>> = { 'storage.archive': 'off' };
+
     /** A file saved twice in the editor, a second apart, then deleted on disk outside VS Code. Returns its newest version. */
     async function savedThenDeleted(e: TreeEnv): Promise<{ source: string; newest: string }> {
       const source = freshFile(e.alpha.root, 'agent-deleted', '.ts', 'on disk\n');
@@ -141,7 +150,7 @@ describe('e2e: agent scenarios', function () {
     }
 
     it("finds by the agent's scan of version names the same newest version the extension lists for a deleted file", async () => {
-      env = await setUpE2e();
+      env = await setUpE2e(PLAIN);
       const { source, newest } = await savedThenDeleted(env);
 
       const found = findDeletedSources(env.alpha.root).find((candidate) => candidate.sourcePath === source);
@@ -151,7 +160,7 @@ describe('e2e: agent scenarios', function () {
     });
 
     it('lists a file deleted outside VS Code as deleted, and as present again with the newest text after an agent recreates it', async () => {
-      env = await setUpE2e();
+      env = await setUpE2e(PLAIN);
       const { source, newest } = await savedThenDeleted(env);
       assert.equal(await listedAsDeleted(env, source), true, 'the store does not list the file as deleted');
 
@@ -162,7 +171,7 @@ describe('e2e: agent scenarios', function () {
     });
 
     it('drops the file the agent recreated from Deleted Files in the History view', async () => {
-      env = await setUpE2e();
+      env = await setUpE2e(PLAIN);
       const { source, newest } = await savedThenDeleted(env);
       await runFilter(env.tree, COMMANDS.filterDeletedFiles);
       const underDeleted = async (): Promise<boolean> => fileRows(await env?.tree.rows() ?? []).some((row) => row.node.sourcePath === source);

@@ -1,9 +1,22 @@
-// Files outside every workspace folder: their versions go to `_external` in the storage folder, in both modes.
+// Files outside every workspace folder: their versions go to `_external` in the storage folder, in both modes. The
+// layout tests keep plain versions (`storage.archive` off); listing and mapping back run on the default, the archives.
 import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_STORAGE_SUBFOLDER } from '../../../src/model';
-import { cleanupStorage, externalDir, savedVersion, setSetting, setUpStorage, tempDir, unique, useFolderMode, writeSource, type StorageEnv } from './helpers';
+import {
+  cleanupStorage,
+  externalDir,
+  savedVersion,
+  setSetting,
+  setUpStorage,
+  tempDir,
+  unique,
+  useFolderMode,
+  usePlainFiles,
+  writeSource,
+  type StorageEnv,
+} from './helpers';
 
 describe('storage: files outside the workspace', () => {
   let env: StorageEnv;
@@ -27,6 +40,7 @@ describe('storage: files outside the workspace', () => {
   });
 
   it('saves an outside file under _external/<absolute dir> in the global storage folder', async () => {
+    await usePlainFiles();
     const version = savedVersion(await env.store.saveVersion(notes, { kind: 'save' }));
     const expected = join(externalDir(env.store.target.folder, dirname(notes)), `${basename(notes, '.txt')}_${version.timestamp}.txt`);
     assert.equal(version.versionPath, expected);
@@ -42,6 +56,7 @@ describe('storage: files outside the workspace', () => {
   });
 
   it('saves an outside file under _external in a set storage.folder in project mode', async () => {
+    await usePlainFiles();
     const folder = tempDir('outside-project');
     await setSetting('storage.folder', folder);
     await env.store.applyStorageSettings(false);
@@ -53,6 +68,7 @@ describe('storage: files outside the workspace', () => {
   });
 
   it('saves an outside file under _external in a set storage.folder in folder mode', async () => {
+    await usePlainFiles();
     const folder = tempDir('outside-folder');
     await useFolderMode(env.store, folder);
     const version = savedVersion(await env.store.saveVersion(notes, { kind: 'save' }));
@@ -71,7 +87,7 @@ describe('storage: files outside the workspace', () => {
       versions.map((listed) => listed.versionPath),
       [version.versionPath],
     );
-    assert.ok(existsSync(version.versionPath), 'the listed version is not on disk');
+    assert.equal(new TextDecoder().decode(await env.store.readVersion(version)), readFileSync(notes, 'utf8'), 'the listed version does not read back');
   });
 
   it('maps an _external version path back to the outside file', async () => {
@@ -79,7 +95,6 @@ describe('storage: files outside the workspace', () => {
     await setSetting('storage.folder', folder);
     await env.store.applyStorageSettings(false);
     const version = savedVersion(await env.store.saveVersion(notes, { kind: 'save' }));
-    assert.ok(existsSync(version.versionPath), 'no version file on disk');
     const mapped = await env.store.versionAt(version.versionPath);
     assert.equal(mapped?.sourcePath, notes);
   });

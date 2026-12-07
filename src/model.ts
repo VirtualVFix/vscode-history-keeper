@@ -9,6 +9,9 @@ export type StorageMode = 'project' | 'folder';
 /** Which changes made outside VS Code get a version. */
 export type CaptureMode = 'off' | 'tracked' | 'all';
 
+/** Where new versions are written: into one zip per storage root and month, or as plain files. Both are always read. */
+export type ArchiveMode = 'monthly' | 'off';
+
 /** Where the History view shows. */
 export type TreeLocation = 'explorer' | 'historyKeeper';
 
@@ -57,7 +60,11 @@ export interface VersionMeta {
 export interface Version {
   /** Absolute path of the file this is a version of. */
   readonly sourcePath: string;
-  /** Absolute path of the copy: `<versionDir>/<name>_<timestamp><ext>`. */
+  /**
+   * Absolute path of the copy. A plain version: `<versionDir>/<name>_<timestamp><ext>`. An archived version: a path
+   * through its month's archive, `<storageRoot>/history-YYYY-MM.zip/<folder>/<name>_<timestamp><ext>`, the folder being
+   * the version folder relative to the storage root. The extension stays last either way.
+   */
   readonly versionPath: string;
   /** 14 digits, `yyyyMMddHHmmss` in local time, as in the file name. */
   readonly timestamp: string;
@@ -66,6 +73,8 @@ export interface Version {
   readonly kind: VersionKind;
   readonly note?: string;
   readonly source?: VersionSource;
+  /** The version's size in bytes, when known: always for an archived version (from its archive's directory). */
+  readonly size?: number;
 }
 
 /** A file that has history in a project. */
@@ -94,6 +103,7 @@ export interface Settings {
   readonly storageMode: StorageMode;
   /** As the user wrote it, `~` not expanded yet. Empty means the extension's own storage. */
   readonly storageFolder: string;
+  readonly storageArchive: ArchiveMode;
   readonly exclude: readonly string[];
   /** 0 keeps everything. */
   readonly daysLimit: number;
@@ -121,6 +131,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enabled: 'always',
   storageMode: 'project',
   storageFolder: '',
+  storageArchive: 'monthly',
   exclude: ['**/.history/**', '**/.vscode/**', '**/node_modules/**', '**/typings/**', '**/out/**', '**/Code/User/**', '**/.git/**'],
   daysLimit: 30,
   maxVersionsPerFile: 0,

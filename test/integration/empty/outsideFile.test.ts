@@ -55,6 +55,8 @@ describe('e2e without folders', function () {
   });
 
   it('keeps a save of a file opened by absolute path under <global storage>/history/_external/<absolute path>', async () => {
+    // The classic layout is what `storage.archive: off` writes; the default puts new versions into a month's archive.
+    await setUserSetting(cleanup, 'storage.archive', 'off');
     await editAndSave(env.hooks, source, 'saved without a folder\n');
 
     const versionDir = externalMirror(env.store.target.folder, dirname(source));
@@ -69,10 +71,12 @@ describe('e2e without folders', function () {
 
     const rows = versionRows(await waitForRows(env.tree, (candidate) => versionRows(candidate).length > 0, 'version rows of the outside file'));
     assert.ok(rows.every((row) => row.node.version.sourcePath === source), 'a row of another file is shown');
-    assert.ok(
-      rows.some((row) => readFileSync(row.node.version.versionPath, 'utf8') === 'saved without a folder\n'),
-      'no row of the save',
-    );
+    // Read through the store: the save is in the month's archive of `_external`.
+    const texts: string[] = [];
+    for (const row of rows) {
+      texts.push(new TextDecoder().decode(await env.store.readVersion(row.node.version)));
+    }
+    assert.ok(texts.includes('saved without a folder\n'), `no row of the save: ${JSON.stringify(texts)}`);
   });
 
   it('compares a clicked row of the outside file with the current file, the version on the left and the file on the right', async () => {

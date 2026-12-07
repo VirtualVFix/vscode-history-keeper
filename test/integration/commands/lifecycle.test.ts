@@ -15,6 +15,7 @@ import { COMMANDS, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import { Cleanup, closeAllEditors, hooksFixture, recordMessages, waitFor } from '../hooks/helpers';
+import { versionTextsOnDisk as textsOnDisk } from '../storage/archiveHelpers';
 import {
   addVersions,
   commandFile,
@@ -125,17 +126,12 @@ describe('deactivation', () => {
     return { path, gate };
   }
 
-  /** The texts of the version files of `path` on disk, read with Node, sidecars left out. */
-  function versionTextsOnDisk(path: string): string[] {
-    const { versionDir } = store.locate(path);
-    if (!fs.existsSync(versionDir)) {
-      return [];
-    }
-    const prefix = `${nodePath.parse(path).name}_`;
-    return fs
-      .readdirSync(versionDir)
-      .filter((name) => name.startsWith(prefix) && !name.endsWith('.meta.json'))
-      .map((name) => fs.readFileSync(nodePath.join(versionDir, name), 'utf8'));
+  /**
+   * The texts of the versions of `path` on disk, sidecars left out: plain version files and the entries of the month's
+   * archives, read with Node and the archive layer, not through the store.
+   */
+  function versionTextsOnDisk(path: string): Promise<string[]> {
+    return textsOnDisk(store, path);
   }
 
   it('does not finish deactivation while a version a save queued is still being written', async () => {
@@ -166,7 +162,8 @@ describe('deactivation', () => {
     await deactivating;
 
     // Read right away, with no `idle()`: what deactivation waited for is all a closing window gets.
-    assert.ok(versionTextsOnDisk(path).includes(SAVED_TEXT), `no version holds the saved text: ${JSON.stringify(versionTextsOnDisk(path))}`);
+    const texts = await versionTextsOnDisk(path);
+    assert.ok(texts.includes(SAVED_TEXT), `no version holds the saved text: ${JSON.stringify(texts)}`);
   });
 
   it('finishes deactivation within the shutdown budget when a queued version never gets written', async () => {
@@ -308,7 +305,7 @@ describe('deactivation', () => {
       await deactivateThenRelease(module, command);
 
       // Read right away, with no `idle()`: what deactivation waited for is all a closing window gets.
-      const texts = versionTextsOnDisk(command.path);
+      const texts = await versionTextsOnDisk(command.path);
       assert.ok(texts.includes(CHECKPOINT_TEXT), `no version holds the checkpoint text: ${JSON.stringify(texts)}`);
     });
 
@@ -328,7 +325,7 @@ describe('deactivation', () => {
       await deactivateThenRelease(module, command);
 
       // Only the safety version holds the text the file had before Restore.
-      const texts = versionTextsOnDisk(command.path);
+      const texts = await versionTextsOnDisk(command.path);
       assert.ok(texts.includes(CURRENT_TEXT), `no version holds the text from before the restore: ${JSON.stringify(texts)}`);
     });
 
@@ -350,7 +347,7 @@ describe('deactivation', () => {
       await deactivateThenRelease(module, command);
 
       // Read right away, with no `idle()`: what deactivation waited for is all a closing window gets.
-      const texts = versionTextsOnDisk(command.path);
+      const texts = await versionTextsOnDisk(command.path);
       const onDisk = fs.readFileSync(command.path, 'utf8');
       assert.ok(texts.includes(CURRENT_TEXT), `no version holds the text from before the restore: ${JSON.stringify(texts)}`);
       assert.equal(onDisk, OLDER_TEXT, 'the file does not hold the restored version');

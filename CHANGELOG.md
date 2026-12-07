@@ -10,6 +10,11 @@ All notable changes to History Keeper are listed here, newest first.
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
 ## Unreleased
+- Changed where new versions go: into one zip per storage folder and month, `history-YYYY-MM.zip`, instead of one file each. A very busy month continues in `history-YYYY-MM.2.zip`, then `.3.zip`. Versions that are plain files are still read, and the History view shows both.
+- Added `historyKeeper.storage.archive`, `monthly` by default. `off` writes new versions as plain files, and still shows the versions that are already in zips.
+- Changed workspaces you haven't trusted: new versions in the project's `.history` stay plain files, and archives there are never changed. A damaged zip is not repaired, and a delete of an archived version is refused, with a line in the Output channel.
+- Changed renames, and moving storage with Move and Relocate Project: history that is in zips stays where it is for now, and a line in the Output channel says so. A rename leaves the history of that file under its old name, and a storage move changes nothing.
+- Added Output channel warnings for zips that can't be read, listed, written, deleted from or compacted, for a folder that has the name of a month's zip, and for a path that is not directly in a storage folder.
 - Changed `historyKeeper.mergeWindow`, now `5` seconds by default. While a file keeps changing, History Keeper keeps its first version at once and then the state at the end of each window, at most one version per window. 10 changes in 5 seconds usually give 2 versions. It applies to saves and to changes on disk. Checkpoints, originals, safety versions before a restore, versions with a note and agent versions are always kept at once, and a held version is written before them. A held version never replaces one of those made in the same second: it is skipped. `0` keeps every change.
 - Changed the meaning of an explicit `historyKeeper.mergeWindow`: a value you set keeps its number, but a save within the window no longer replaces the newest version.
 - Changed closing or reloading a window: it writes the versions held for the end of a window, within the 4 second wait.
