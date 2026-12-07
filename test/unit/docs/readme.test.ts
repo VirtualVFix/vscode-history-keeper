@@ -19,6 +19,18 @@ import {
   withoutCodeBlocks,
   type DocTable,
 } from './docText';
+import {
+  ARCHIVE_NAME_PATTERN,
+  STALE_LOCK_SUFFIX,
+  compactBytesText,
+  compactRatioText,
+  damagedKeepText,
+  entryLimitText,
+  sizeLimitText,
+  staleLockText,
+  tempKeepText,
+  unreadableArchiveNames,
+} from './archiveDocText';
 import { scanLogMessages, type LogLevel } from './logMessages';
 
 const GUIDE_PATH = 'docs/agents-history-keeper.md';
@@ -52,8 +64,53 @@ const H2_ORDER: readonly string[] = [
 /** The sections the Contents list leaves out: the ones above it and itself. */
 const NOT_IN_CONTENTS: readonly string[] = ['Links', 'More extensions', 'Contents'];
 
-/** The H3s under `## Storage`, in order. */
+/** The H3s under `## Storage`, in order, apart from Monthly archives, whose place among them is free. */
 const STORAGE_H3S: readonly string[] = ['Project mode', 'Folder mode', 'Files outside the workspace', 'File layout', 'Moving history'];
+
+/** The H3 under `## Storage` on monthly zip archives. */
+const MONTHLY_ARCHIVES = 'Monthly archives';
+
+/** A key phrase: a pattern, or a text that must appear as written. */
+type Phrase = RegExp | string;
+
+/** True when `text` holds every phrase. */
+function hasPhrases(text: string, phrases: readonly Phrase[]): boolean {
+  return phrases.every((phrase) => (typeof phrase === 'string' ? text.includes(phrase) : phrase.test(text)));
+}
+
+/** The Limits bullets of 0.1.2, before archives, each of which must stay word for word. */
+const LIMITS_BEFORE_ARCHIVES: readonly string[] = [
+  'History Keeper copies files you save or that change on disk. Binary files edited in custom editors, like images, get no history, because it listens to saves of text files and notebooks.',
+  'VS Code\'s built-in local history (the Timeline view) is not read, changed or replaced.',
+  'The History view lists the open projects only. It never lists other projects\' history or the whole `_external` folder. Open that project to see its history.',
+  'Virtual workspaces are not supported, because the copies need files on disk. Remote windows (SSH, containers, WSL) are not supported either.',
+  'While a storage move is unfinished, including one that stopped part way and is waiting for a retry or a reload, a project\'s history shows from both places, and new versions go to the old place. `maxVersionsPerFile` can be exceeded until the move completes, because each place is counted on its own.',
+  'A second save in the same second replaces the first version, of any kind. A checkpoint is replaced too when a version is made in the same second.',
+  'A version held for the end of a window never replaces a version of the same second that isn\'t a plain save: a checkpoint, an original, a safety version, a version with a note or an agent version. The held version is skipped, with a line in the Output channel at debug level.',
+  'Versions are named by the second, so with `mergeWindow` above 0 a window whose changes all fall in its first second gives one version: the version kept at the end of the window replaces the first, when that is a plain save. For the same reason, a checkpoint or a safety version made in the same second as a held version written just before it replaces that held version.',
+  'A crash or a kill of VS Code can lose up to one window of the latest state, because a held version is only in memory until the window ends. The file itself still has that state. Closing or reloading the window writes the held versions.',
+  'A window watches only its own outside files. Files outside the workspace folders are watched when they are open in a tab or got a version in this window, so a change made outside VS Code to one that you never opened or saved there gets no version.',
+  'Deleting a file outside the workspace folders, or under `files.watcherExclude`, doesn\'t mark its history as deleted in the History view until you run Refresh.',
+  'When one workspace folder sits inside another, versions of the inner folder\'s files that are kept in the outer project\'s storage don\'t show in the History view.',
+  'Nested workspace folders count as one group under the outer folder when bursts of changes on disk are counted: a burst in the inner folder skips the waiting changes of the outer one too, and the warning names the outer folder.',
+  'On VS Code versions where the workspace watcher follows `files.watcherExclude` (1.81 is one), versions that a program writes into a project\'s `.history` show only after the next Refresh once the ignore question has added `**/.history/**` there. Current stable VS Code still reports the change. Folder mode and `_external` are not affected.',
+  '"Not Now" on the ignore question is the same as "Never for This Project" once `.history` exists, because the question comes only when the folder is first created. Add the lines by hand to change your mind.',
+  'The safety version of a restore, made while the file has unsaved changes, is the editor\'s text in the file\'s encoding, with its BOM. A checkpoint made while the file has unsaved changes keeps the editor\'s text as UTF-8. When the file uses another encoding, that checkpoint is not byte for byte what the editor would write. A file without unsaved changes is copied as it is on disk.',
+  'A change made outside VS Code in the last few seconds before a window closes or reloads gets no version. Closing waits for versions that are already being written, for a checkpoint from Save Checkpoint and for a Restore from the moment you answer until its write is done, the safety version and the restore itself. It doesn\'t wait for a question still on screen, or for changes that wait to be captured.',
+  'A rename that only changes letter case, like `Src` to `src`, or a storage folder changed from `/H` to `/h`, is handled on case-insensitive disks, the default on macOS and Windows. On Linux, a case-insensitive mount is unguarded and unverified.',
+  'On VS Code builds from before the editor tells extensions a file\'s encoding (1.81 is one), Restore reads an open file\'s encoding from its bytes and `files.encoding`. A file reopened with another encoding, or guessed by `files.autoGuessEncoding`, may be refused or need closing first.',
+  'A version restored into an open file takes the file\'s line ending, as pasted text does, so one Undo can bring the old text back. To get a version\'s line endings as they are, close the file and run Restore again.',
+  'A file in the storage root with a name that isn\'t a version name is ignored, and a purge never deletes it.',
+  'History Keeper reads, writes and deletes inside each storage root only. A link inside a root that leads out of it is refused, and so is a path that can\'t be resolved (a link to nothing, a link loop, a lookup that is denied). The Output channel says so. The link check resolves each folder once per operation, so a link swapped in during one save or move is caught at the next operation.',
+  'A folder named `project.json` in a storage root is left alone and warned about once. That root keeps no identity file, so Relocate Project can\'t find its project, until the folder is removed.',
+  'The history of a project that was closed during a stopped move stays where it is when you choose Keep Both.',
+  'The note that a storage move is unfinished is kept in VS Code\'s workspace state. It survives a reload. A crash of VS Code before that state is saved can lose it. The versions not yet moved then stay at the old place, out of view until the storage settings point there again.',
+  'A project that was closed during an unfinished move, and whose folder is gone, is skipped when the move goes to `project` mode, because there is no `.history` to move to. Its leftover history at the other place shows only after Relocate Project.',
+  'When a move finds a label (the `.meta.json` file of a version) at the new place, it decides by the label\'s bytes alone whether the move wrote it. A label with exactly the same bytes, written by someone else at the same moment, could be taken for the move\'s own.',
+  'When a move takes back its label copy, a label that another program writes at that name at the same moment can end up under a temp name ending in `.hk-tmp` next to the label name. The Output channel names it. If VS Code stops during that step, the entry stays under the temp name too, and nothing is warned about then.',
+  'On VS Code\'s disk provider, a rename that must not replace anything first checks the destination, then does a plain rename. If another writer puts a regular file, version or link at that exact name in that short interval, it is overwritten and lost. This applies when a save places a new version, and when history moves (after a rename in VS Code, a storage move or Relocate Project) places a version, its label or another file. A folder that arrives there is still protected: the save or move fails and the folder stays.',
+  'A save gets no version when the file changes again while its bytes are read, since the bytes may not be the saved ones. A write from outside VS Code in the same instant as a save\'s read can cost that save its version.',
+];
 
 /** The More extensions rows from the style notes: our other released plugins. */
 const MORE_EXTENSIONS: readonly (readonly string[])[] = [
@@ -290,8 +347,16 @@ describe('README (README.md)', () => {
       assert.deepEqual(headingTexts(readme(), 2), H2_ORDER);
     });
 
-    it('has the H3 sections of Storage, in order', () => {
-      assert.deepEqual(headingTexts(sectionText(readme(), 'Storage'), 3), STORAGE_H3S);
+    it('has the H3 sections of Storage, in order, with Monthly archives anywhere among them', () => {
+      const h3s = headingTexts(sectionText(readme(), 'Storage'), 3);
+      assert.deepEqual(
+        h3s.filter((name) => name !== MONTHLY_ARCHIVES),
+        STORAGE_H3S,
+      );
+    });
+
+    it('has a ### Monthly archives section under Storage', () => {
+      assert.ok(headingTexts(sectionText(readme(), 'Storage'), 3).includes(MONTHLY_ARCHIVES), JSON.stringify(headingTexts(sectionText(readme(), 'Storage'), 3)));
     });
 
     it('puts ## More extensions right after ## Links', () => {
@@ -355,6 +420,18 @@ describe('README (README.md)', () => {
         .map((h, i) => ({ level: h.level, text: h.text, slug: slugs[i] ?? '' }))
         .filter((h) => (h.level === 2 || h.level === 3) && !NOT_IN_CONTENTS.includes(h.text));
     }
+
+    it('links ### Monthly archives from the Contents list, nested under Storage', () => {
+      const entries = contentsEntries();
+      const storage = entries.findIndex((e) => e.depth === 0 && e.text === 'Storage');
+      const end = entries.findIndex((e, i) => i > storage && e.depth === 0);
+      const nested = entries.slice(storage + 1, end < 0 ? undefined : end);
+      assert.ok(storage >= 0, 'no Storage entry in Contents');
+      assert.ok(
+        nested.some((e) => e.depth === 1 && e.text === MONTHLY_ARCHIVES && e.anchor === 'monthly-archives'),
+        JSON.stringify(nested.map((e) => e.text)),
+      );
+    });
 
     it('leaves More extensions out of the Contents list', () => {
       const linked = contentsEntries().filter((e) => e.text === 'More extensions' || e.anchor === 'more-extensions');
@@ -624,6 +701,105 @@ describe('README (README.md)', () => {
       const items = proseBlocks(agentsSection()).filter((block) => /^[-*] /.test(block));
       assert.deepEqual(inOrder(items, AGENT_SCENARIOS), []);
     });
+
+    it('says an agent reads archived history by extracting the archives into a folder outside the project', () => {
+      assert.ok(
+        proseBlocks(agentsSection()).some((block) => hasPhrases(block, [/\bextract/i, /\b(archives?|zips?)\b/i, /\boutside the project\b/i])),
+        'no paragraph or item of For AI agents says that',
+      );
+    });
+  });
+
+  describe('Moving history (under Storage)', () => {
+    /** True when one paragraph or bullet of Moving history holds every phrase. */
+    function says(phrases: readonly Phrase[]): boolean {
+      return proseBlocks(sectionText(readme(), 'Moving history')).some((block) => hasPhrases(block, phrases));
+    }
+
+    // Round 4 guards.
+    it("says a rename into a storage folder that doesn't take zips (off, or a workspace you haven't trusted) writes plain files, never over a file that exists", () => {
+      assert.ok(
+        says([/\brename into a storage folder that doesn't take zips\b/i, '`off`', /\bhaven't trusted\b/, /\bplain files\b/i, /\bnever over a file that exists\b/i]),
+      );
+    });
+
+    it("says history in zips in a workspace you haven't trusted stays under the old name", () => {
+      assert.ok(says([/\bhistory in zips in a workspace you haven't trusted\b/i, /\bstays under the old name\b/i]));
+    });
+  });
+
+  describe('Monthly archives (under Storage)', () => {
+    /** The prose blocks of the Monthly archives section. */
+    function blocks(): string[] {
+      return proseBlocks(sectionText(readme(), MONTHLY_ARCHIVES));
+    }
+
+    /** True when one prose block of the section holds every phrase. */
+    function says(phrases: readonly Phrase[]): boolean {
+      return blocks().some((block) => hasPhrases(block, phrases));
+    }
+
+    it(`names a month's archive ${ARCHIVE_NAME_PATTERN}`, () => {
+      assert.ok(says([ARCHIVE_NAME_PATTERN]));
+    });
+
+    it(`says a month goes on in another part past ${entryLimitText()} entries or ${sizeLimitText()}, the writer's limits`, () => {
+      assert.ok(says([entryLimitText(), /\bentries\b/i, sizeLimitText()]), `no paragraph gives ${entryLimitText()} entries and ${sizeLimitText()}`);
+    });
+
+    it('says plain history from before moves into the archives in the background', () => {
+      assert.ok(says([/\bplain\b/i, /\bbackground\b/i]));
+    });
+
+    it('says the checkpoints agents write as plain files are moved into the archive', () => {
+      assert.ok(says([/\bagents?\b/i, /\bcheckpoints?\b/i, /\b(archives?|zips?)\b/i]));
+    });
+
+    it('says what historyKeeper.storage.archive off does', () => {
+      assert.ok(says(['storage.archive', '`off`']));
+    });
+
+    it('names the command History: Unpack Archives', () => {
+      assert.ok(says(['History: Unpack Archives']));
+    });
+
+    it('gives only archive names the code reads, like history-2026-12.2.zip', () => {
+      assert.deepEqual(unreadableArchiveNames(readme()), []);
+    });
+
+    // Review N4: the numbers come from the archive layer's tunables.
+    it(`says a lock left by a crashed window is stale after ${staleLockText()}, as staleMs gives`, () => {
+      assert.ok(says([/\bstale\b/i, staleLockText()]), `no paragraph says a lock is stale after ${staleLockText()}`);
+    });
+
+    it(`says a .hk-tmp file is deleted once it is ${tempKeepText()} old, as tempKeepMs gives`, () => {
+      assert.ok(says(['.hk-tmp', tempKeepText()]), `no paragraph says a .hk-tmp file goes after ${tempKeepText()}`);
+    });
+
+    it(`says a zip is compacted once ${compactRatioText()} of it, and at least ${compactBytesText()}, is dead, as compactDeadRatio and compactDeadBytes give`, () => {
+      assert.ok(
+        says([/\bcompact/i, compactRatioText(), compactBytesText()]),
+        `no paragraph gives ${compactRatioText()} and ${compactBytesText()} for compaction`,
+      );
+    });
+
+    // Review N3: a lock moved aside while it is judged or broken.
+    it(`names the ${STALE_LOCK_SUFFIX} files next to the lock`, () => {
+      assert.ok(says([STALE_LOCK_SUFFIX]), `the section doesn't name ${STALE_LOCK_SUFFIX}`);
+    });
+
+    // Review L8: what Unpack offers while archives are on, and which pass moves which plain version in.
+    it('says History: Unpack Archives offers "Unpack and Turn Off", which also sets off, while storage.archive is monthly', () => {
+      assert.ok(says(['History: Unpack Archives', 'Unpack and Turn Off', '`off`', '`monthly`']));
+    });
+
+    it("says a version kept plain because the zip couldn't be written moves in at the next migration pass", () => {
+      assert.ok(says([/\bplain version\b/i, /\b(couldn't|could not|can't|cannot) be written\b/i, /\bmigration pass\b/i]));
+    });
+
+    it('says the continuous move of plain versions into the zip is for agent checkpoints only', () => {
+      assert.ok(says([/\bagents?\b/i, /\bcheckpoints?\b/i, /\bonly\b/i, /\b(sweep|moves?)\b/i]));
+    });
   });
 
   describe('More extensions', () => {
@@ -671,5 +847,35 @@ describe('README (README.md)', () => {
         ),
       );
     });
+
+    // One bullet per point of the archive design's README list, each found by its key phrases.
+    const ARCHIVE_LIMITS: readonly (readonly [string, readonly Phrase[]])[] = [
+      ["an archive's lock doesn't stop another program from changing it", [/\blocks?\b/i, /\bprograms?\b/i, /\b(archives?|zips?)\b/i]],
+      ['two windows that break the same stale lock on a disk without hard links could both write', [/\bstale lock\b/i, /\bhard links?\b/i, /\btwo windows\b/i]],
+      ["locks, hard links and fsync may not hold on network drives and synced folders", [/\bnetwork drives?\b/i, /\bsynced folders?\b/i]],
+      ['a program reading an archive while History Keeper writes it can see a broken file', [/\bread/i, /\bbroken\b/i, /\b(while|during)\b/i, /\b(archives?|zips?)\b/i]],
+      [
+        `a torn write loses the version being written, and the damaged copy kept ${damagedKeepText()} can hold deleted versions`,
+        [/\b(crash|power loss|torn)\b/i, /\bdamaged\b/i, damagedKeepText(), /\bdeleted\b/i],
+      ],
+      ['versions dropped by retention or Purge stay as dead bytes until the archive is compacted', [/\bcompact/i, /\b(retention|Purge|daysLimit)\b/]],
+      ['backup and sync tools copy the whole month again, and off avoids it', [/\bbackup\b/i, /\bsync\b/i, /\bwhole\b/i, '`off`']],
+      ['on Windows, another program holding an archive open makes a save keep a plain version', [/\bWindows\b/, /\bopen\b/i, /\bplain version\b/i]],
+      ['history from before the upgrade moves into the archives in the background', [/\bupgrade\b/i, /\bbackground\b/i]],
+      ['windows still on 0.1.x write plain files and miss the archives until they reload', [/\b0\.1\.x\b/, /\bwindows?\b/, /\breload/i]],
+      ["an agent can't delete its checkpoint as a file once it is in the archive", [/\bagents?\b/i, /\bcheckpoints?\b/i, /\bdelete\b/i]],
+      ["0.1.x doesn't read archives, so History: Unpack Archives comes first", [/\b0\.1\.x\b/, 'Unpack Archives']],
+    ];
+    for (const [what, phrases] of ARCHIVE_LIMITS) {
+      it(`says ${what}`, () => {
+        assert.ok(limits().some((block) => hasPhrases(block, phrases)), `no Limits bullet holds ${phrases.map(String).join(', ')}`);
+      });
+    }
+
+    for (const line of LIMITS_BEFORE_ARCHIVES) {
+      it(`keeps the 0.1.2 bullet word for word: "${line.slice(0, 60)}..."`, () => {
+        assert.ok(limits().includes(`- ${line}`), 'the bullet is gone or reworded');
+      });
+    }
   });
 });

@@ -3,7 +3,7 @@
 
 > [README.md](../README.md): every History Keeper feature, setting and limit
 
-Instructions for AI coding agents that work in a project whose users run the History Keeper extension (`virtualvfix.vscode-history-keeper`). History Keeper keeps a copy of every file the user saves, as plain files in a `.history` folder or in one storage folder. An agent can list, search, diff and copy those files with its own tools, write a checkpoint before a risky edit, and rely on the extension to keep a version of each file it edits on disk. Follow these rules so the extension reads your files without a warning and the user's history stays whole.
+Instructions for AI coding agents that work in a project whose users run the History Keeper extension (`virtualvfix.vscode-history-keeper`). History Keeper keeps a copy of every file the user saves. It writes the copies into monthly zip archives, one `history-YYYY-MM.zip` for each storage root and month, and the same folders can hold older copies as plain files. You read history through a view: you extract the months you need into a folder outside the project and use your own tools there. Writing stays simple. You write a checkpoint before a risky edit as a plain file, and the extension moves it into the month's archive later. It also keeps a version of each file you edit on disk. Follow these rules so the extension reads your files without a warning, the archives stay whole and the user's history stays complete.
 
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
@@ -12,7 +12,11 @@ Instructions for AI coding agents that work in a project whose users run the His
 ## Scenarios
 You can't run VS Code commands. Everything you do with history goes through files, and the rules below say how to find them and how to write one. In VS Code, the user sees a version you write in the History view with a purple icon and the tooltip line "Written by an agent". They keep it or delete it like any other version.
 
-The shell blocks use POSIX `sh` and work on macOS and Linux. Every path is quoted, so paths with spaces work. The project-wide `find` blocks stop at 65 levels below the history folder, as deep as the extension reads, so they never list a version it doesn't. Run the two blocks below first. Every other block says what it needs.
+The shell blocks use POSIX `sh` and work on macOS and Linux. Every path is quoted, so paths with spaces work. The project-wide `find` blocks stop at 65 levels below the history folder, as deep as the extension reads, so they never list a version it doesn't. Run the two blocks below first. To read history, run the blocks of "Reading the archives" next. Every block says what it needs.
+
+Variables and functions don't carry over between shell commands. Run one task's blocks, from `set` to `view-drop`, in one shell command: paste them together, in order, into a single script and run it with `sh` (`sh script.sh` or `sh -c '…'`), not with your login shell, which may be zsh and reads some lines differently. Don't turn on `set -e`: the blocks read the exit status of commands that are allowed to fail.
+
+When a view is left from an earlier command, its variables are gone but its folder is still there under `$TMPDIR` (or `/tmp`), named `hk-view.` and six characters. Run `set`, `locate` and `zip-tools` in the new command, set `view` to the path of that folder, and run `view-drop`. A run that stopped half way can also leave `hk-try.*`, `hk-names.*` or `hk-bad.*` there. Those hold copies of history too: delete the ones your run left.
 
 Set these first:
 
@@ -24,7 +28,7 @@ mode=project                       # historyKeeper.storage.mode: project or fold
 folder=                            # historyKeeper.storage.folder, empty when it is empty
 ```
 
-Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and three helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file:
+Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and `store` and `store_vdir`, which keep the real storage root and version folder while `hist` and `vdir` point into a view. It also defines three helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the plain versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file:
 
 <!-- sh: locate -->
 ```sh
@@ -100,7 +104,7 @@ only_versions() {   # reads paths on stdin, prints those whose file name is a ve
   '
 }
 
-versions() {   # the version files of $file, newest first
+versions() {   # the plain version files of $file, newest first
   for v in "$vdir/$name"_$d14"$ext"; do
     [ -f "$v" ] && printf '%s\n' "$v"
   done | only_versions | LC_ALL=C sort -r
@@ -108,28 +112,353 @@ versions() {   # the version files of $file, newest first
 
 source_of() {   # the source file of a version file of a project file, for a name only_versions lets through
   s=$(printf '%s\n' "$1" | sed 's/^\(.*\)_[0-9]\{14\}\(\.[^./]*\)\{0,1\}$/\1\2/')
-  printf '%s\n' "${root%/}${s#"$hist"}"
+  printf '%s\n' "${root%/}${s#"$store"}"
 }
+
+store=$hist          # the real storage root and version folder: a view changes hist and vdir, never these two
+store_vdir=$vdir
 
 printf '%s\n' "$vdir"
 ```
 
+### Reading the archives
+The extension writes new versions into zip archives, so most of a file's history is not a plain file you can list. Don't read an archive in place. Extract the months you need into a new folder outside the project, the view, and run the blocks below on it. The extraction gives back the plain layout (Rule 18), so `versions`, `only_versions`, `source_of` and the project-wide `find` blocks run on the view unchanged. Older plain versions stay readable: the view copies them in too.
+
+`zip-tools` picks `unzip`, or `python3` when `unzip` is missing, and defines the helpers below. It ends by printing the store's archives. Rule 19 says why each helper works the way it does.
+
+The blocks need Info-ZIP `unzip`, which macOS and most Linux systems have. Another `unzip`, such as the one in BusyBox, doesn't take the options the blocks use and may not read names the same way. When `zip-tools` picks one, set `zip_tool=python3` right after the block.
+
+| Helper | What it does |
+|--------|--------------|
+| `zips [MONTH]` | Prints the store's archives, one path per line, byte-sorted. `zips 2026-12` prints that month's archive and its later parts. It lists only names the extension reads: months 01 to 12, and parts from `.2` up, so a folder with such a name is never listed |
+| `zip_try CMD [ARGS...]` | Runs a command, and runs it again after 1 second when it fails, up to three more times. Returns the last status |
+| `zip_names ZIP [PREFIX [SUFFIX]]` | Prints the entry names of one archive, without folder entries, or only those that start with `PREFIX` and end with `SUFFIX`, matched byte for byte. `unzip` runs in a UTF-8 locale when the system has one. An empty archive (0 bytes) has no names: it prints nothing and returns 0 at once, with no retry. After four failed runs it says so on stderr and returns 1 |
+| `zip_versions` | Prints the versions of `$file` in every archive as `ZIP`, a tab and `ENTRY`, newest first. Matches the folder and the name exactly. When an archive can't be listed, it still prints what it found and returns 1 |
+| `zip_has ZIP ENTRY` | Tells whether one archive holds exactly the entry `ENTRY`: it returns 0 when it does and 1 when it doesn't, also for an empty archive (0 bytes), which it doesn't read. It never compares printed names. A look-alike that differs in one byte, in a second, or by a `?` or `[` gives 1. After four failed runs it says so on stderr and returns 2 |
+| `zip_get ZIP ENTRY OUT` | Writes one entry to the file `OUT`, which is a temp file and never a restore target. Checks the size the archive lists, and reads again when it is short |
+
+<!-- sh: zip-tools -->
+```sh
+# needs: set, locate
+if command -v unzip >/dev/null 2>&1; then
+  zip_tool=unzip
+elif command -v python3 >/dev/null 2>&1; then
+  zip_tool=python3   # python3 -I -c with zipfile: exact names, no patterns
+else
+  zip_tool=
+  echo "no unzip or python3: can't read the archives" >&2
+fi
+
+# In the C locale (no LANG or LC_ALL) unzip prints a name outside ASCII as ?? and can't match one, so it runs under a UTF-8 locale
+zip_locales=$(locale -a 2>/dev/null | grep -iE '\.utf-?8$')
+zip_locale=
+for zl in C.UTF-8 C.utf8 en_US.UTF-8; do   # the ones that most systems have, when listed; else the first UTF-8 locale
+  if printf '%s\n' "$zip_locales" | grep -Fxq "$zl"; then zip_locale=$zl; break; fi
+done
+if [ -z "$zip_locale" ]; then zip_locale=$(printf '%s\n' "$zip_locales" | head -n 1); fi
+
+zip_unzip() {   # unzip under that locale; an empty zip_locale leaves the locale as it is
+  LC_ALL=$zip_locale unzip "$@"
+}
+
+zip_try() {   # runs a command; when it fails, waits 1 second and runs it again, up to three more times
+  zt_run=1
+  while :; do
+    "$@" && return 0
+    zt_status=$?
+    if [ "$zt_run" -ge 4 ]; then return "$zt_status"; fi
+    zt_run=$((zt_run + 1))
+    sleep 1
+  done
+}
+
+zips() {   # the store's archives, one path per line, byte-sorted; zips 2026-12 gives that month's archive and its parts
+  # only the names the extension reads: months 01 to 12, parts from .2 up with no leading zero; a folder is never listed
+  for zz in "$store"/history-"$1"*.zip; do
+    if [ -f "$zz" ]; then printf '%s\n' "$zz"; fi
+  done | grep -E '/history-[0-9]{4}-(0[1-9]|1[0-2])(\.([2-9]|[1-9][0-9]{1,5}))?\.zip$' | LC_ALL=C sort
+}
+
+zip_pattern() {   # the name $1 as an unzip pattern: [ * ? and \ escaped, and a leading - so it isn't read as an option
+  printf '%s' "$1" | sed 's/[][*?\\]/\\&/g; s/^-/\\-/'
+}
+
+zn_run() {   # one try: the entry names of the archive $1 into the file $2, only those that start with $3 and end with $4
+  case $zip_tool in
+    unzip)
+      if [ -z "$3" ] && [ -z "$4" ]; then
+        zip_unzip -Z1 "$1" > "$2"
+        return $?
+      fi
+      zip_unzip -Z1 "$1" "$(zip_pattern "$3")*$(zip_pattern "$4")" > "$2" 2>/dev/null
+      zn_status=$?
+      if [ "$zn_status" -eq 11 ]; then zn_status=0; fi   # 11: no entry matched, so the list is empty
+      return "$zn_status" ;;
+    python3)
+      python3 -I -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    sys.stdout.buffer.write("".join(i.filename + "\n" for i in z.infolist() if i.filename.startswith(sys.argv[2]) and i.filename.endswith(sys.argv[3])).encode("utf-8"))' "$1" "$3" "$4" > "$2" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+zip_names() {   # the entry names of the archive $1, one per line, folder entries left out; with $2 and $3 only the names that start with $2 and end with $3
+  if [ -f "$1" ] && [ ! -s "$1" ]; then return 0; fi   # a 0-byte archive is an empty one: no tool run, no retry
+  zn_file=$(mktemp "${TMPDIR:-/tmp}/hk-names.XXXXXX") || return 1
+  if zip_try zn_run "$1" "$zn_file" "$2" "$3"; then   # a failed try leaves nothing in the output: only the run that worked is printed
+    grep -v '/$' "$zn_file"
+    rm -f -- "$zn_file"
+    return 0
+  fi
+  rm -f -- "$zn_file"
+  echo "can't read $1: tried 4 times" >&2
+  return 1
+}
+
+zip_versions() {   # the versions of $file in the archives, as ZIP<TAB>ENTRY lines, newest first; returns 1 when an archive couldn't be listed
+  zv_dir=${store_vdir#"$store"}   # the folder of the entries: empty at the root, else /src
+  zv_dir=${zv_dir#/}
+  zv_head=${zv_dir:+$zv_dir/}${name}_   # every entry of $file starts with this, then 14 digits and the extension
+  zv_bad=$(mktemp "${TMPDIR:-/tmp}/hk-bad.XXXXXX") || return 1   # a pipeline runs in subshells, so a failure is carried out in this file
+  zips | while IFS= read -r zv_zip; do
+    # zip_names keeps only the names that start with the head and end with the extension, both matched byte for byte. Some
+    # unzip builds print a byte they can't show (in UTF-8 names, one of 0x80 to 0x9F) as ?, so awk reads only the length, the
+    # digits and the extension (high bytes as ?) of a line, and the entry is built from the head
+    { zip_names "$zv_zip" "$zv_head" "$ext" || echo bad > "$zv_bad"; } | only_versions | LC_ALL=C HK_ZIP="$zv_zip" HK_HEAD="$zv_head" HK_EXT="$ext" awk '
+      BEGIN {
+        zip = ENVIRON["HK_ZIP"]; head = ENVIRON["HK_HEAD"]; ext = ENVIRON["HK_EXT"]; n = length(head)
+        gsub(/[^\001-\177]/, "?", ext)
+      }
+      {
+        if (length($0) != n + 14 + length(ext)) next
+        stamp = substr($0, n + 1, 14)
+        if (stamp ~ /[^0-9]/) next
+        tail = substr($0, n + 15)
+        gsub(/[^\001-\177]/, "?", tail)
+        if (tail != ext) next
+        print stamp "\t" zip "\t" head stamp ENVIRON["HK_EXT"]
+      }'
+  done | LC_ALL=C sort -r | cut -f2-
+  zv_status=0
+  if [ -s "$zv_bad" ]; then zv_status=1; fi
+  rm -f -- "$zv_bad"
+  return "$zv_status"
+}
+
+zh_run() {   # one try: sets zh_found to yes or no; fails when the archive $1 couldn't be read
+  zh_found=no
+  case $zip_tool in
+    unzip)   # the escaped name selects the entry byte for byte, whatever unzip prints; exit 11 means no entry matched
+      zip_unzip -Z1 "$1" "$(zip_pattern "$2")" > /dev/null 2>&1 ;;
+    python3)
+      python3 -I -c 'import sys, zipfile; sys.exit(0 if sys.argv[2] in zipfile.ZipFile(sys.argv[1]).namelist() else 11)' "$1" "$2" > /dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+  zh_status=$?
+  case $zh_status in
+    0) zh_found=yes ;;
+    11) ;;
+    *) return 1 ;;
+  esac
+}
+
+zip_has() {   # 0 when the archive $1 holds exactly the entry $2, 1 when it doesn't, 2 when it can't be read
+  if [ -f "$1" ] && [ ! -s "$1" ]; then return 1; fi   # a 0-byte archive is an empty one: no tool run, no retry
+  if zip_try zh_run "$1" "$2"; then
+    if [ "$zh_found" = yes ]; then return 0; fi
+    return 1
+  fi
+  echo "can't read $1: tried 4 times" >&2
+  return 2
+}
+
+zg_once() {   # one try: the entry $2 of the archive $1 into the file $3, then a check of its size
+  case $zip_tool in
+    unzip)
+      zg_pat=$(zip_pattern "$2")   # unzip reads names as patterns
+      zip_unzip -p "$1" "$zg_pat" > "$3" || return 1
+      # the size the archive lists is in the last line of unzip -l: the total, a count and "file"
+      zg_want=$(zip_unzip -l "$1" "$zg_pat" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^files?$/ { print $1 }')
+      [ -n "$zg_want" ] && [ "$(wc -c < "$3" | tr -d ' ')" = "$zg_want" ]
+      ;;
+    python3)
+      python3 -I -c 'import os, shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    info = z.getinfo(sys.argv[2])
+    with z.open(info) as src, open(sys.argv[3], "wb") as dst:
+        shutil.copyfileobj(src, dst)
+if os.path.getsize(sys.argv[3]) != info.file_size:
+    sys.exit(1)' "$1" "$2" "$3" 2>/dev/null
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+zip_get() {   # writes the entry $2 of the archive $1 into the file $3, and reads again when the read fails or comes up short
+  if zip_try zg_once "$1" "$2" "$3"; then return 0; fi
+  echo "can't read $2 from $1: tried 4 times" >&2
+  return 1
+}
+
+zips
+```
+
+The `view` block builds the view. Its first line is the one you edit: `*` extracts every month, and a month like `2026-12` extracts only that archive and its later parts. The block then does five things:
+
+1. It makes the view with `mktemp -d` under `$TMPDIR` (or `/tmp`), outside the project. When that folder is the project root, the store, or inside either, it removes the folder and prints `the view would be inside the project or the storage root: set TMPDIR to a folder outside them. No view made.` It compares the real paths too, so a link or a doubled `/` doesn't hide where the folder is. It leaves `view`, `hist` and `vdir` as they were, so a view you built before stays open, and with no view the blocks below read only the plain files of the store. Otherwise it extracts each archive, on each try, into a folder of its own, deletes everything there that is not a regular file or a folder (links above all), and moves each file into the view only where the name is free. The folder of the try is removed afterwards, so a try that failed half way leaves nothing behind, and nothing is written outside the view. An empty archive (0 bytes) is skipped. An archive that still fails after four tries is named on stderr, and the view goes on without it.
+2. It copies the plain versions of the storage root into the view, each with its sidecar, where the name is free. When a plain version and an archive entry have the same name and the same bytes, you get one file. When the bytes differ, it prints `differs: <the plain path>` and keeps the archived one in the view. Read both.
+3. It prints `case: <ZIP><TAB><ENTRY>` for every entry whose path differs from another entry's only by case. On a case-insensitive disk (the macOS and Windows default) only one of them lands in the view. Get the others with `zip_get "$ZIP" "$ENTRY" "$out"` with the values from the line.
+4. It sets `hist` to the view and `vdir` to the file's folder in it. `store` and `store_vdir` still hold the real ones.
+5. It prints the new `vdir` as its last line.
+
+<!-- sh: view -->
+```sh
+# needs: set, locate, zip-tools
+months='*'   # or one month, like 2026-12
+view_extract() {   # one try: every entry of the archive $1 into the new folder $2, never over a file that is there
+  case $zip_tool in
+    unzip) zip_unzip -q -n "$1" -d "$2" ;;
+    python3)
+      python3 -I -c 'import os, shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for info in z.infolist():
+        parts = info.filename.split("/")
+        if info.filename.endswith("/") or "" in parts or "." in parts or ".." in parts:
+            continue
+        # only regular files: a link entry (Unix mode in the high half of external_attr) is never written
+        if ((info.external_attr >> 16) & 0o170000) not in (0, 0o100000):
+            continue
+        target = os.path.join(sys.argv[2], *parts)
+        if os.path.lexists(target):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with z.open(info) as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)' "$1" "$2" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+view_norm() {   # the path $1 as text, with a doubled or trailing / dropped
+  printf '%s' "$1" | sed 's|//*|/|g; s|/$||'
+}
+
+view_real() {   # the real path of the folder $1, with links resolved; its text when it can't be entered, as for a folder that isn't there yet
+  { (cd -- "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; } | sed 's|//*|/|g; s|/$||'
+}
+
+view_inside() {   # 0 when the folder $1 is the project root, the storage root, or inside either: by its text and by its real path
+  for vi_v in "$(view_norm "$1")" "$(view_real "$1")"; do
+    for vi_b in "$(view_norm "$root")" "$(view_real "$root")" "$(view_norm "$store")" "$(view_real "$store")"; do
+      case "$vi_v/" in "$vi_b"/*) return 0 ;; esac
+    done
+  done
+  return 1
+}
+
+view_keep() {   # the files of the extracted folder $1 go into the view, only where the name is free
+  chmod -R u+rwX "$1" 2>/dev/null   # a folder of mode 0555 or a file of mode 0000 in the archive would stop the pruning and the copy
+  find "$1" ! -type f ! -type d -exec rm -f -- {} +   # links and other special files are deleted, never followed
+  find "$1" -type f | while IFS= read -r vk_file; do
+    vk_to="$view/${vk_file#"$1"/}"
+    if [ -e "$vk_to" ] || [ -L "$vk_to" ]; then rm -f -- "$vk_file"; fi   # the name is taken: the first one stays
+  done
+  cp -R "$1"/. "$view"/
+}
+
+view_pull() {   # one try for the archive $1, in a folder of its own: a try that fails half way leaves nothing in the view
+  vp_dir=$(mktemp -d "${TMPDIR:-/tmp}/hk-try.XXXXXX") || return 1
+  if view_extract "$1" "$vp_dir" </dev/null && view_keep "$vp_dir"; then vp_status=0; else vp_status=1; fi
+  chmod -R u+rwX "$vp_dir" 2>/dev/null   # a try that failed half way may hold a folder the removal can't enter
+  rm -rf -- "$vp_dir"
+  return "$vp_status"
+}
+
+view_before=$view   # a view that is already there stays when this one is refused
+view=$(mktemp -d "${TMPDIR:-/tmp}/hk-view.XXXXXX")
+if [ ! -d "$view" ]; then
+  view=$view_before
+  echo "can't make a folder for the view" >&2
+elif view_inside "$view"; then   # a view in the project or the store would be read as history
+  rm -rf -- "$view"
+  view=$view_before
+  echo 'the view would be inside the project or the storage root: set TMPDIR to a folder outside them. No view made.'
+else
+  case $months in '*') vm= ;; *) vm=$months ;; esac
+
+  # 1. the archives of the months; a 0-byte archive is an empty one
+  zips "$vm" | while IFS= read -r z; do
+    if [ ! -s "$z" ]; then continue; fi
+    if ! zip_try view_pull "$z"; then
+      echo "can't read $z: tried 4 times" >&2
+    fi
+  done
+
+  # 2. the plain versions, where the name is free
+  find "$store" -maxdepth 65 -type f -name "*_$d14*" 2>/dev/null | only_versions | while IFS= read -r p; do
+    t="$view/${p#"$store"/}"
+    if [ ! -e "$t" ]; then
+      mkdir -p "${t%/*}"
+      cp -- "$p" "$t"
+      if [ -f "$p.meta.json" ] && [ ! -e "$t.meta.json" ]; then cp -- "$p.meta.json" "$t.meta.json"; fi
+    elif ! cmp -s "$p" "$t"; then
+      echo "differs: $p"
+    fi
+  done
+
+  # 3. names that differ only by case
+  zips "$vm" | while IFS= read -r z; do
+    zip_names "$z" 2>/dev/null | HK_ZIP="$z" awk '{ print ENVIRON["HK_ZIP"] "\t" $0 }'
+  done | LC_ALL=C awk -F '\t' '
+    { n++; zipof[n] = $1; entry[n] = $2; key[n] = tolower($2); if (!($2 in seen)) { seen[$2] = 1; names[key[n]]++ } }
+    END { for (i = 1; i <= n; i++) if (names[key[i]] > 1) printf "case: %s\t%s\n", zipof[i], entry[i] }'
+
+  hist=$view
+  vdir="$view${store_vdir#"$store"}"
+  printf '%s\n' "$vdir"
+fi
+```
+
+Run `view-drop` when you are done reading, and before you write anything. It deletes the view (only a folder named `hk-view.*`), puts `hist` and `vdir` back to the store and empties `view`. The writing blocks (`checkpoint`, `example`, `deleted-restore` and `cleanup`) refuse while `hist` or `vdir` points into the view: they print `hist or vdir points into the view: run view-drop first. Nothing written.` and write nothing.
+
+<!-- sh: view-drop -->
+```sh
+# needs: view
+case ${view##*/} in
+  hk-view.*) rm -rf -- "$view" ;;
+esac
+hist=$store
+vdir=$store_vdir
+view=
+```
+
+What each task uses, by system. On macOS and Linux the blocks do it. On Windows you do the same by hand (Rule 16):
+
+| Task | macOS | Linux | Windows |
+|------|-------|-------|---------|
+| List the archives | `zips` | `zips` | `Get-ChildItem $hist -Filter 'history-*.zip'` |
+| List a file's versions | `zip_versions`: `unzip -Z1`, then an exact `awk` match | `zip_versions`. Without `unzip` it uses `python3` | `tar -tf $zip` (Windows 10 1803 and later ship `tar.exe`) |
+| Get one version | `zip_get`: `unzip -p`, then a size check | `zip_get`, or `python3 -I -c` with `zipfile` | `tar -xf $zip -C $tmp $entry` |
+| Search, to recover lost code | `view`, then `recover-project` or `grep -rl` | `view`, then `recover-project` or `grep -rl` | `tar -xf $zip -C $tmp`, then `Select-String` |
+| Diff a version with the file | `diff -u` | `diff -u` | `git diff --no-index` |
+| Deleted files | `deleted`: `zip_names` of every month, then `source_of` and `test -e` | `deleted` | `tar -tf`, then `Test-Path` |
+| Restore a deleted file | `deleted-restore`: a temp file next to the target, then `ln` | `deleted-restore` | `tar -xf` into a temp folder, then `New-Item -ItemType HardLink`, or a copy that refuses to overwrite |
+
 ### 1. Recover lost code
 Use it when the user says "it worked yesterday", or a function or a block is gone and git doesn't have it, because it was never committed. The history has every version the user saved, so you can find the last one that had the code.
 
-1. Set the variables and find the folder (the two blocks above).
-2. List the versions of the file, newest first. When the folder has none, the file has no history. Search the project's other history folders (step 4), or tell the user.
+1. Set the variables, find the folder and build the view: the blocks `set`, `locate`, `zip-tools` and `view` above. Leave `months` at `*` to read every month, or name the month when you know when the code was lost.
+2. List the versions of the file, newest first. They come from the archives and the plain files. When the folder has none, the file has no history. Search the project's other history folders (step 4), or tell the user.
 3. Find the newest version that contains the missing text.
 4. When you don't know which file held it, search every version in the project.
 5. Diff that version, the newest one that contains the text, with the current file, and read the difference. When no version contains the text, there is nothing to diff.
-6. Bring back only what is needed: edit the current file and paste the missing part. Replace the whole file with that same version only when the user asks, and write a checkpoint of the current content first (scenario 3), so the replacement can be undone.
-7. Tell the user which version you used, by its time.
+6. Bring back only what is needed: edit the current file and paste the missing part. Replace the whole file with that same version only when the user asks. Then run `view-drop` and write a checkpoint of the current content first (scenario 3), so the replacement can be undone. Build the view again, run the recover block again and then the replace block.
+7. Tell the user which version you used, by its time. Run `view-drop`.
 
 Steps 2, 3 and 5. The block sets `v` to the newest version that contains the text, and leaves it empty when none does:
 
 <!-- sh: recover -->
 ```sh
-# needs: set, locate
+# needs: set, locate, zip-tools, view
 text='parseConfig'                       # the code you are looking for
 versions                                 # step 2: every version, newest first
 matches=$(versions | while IFS= read -r v; do   # step 3: the versions that contain the text, newest first
@@ -144,7 +473,7 @@ Step 4, over the project's whole history. It lists the versions that contain the
 
 <!-- sh: recover-project -->
 ```sh
-# needs: set, locate
+# needs: set, locate, zip-tools, view
 text='parseConfig'
 find "$hist" -maxdepth 65 -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # the extension reads folders at most 64 levels deep
   grep -qF -e "$text" "$v" && printf '%s\n' "$v"
@@ -155,23 +484,23 @@ To replace the whole file with the version `v` (step 6, only when asked, after a
 
 <!-- sh: recover-replace -->
 ```sh
-# needs: set, locate, and v from the block above
+# needs: set, locate, zip-tools, view, and v from the block above
 if [ -f "$v" ]; then cp -- "$v" "$file"; else echo "no version found, nothing copied"; fi
 ```
 
 ### 2. See recent changes
 Use it before you debug something that "just broke". The versions saved today show what the user changed and when, which is often faster than reading the code.
 
-1. Set the variables and find the folder.
+1. Set the variables and find the folder. Build the view of the current month: in the `view` block, change the first line to `months=$(date +%Y-%m)`. Today's versions are in this month's archive or still plain files, and the view copies every plain file.
 2. List the versions saved today across the project, newest first. A version made by a change on disk counts too. Files outside the project are under `$folder/_external`.
-3. For a file of interest, set `file` to it, find the folder again, and diff each version with the one before it. The newest version against the current file shows what is not saved yet.
-4. Read the diffs from the newest. Tell the user what changed and at what time.
+3. For a file of interest, run `view-drop`, set `file` to it, run `locate` and `view` again, and diff each version with the one before it. The newest version against the current file shows what is not saved yet.
+4. Read the diffs from the newest. Tell the user what changed and at what time. Run `view-drop`.
 
 Steps 2 and 3:
 
 <!-- sh: recent -->
 ```sh
-# needs: set, locate
+# needs: set, locate, zip-tools, view
 today=$(date +%Y%m%d)
 find "$hist" -maxdepth 65 -type f -name "*_$d14*" |
   sed -n 's/^.*_\('"$today"'[0-9]\{6\}\)\(\.[^./]*\)\{0,1\}$/\1 &/p' |
@@ -189,27 +518,47 @@ done; }
 ### 3. Checkpoint before a risky edit
 Use it before a refactor, a migration, a mass rename or any edit you may have to take back. A checkpoint is a copy of the file in the history, with a note that says why. When the user wants the change undone, the checkpoint is one Restore away, and they don't need git.
 
-1. Set the variables and find the folder, once for each file you will touch.
+1. Set the variables and find the folder, once for each file you will touch, and run `zip-tools`. When a view is still there, run `view-drop` first: the block refuses to write inside it.
 2. Skip a file that is bigger than `historyKeeper.maxFileSizeMB`, a file inside a history folder, and a file that holds secrets, like `.env` or a key, unless the user asks. A copy goes into the history folder, which may not be ignored by git.
 3. Write the note: one short line that says why, with no double quotes or backslashes.
-4. Write the sidecar, then the version, each to a temp name that ends in `.hk-tmp`, and link them into place with `ln`, which fails when the name exists. The sidecar goes first (Rule 10). When the name was taken, start again at the next second.
-5. Check the folder: the version and its `.meta.json` are both there.
+4. Write the sidecar, then the version, each to a temp name that ends in `.hk-tmp`, and link them into place with `ln`, which fails when the name exists. The sidecar goes first (Rule 10). Before the `ln`, look for the name in the month's archive too, because `ln` can't see it (Rule 8). When the name was taken, in the folder or in the archive, start again at the next second. When an archive still can't be listed after four tries, the block writes nothing and prints `can't read <ZIP>, no checkpoint written: <file>`. The example block does the same, and tries its listing four times, with a second between the tries.
+5. Check that the version and its `.meta.json` are both there, in the folder, or in the month's archive. Right after the block they are in the folder, and it lists them. Once the extension has moved the pair into the archive (Rule 10), look for both names in the output of `zip_names`.
 6. Do your edit. Tell the user which files you checkpointed, and what the note says. The History view shows each one with a bookmark icon in purple.
-7. To undo, the user runs History: Restore Version... on the checkpoint. You can copy the checkpoint back over the file with `cp` yourself, as in scenario 1, when the user asks.
+7. To undo, the user runs History: Restore Version... on the checkpoint. You can copy the checkpoint back over the file with `cp` yourself, as in scenario 1, when the user asks. When it is in an archive, read it through the view.
 
 <!-- sh: checkpoint -->
 ```sh
-# needs: set, locate
+# needs: set, locate, zip-tools
 note='Before splitting parse()'   # step 3
 limit_mb=5                        # historyKeeper.maxFileSizeMB, 0 means no limit, 0.5 works too
+inview=
+if [ -n "$view" ]; then
+  for h in "$hist" "$vdir"; do case "$h/" in "$view"/*) inview=yes ;; esac; done
+fi
 size=$(wc -c < "$file")
-if awk -v m="$limit_mb" -v s="$size" 'BEGIN { exit !(m > 0 && s > m * 1048576) }'; then
+if [ -n "$inview" ]; then
+  echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
+elif awk -v m="$limit_mb" -v s="$size" 'BEGIN { exit !(m > 0 && s > m * 1048576) }'; then
   echo "bigger than maxFileSizeMB, no checkpoint: $file"
 else
   meta=$(printf '{\n  "kind": "checkpoint",\n  "note": "%s",\n  "source": "agent"\n}' "$note")
-  mkdir -p "$vdir"
+  vrel=${vdir#"$store"}; vrel=${vrel#/}   # the folder of the entry in the archive: empty at the root
+  unreadable=
   for try in 1 2 3 4 5; do
-    vname="${name}_$(date +%Y%m%d%H%M%S)${ext}"   # local time, as the extension reads it
+    stamp=$(date +%Y%m%d%H%M%S)   # local time, as the extension reads it
+    vname="${name}_${stamp}${ext}"
+    ym=${stamp%????????}; month="${ym%??}-${ym#????}"
+    # Rule 8: ln can't see the month's archive, so look for the name there first
+    state=$(zips "$month" | while IFS= read -r z; do
+      if zip_has "$z" "${vrel:+$vrel/}$vname"; then has=0; else has=$?; fi   # a status of 1 or 2 must not stop a shell that has set -e
+      if [ "$has" -eq 0 ]; then echo taken; break; fi
+      if [ "$has" -eq 2 ]; then echo "unreadable $z"; break; fi
+    done)
+    case $state in
+      taken) vname=; sleep 1; continue ;;   # the next second gives a new name
+      unreadable\ *) unreadable=${state#unreadable }; vname=; echo "can't read $unreadable, no checkpoint written: $file"; break ;;
+    esac
+    mkdir -p "$vdir"
     stmp="$vdir/$vname.meta.json.$$.hk-tmp"
     vtmp="$vdir/$vname.$$.hk-tmp"
     # ln fails when the name exists, so it never replaces a file of the user
@@ -226,7 +575,7 @@ else
     vname=
     sleep 1                         # the next second gives a new name
   done
-  if [ -n "$vname" ]; then ls -1 "$vdir"; else echo "no checkpoint written: $file"; fi
+  if [ -n "$vname" ]; then ls -1 "$vdir"; elif [ -z "$unreadable" ]; then echo "no checkpoint written: $file"; fi
 fi
 ```
 
@@ -237,14 +586,14 @@ Use it when you edit files on disk, outside VS Code's own save. While the projec
 2. With `tracked`, a file the user never saved or opened has no history yet. Write a checkpoint of it first (scenario 3). The checkpoint gives it history, and your edit is then kept as a `disk` version.
 3. Edit the files. A file you edit gets its version about 3 seconds later. A version is kept only when the content differs from the newest version, and a change that equals it is never kept. `historyKeeper.mergeWindow` (5 seconds by default) limits how many versions one file gets: its first change is kept at once and opens a window of that many seconds, the changes inside the window are not written, and the last of them is kept when the window ends, under the time it was made. So many edits of one file in a short time give its first state and its end state, not every step. To keep a state in between, write a checkpoint of it (scenario 3), which is always written at once, or ask the user to set `mergeWindow` to `0`, which keeps every change. Edits that are `mergeWindow` seconds or more apart usually each get a version.
 4. Don't change more than 20 files of one workspace folder within 3 seconds. A burst like that, a branch switch or an install, is skipped. Bursts are counted per workspace folder: a build in another folder doesn't drop your edits. A workspace folder inside another one counts with the outer folder. The extension judges a burst by the files' change times as well as by when the events arrive, so a burst still counts when its events reach the extension late or spread out. Files with old change times, as an archive gives them, count by when they arrive too. For a big edit, write checkpoints first (scenario 3) and work in batches.
-5. Wait about 4 seconds after your last write, and up to `mergeWindow` seconds more when you changed the file several times within a window, because its end state is kept at the end of the window. Then look at the newest version of a file you changed. Its sidecar says `"kind": "disk"`. When there is none yet, wait a few seconds more and look again, because a slow machine can keep the version later. Don't rely on a `disk` version before that. Without a VS Code window that has the project open, nothing is captured. Then tell the user, and rely on a checkpoint.
+5. Wait about 4 seconds after your last write, and up to `mergeWindow` seconds more when you changed the file several times within a window, because its end state is kept at the end of the window. Then build the view of the current month (`months=$(date +%Y-%m)` in the `view` block, after `view-drop` when a view is there) and look at the newest version of a file you changed. Its sidecar says `"kind": "disk"`. When there is none yet, wait a few seconds more, build the view again and look again, because a slow machine can keep the version later. Don't rely on a `disk` version before that. Without a VS Code window that has the project open, nothing is captured. Then tell the user, and rely on a checkpoint.
 6. A `disk` version has no `source`: the extension can't tell who wrote the file. Don't treat it as yours, and don't delete it (Rule 13).
 
-Step 5:
+Step 5, on the view of the current month, built after the wait:
 
 <!-- sh: disk-check -->
 ```sh
-# needs: set, locate
+# needs: set, locate, zip-tools, view, built after the wait for the current month
 v=$(versions | sed -n 1p)
 printf '%s\n' "$v"
 cat "$v.meta.json" 2>/dev/null || echo '{ "kind": "save" }'
@@ -254,19 +603,24 @@ if diff -u "$v" "$file"; then echo 'the newest version equals the file'; fi
 ### 5. Bring back a deleted file
 Use it when a file is gone, deleted by a command, a branch switch or a mistake, and its content isn't in git. The history of a deleted file stays, so the newest version is its last saved content.
 
-1. Set the variables and find the folder.
-2. List the files that have history but no source. This works for files inside the project. A file outside it has its history under `$folder/_external`.
+1. Set the variables and find the folder, and run `zip-tools`. This scenario needs no view. When one is still there, run `view-drop`.
+2. List the files that have history but no source. The block reads the entry names of every archive and the plain files, and extracts nothing. A `can't read` line on stderr means an archive couldn't be listed, so the list may be missing files: run the block again a little later. This works for files inside the project. A file outside it has its history under `$folder/_external`.
 3. Pick the file. Ask the user when several look right.
-4. Set `file` to the deleted file's path, and find the folder again. The newest version is the last content.
-5. Recreate the file from it. Create the folder first when it is gone too. The block creates the file only when it is absent: it restores nothing, and says so, when the file exists or has no version. That holds also for a file that another process or the user creates between the check and the write, which the block never replaces.
+4. Set `file` to the deleted file's path, and find the folder again. The newest version is the last content, whether it sits in an archive or in a plain file.
+5. Recreate the file from it. The block writes the version to a temp file next to the target (`<file>.<pid>.hk-tmp`), checks that it has the size of the version, links it into place with `ln`, which fails when the name exists, and deletes the temp file. It never writes the target itself, so a read that fails half way leaves no partial file. Create the folder first when it is gone too. The block restores nothing, and says so, when the file exists or has no version. It also restores nothing when an archive can't be read, because that archive may hold a newer version: it prints `can't read every archive, nothing restored: <file>`. That holds also for a file that another process or the user creates between the check and the link, which the block never replaces.
 6. Tell the user which file you brought back, and which version you used, by its time. The History view lists the file again, without "deleted".
 
 Steps 2, 4 and 5:
 
 <!-- sh: deleted -->
 ```sh
-# needs: set, locate
-find "$hist" -maxdepth 65 -type f -name "*_$d14*" | only_versions | while IFS= read -r v; do   # sidecars, temp files and other names drop out
+# needs: set, locate, zip-tools
+{
+  find "$store" -maxdepth 65 -type f -name "*_$d14*"   # the plain versions
+  zips | while IFS= read -r z; do   # the entry names of every month, put under the store as an extraction would
+    zip_names "$z" | HK_STORE="$store" awk '{ print ENVIRON["HK_STORE"] "/" $0 }'
+  done
+} | only_versions | while IFS= read -r v; do   # sidecars, temp files and other names drop out
   s=$(source_of "$v")
   [ -e "$s" ] || printf '%s\n' "$s"
 done | LC_ALL=C sort -u
@@ -274,17 +628,46 @@ done | LC_ALL=C sort -u
 
 <!-- sh: deleted-restore -->
 ```sh
-# needs: set, locate, with file set to the deleted file's path and the locate block run again
-newest=$(versions | sed -n 1p)
-if [ -e "$file" ] || [ -L "$file" ]; then
+# needs: set, locate, zip-tools, with file set to the deleted file's path and the locate block run again
+inview=
+if [ -n "$view" ]; then
+  for h in "$hist" "$vdir"; do case "$h/" in "$view"/*) inview=yes ;; esac; done
+fi
+if [ -n "$inview" ]; then
+  echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
+elif [ -e "$file" ] || [ -L "$file" ]; then
   echo "the file exists, nothing restored: $file"
-elif [ -z "$newest" ]; then
-  echo "no version found, nothing restored: $file"
 else
-  mkdir -p "${file%/*}/"
-  # noclobber: the write fails and changes nothing when a file has appeared since the check
-  if ! ( set -C; cat -- "$newest" > "$file" ) 2>/dev/null; then
-    echo "the file exists or can't be written, nothing restored: $file"
+  tab=$(printf '\t')
+  newest=$(versions | sed -n 1p)      # the newest plain version
+  zfail=
+  zall=$(zip_versions) || zfail=yes   # an archive that can't be listed may hold a newer version
+  zline=$(printf '%s\n' "$zall" | sed -n 1p)   # the newest archived one: ZIP, a tab, ENTRY
+  if [ -n "$zfail" ]; then
+    echo "can't read every archive, nothing restored: $file"
+  elif [ -z "$newest" ] && [ -z "$zline" ]; then
+    echo "no version found, nothing restored: $file"
+  else
+    pstamp=0; zstamp=0                # the 14 digits of each name
+    if [ -n "$newest" ]; then pstamp=${newest##*/}; pstamp=${pstamp#"${name}_"}; pstamp=${pstamp%"$ext"}; fi
+    if [ -n "$zline" ]; then
+      zzip=${zline%%"$tab"*}; zentry=${zline#*"$tab"}
+      zstamp=${zentry##*/}; zstamp=${zstamp#"${name}_"}; zstamp=${zstamp%"$ext"}
+    fi
+    tmp="$file.$$.hk-tmp"             # next to the target, so the link stays on one disk
+    mkdir -p "${file%/*}/"
+    if [ -n "$newest" ] && [ "$pstamp" -ge "$zstamp" ]; then   # a plain version wins a tie
+      cp -- "$newest" "$tmp" && [ "$(wc -c < "$newest" | tr -d ' ')" = "$(wc -c < "$tmp" | tr -d ' ')" ]
+    else
+      zip_get "$zzip" "$zentry" "$tmp"
+    fi
+    got=$?
+    if [ "$got" -ne 0 ]; then
+      echo "can't read the version, nothing restored: $file"
+    elif ! ln -- "$tmp" "$file" 2>/dev/null; then   # ln fails when a file has appeared since the check
+      echo "the file exists or can't be written, nothing restored: $file"
+    fi
+    rm -f -- "$tmp"
   fi
 fi
 ```
@@ -345,7 +728,7 @@ fi
    | `Makefile` | `Makefile_20261205103000` |
 
    The extension ignores a name that doesn't match, so a typo hides the version without a warning. List the folder after you write.
-8. A version of the same name is replaced by the next save in the same second, whatever its kind. Never write a name that exists, because that replaces the user's version. Link the files into place with `ln`, never `mv` or `cp`, so a name that appears in the meantime makes the link fail (Rule 10). Use the current time. A time in the past is dropped by the next purge once it is older than `daysLimit`, and a time in the future sorts above everything the user saves next.
+8. A version of the same name is replaced by the next save in the same second, whatever its kind. Never write a name that exists, because that replaces the user's version. A name can exist in the folder or in the month's archive. `ln` fails for the first and can't see the second, so before the `ln`, look for the name in that month's archive and in its later parts, and take the next second when it is there. The month is the one in the version's name, so it is the current month. A listing that still fails after its retries (Rule 19) writes nothing. Link the files into place with `ln`, never `mv` or `cp`, so a name that appears in the meantime makes the link fail (Rule 10). Use the current time. A time in the past is dropped by the next purge once it is older than `daysLimit`, and a time in the future sorts above everything the user saves next.
 9. A sidecar sits next to a version and is named `<version file name>.meta.json`, like `main_20261205103000.ts.meta.json`. It holds JSON with two-space indentation, the keys in this order, and a final newline:
 
    ```json
@@ -374,9 +757,11 @@ fi
 10. Write a checkpoint in this order, so the extension never reads half a file. The sidecar goes first, because the version shows up in the History view as soon as its name appears, and it must have its kind and note by then.
     1. Write the sidecar to a temp name: `<version file name>.meta.json.<unique>.hk-tmp`.
     2. Write the version's copy to a temp name: `<version file name>.<unique>.hk-tmp`.
-    3. Link the sidecar into place, then the version, with `ln`. A link fails when the name exists, so it never replaces a file of the user, where a rename with `mv` would. Do it only when both temp files were written in full and no version has the name yet.
+    3. Link the sidecar into place, then the version, with `ln`. A link fails when the name exists, so it never replaces a file of the user, where a rename with `mv` would. Do it only when both temp files were written in full, no version has the name yet, and the month's archive doesn't have it either (Rule 8).
     4. Delete the temp names. The linked files stay.
     5. When the version's link fails, the extension saved a version at that name in the meantime. Delete your sidecar at that name if it still holds your text, since the extension may have written its own there, and start again at the next second. On any other failure, delete your temp files and leave the folder as it was.
+
+    A checkpoint stays a plain file: you never write into an archive (Rule 20). The extension finds a plain version whose sidecar has `"source": "agent"` and moves the pair into the month's archive. It does this when it sees the files, at start and on Refresh, so a checkpoint can sit in the folder for a while, and the same version can be in the folder and in the archive for a moment (Rule 19).
 
     The extension ignores names that end in `.hk-tmp`, and a temp name never looks like a version name. Don't end a temp name in `.tmp` or `.json`: `Makefile_20261205103000.tmp` is the name of a version of a file called `Makefile.tmp`. The checkpoint block in scenario 3 does all of this. When it prints "no checkpoint written" and no version with that name appeared, the folder may not support hard links, as on some FAT, exFAT or network drives: tell the user, or ask them to run History: Save Checkpoint... in VS Code. If your run stops halfway, delete the `.hk-tmp` files of yours that are left.
 11. A VS Code window with the project open watches the storage roots it uses, so a version or a sidecar you write shows in the History view within a moment, with its kind and note, with no refresh. One limit: on VS Code builds where that watcher follows `files.watcherExclude`, such as 1.81, a version you write into a project's `.history` shows only after the user runs Refresh, once the question about ignoring `.history` has added `**/.history/**` there. Folder mode and `_external` are not affected. A version you write is always kept: `mergeWindow` holds back neither a checkpoint nor an agent version, and a version held for the end of a window never replaces yours, it is skipped. Only another version written at once in the same second replaces it (Rule 8). It is a version like any other when the purge runs: `daysLimit` drops it when it gets old (30 days by default), and `maxVersionsPerFile` drops the oldest first.
@@ -385,20 +770,47 @@ fi
     - A file bigger than `historyKeeper.maxFileSizeMB` (5 by default, `0` means no limit): write no checkpoint.
     - Never write a checkpoint of a file that is itself inside a storage root, a `.history` folder included.
     - `historyKeeper.exclude` doesn't stop Save Checkpoint, so it doesn't stop yours. But it says the user wants no history of those files, so skip a file the globs match unless the user asks. A copy of a secret is still a copy: leave `.env` and key files out unless the user asks.
-13. Clean up only what you made. A version is yours when its sidecar has `"source": "agent"`. Delete a checkpoint of yours when you made it in this session and don't need it, or when the user asks. Delete its version and its sidecar together. Leave `disk` versions alone, since they carry no `source`, and leave everything else that Rule 1 calls the user's data.
+13. Clean up only what you made. A version is yours when its sidecar has `"source": "agent"`. Delete a checkpoint of yours when you made it in this session and don't need it, or when the user asks. Delete its version and its sidecar together, and only while the checkpoint is still a plain file. Once the extension has moved it into the month's archive, the block below refuses and says so: ask the user to delete it in the History view, and never open the archive to remove it (Rule 20). Leave `disk` versions alone, since they carry no `source`, and leave everything else that Rule 1 calls the user's data.
 
     <!-- sh: cleanup -->
     ```sh
     # needs: set, locate, and vname from the checkpoint block
-    find "$hist" -maxdepth 65 -type f -name '*.meta.json' -exec grep -l '"source": "agent"' {} +   # every sidecar you or another agent wrote
-    s="$vdir/$vname.meta.json"
-    if grep -q '"source": "agent"' "$s"; then rm -f -- "${s%.meta.json}" "$s"; fi
+    inview=
+    if [ -n "$view" ]; then
+      for h in "$hist" "$vdir"; do case "$h/" in "$view"/*) inview=yes ;; esac; done
+    fi
+    if [ -n "$inview" ]; then
+      echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
+    else
+      find "$store" -maxdepth 65 -type f -name '*.meta.json' -exec grep -l '"source": "agent"' {} +   # every plain sidecar you or another agent wrote
+      s="$vdir/$vname.meta.json"
+      if [ -f "$s" ] && grep -q '"source": "agent"' "$s"; then
+        rm -f -- "${s%.meta.json}" "$s"
+      else
+        echo "$vname is not a plain checkpoint of yours. If it is in the month's archive, ask the user to delete it in the History view."
+      fi
+    fi
     ```
 
 14. Changes you make on disk get a `disk` version only while a VS Code window has the project open, and about 3 seconds after the last change to that file. While a file keeps changing, `mergeWindow` keeps its first state and then its state at the end of each window, not every step (scenario 4, step 3). The wait can run longer on a slow or busy machine: it counts from the arrival of the event, and grows while related events keep arriving. A burst of more than 20 files within 3 seconds in one workspace folder is skipped, with that folder's files that changed in the 3 seconds before it. The other workspace folders keep their changes; a folder nested in another counts with the outer one. A burst is judged by the files' change times as well as by arrival, so a burst that reaches the extension late or bunched is still skipped, and writes spread out by arrival don't avoid it. Files with back-dated change times, as an archive gives them, count by arrival too. A file outside the workspace folders is watched only while it is open in a tab, or got a version in that window (it was saved there, or a change on disk was kept), and only when `historyKeeper.watchOutsideFiles` is on and `captureExternalChanges` is not `off`. Ask the user to open such a file in VS Code before you edit it. A checkpoint (scenario 3) keeps its content, but doesn't make it watched.
 15. In `project` mode, `.history` sits inside the project. Don't commit it. When the project's `.gitignore` doesn't list it, offer to add `.history/`, and don't stage it with a blanket `git add`. A command that deletes ignored files, like `git clean -x` or `git clean -X`, deletes the history too. Don't run it without telling the user.
-16. The shell blocks work on macOS and Linux. On Windows, apply the same rules by hand: the names, the layout, the sidecar and the order of the writes are the same, and the hash input is the root path as VS Code writes it, with a lower case drive letter.
+16. The shell blocks work on macOS and Linux. On Windows, apply the same rules by hand: the names, the layout, the sidecar and the order of the writes are the same, and the hash input is the root path as VS Code writes it, with a lower case drive letter. Read an archive with `tar.exe` (`tar -tf` lists the names and `tar -xf $zip -C $tmp $entry` extracts one, on Windows 10 1803 and later), search the extracted folder with `Select-String`, link a checkpoint or a restored file into place with `New-Item -ItemType HardLink`, which fails when the name exists, and compare with `git diff --no-index`. Don't pipe `tar -xOf` in PowerShell 5.1: it re-encodes the bytes. `tar` reads entry names as patterns too, as `unzip` does, so for a name with `[`, `*` or `?`, extract the whole month into a temp folder and pick the file there.
 17. Tell the user what you wrote: the files, the version names or their times, and the note. Tell them that History: Restore Version... brings a checkpoint back.
+18. The archive layout. With `historyKeeper.storage.archive` on `monthly`, the extension writes new versions into one zip per storage root and month, directly in the storage root: `history-YYYY-MM.zip`, like `history-2026-12.zip`. `_external` has its own archives. The month comes from the version's own timestamp, in local time, not from the day the extension writes it. A month that passes 30,000 entries or 2 GB continues in `history-YYYY-MM.N.zip`, like `history-2026-12.2.zip`, so read every part of a month.
+    - Each entry is named like the plain layout names the file, with `/` as separator: `src/app/main_20261205103000.ts`. Extracting an archive into a folder gives back the plain layout.
+    - A sidecar is an entry next to its version: `src/app/main_20261205103000.ts.meta.json`.
+    - `project.json` stays a plain file at the root of a `folder` mode storage root. It is never in an archive.
+    - A root can hold other files that are not versions: `history-YYYY-MM.zip.hk-lock` while a window writes, a `.hk-stale` file, which is a stale lock moved aside while a window judges or breaks it (`<archive>.hk-lock.<token>.hk-stale`), a `.hk-damaged` copy of an archive that was rebuilt after a crash, which the extension deletes after 7 days and which may hold versions the user deleted, and `.hk-tmp` files. Skip them all and leave them alone.
+    - On upgrade, the extension moves the plain versions that exist into archives in the background. Until it is done, a file's history is partly plain and partly archived, and both are read.
+19. Read archives through the view or the helpers, never in place:
+    - Never use `zipgrep`. It starts `unzip` once for each entry, and one month takes about half a minute. Extract, then search the folder.
+    - Match names exactly. `unzip` reads a name as a pattern, so `[`, `*` and `?` in a file name match other files too. Pick entries by an escaped name or prefix, or list the names and compare them as strings (`zip_versions` does both). The `unzip` that comes with macOS prints some bytes of names outside ASCII as `?`, Chinese and Japanese names among them, so a listed name can differ from the real one. When a path from `deleted` or a `case:` line has a `?` where the file name has another character, run that block again with `zip_tool=python3` set after `zip-tools`. Escape `[`, `*` and `?` with `\` in the one name you pass to `unzip`, and a leading `-` too, so a name that starts with a dash gives only that entry (`zip_get` does).
+    - A read can fail while the extension writes. Retry it after a second, up to three more times, before you call an archive broken (`zip_try`). A read that comes up short counts as failed: `zip_get` checks the size the archive lists.
+    - Never write a restore target from a pipe. An `unzip -p > file` that fails half way leaves a partial file, which a restore then refuses to replace. Get the version into a temp file next to the target, check it, and link it into place (`deleted-restore`).
+    - The same version can be in an archive and in a plain file at the same time. Same name and same bytes count once. Under one name with other bytes, the view keeps the archived one, prints `differs:` and names the plain path. Read both.
+    - Two names that differ only by case are two entries in a zip, but one file on a case-insensitive disk. The view prints a `case:` line for each of them, and only one lands in the view. Get the others with `zip_get`. On a case-insensitive disk the extension also treats folders whose names differ only by case as one folder, while the helpers match names exactly. After a folder rename that only changed case, look under the old spelling too.
+    - Run view-drop before writing. The writing blocks refuse while `hist` or `vdir` is the view.
+20. Never modify an archive. Don't change, rewrite, delete or move one, and don't edit, add or remove an entry in it: no `zip -d`, `zip -u` or `zip -m`, and no archive manager. These tools don't take History Keeper's lock, so their write and a write of the extension can overlap, and entries are lost without any tool reporting it. When a version in an archive has to go, ask the user to delete it in the History view.
 
 ## Settings
 Read these before you write. They decide where the history is and what the extension keeps. A missing setting has its default.
@@ -408,6 +820,7 @@ Read these before you write. They decide where the history is and what the exten
 | `historyKeeper.enabled` | `never`, `always`, `workspace` | `always` | `never`: write nothing. `workspace`: files outside the workspace folders get no history |
 | `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where the storage root is (Rules 3 and 4) |
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode and of `_external`. Empty means the global storage folder (Rule 5) |
+| `historyKeeper.storage.archive` | `monthly`, `off` | `monthly` | `monthly`: new versions go into the month's archive (Rule 18). `off`: new versions are plain files, and the user may be asked whether to unpack the archived history. Archives and plain files are read either way |
 | `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Whether your edits on disk get a `disk` version (scenario 4) |
 | `historyKeeper.watchOutsideFiles` | `true`, `false` | `true` | Whether files outside the workspace folders get `disk` versions, when they are open in a tab or got a version in the window (scenario 4) |
 | `historyKeeper.mergeWindow` | Seconds, 0 or more | `5` | While a file keeps changing, its first state and its state at the end of each window are kept, not every step. Checkpoints and agent versions are always written at once (scenario 4) |
@@ -419,12 +832,13 @@ Read these before you write. They decide where the history is and what the exten
 Leave these alone unless the user asks. They are the user's habits, not the project's:
 
 - `historyKeeper.storage.mode` and `historyKeeper.storage.folder`. Changing them makes every window ask whether to move the history.
+- `historyKeeper.storage.archive`. It decides whether every window writes archives or plain files, and turning it off can ask the user to unpack what is archived.
 - `historyKeeper.daysLimit` and `historyKeeper.maxVersionsPerFile`. They decide what the extension deletes.
 - `historyKeeper.mergeWindow` and `historyKeeper.watchOutsideFiles`. They decide how many versions a file gets and which files are watched. Ask the user for `mergeWindow` `0` when you need a version of every step, and don't set it yourself.
 - The `historyKeeper.tree.*` settings, `historyKeeper.dateLocale` and `historyKeeper.suggestIgnore`.
 
 ## Example
-A checkpoint of `src/parse.ts` in a project `alpha` in `project` mode, end to end. The block needs nothing from the blocks above, and the file must exist:
+A checkpoint of `src/parse.ts` in a project `alpha` in `project` mode, end to end. The block needs nothing from the blocks above, except that it refuses while a view is there, and the file must exist:
 
 <!-- sh: example -->
 ```sh
@@ -434,26 +848,63 @@ note='Before splitting parse()'
 
 vdir="$root/.history/src"            # project mode: <root>/.history/<folder of the file>
 name=parse; ext=.ts                  # parse.ts splits at its last dot
-meta=$(printf '{\n  "kind": "checkpoint",\n  "note": "%s",\n  "source": "agent"\n}' "$note")
-mkdir -p "$vdir"
-for try in 1 2 3 4 5; do
-  vname="${name}_$(date +%Y%m%d%H%M%S)${ext}"
-  stmp="$vdir/$vname.meta.json.$$.hk-tmp"
-  vtmp="$vdir/$vname.$$.hk-tmp"
-  if printf '%s\n' "$meta" > "$stmp" && cp -- "$file" "$vtmp" && [ ! -e "$vdir/$vname" ] &&
-     ln -- "$stmp" "$vdir/$vname.meta.json" 2>/dev/null; then
-    if ln -- "$vtmp" "$vdir/$vname" 2>/dev/null; then rm -f -- "$stmp" "$vtmp"; break; fi
-    if printf '%s\n' "$meta" | cmp -s - "$vdir/$vname.meta.json"; then rm -f -- "$vdir/$vname.meta.json"; fi
-  fi
-  rm -f -- "$stmp" "$vtmp"
-  vname=
-  sleep 1
-done
-if [ -n "$vname" ]; then
-  ls -1 "$vdir"
-  cat "$vdir/$vname.meta.json"
+loc=$(locale -a 2>/dev/null | grep -iE '\.utf-?8$' | head -n 1)   # in the C locale unzip prints a name outside ASCII as ??
+inview=
+if [ -n "$view" ]; then
+  for h in "$hist" "$vdir"; do case "$h/" in "$view"/*) inview=yes ;; esac; done
+fi
+if [ -n "$inview" ]; then
+  echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
 else
-  echo "no checkpoint written: $file"
+  meta=$(printf '{\n  "kind": "checkpoint",\n  "note": "%s",\n  "source": "agent"\n}' "$note")
+  unreadable=
+  for try in 1 2 3 4 5; do
+    stamp=$(date +%Y%m%d%H%M%S)
+    vname="${name}_${stamp}${ext}"
+    ym=${stamp%????????}; month="${ym%??}-${ym#????}"
+    # the name in the month's archive and its later parts? ln can't see it, so look first
+    taken=
+    pat=$(printf '%s' "src/$vname" | sed 's/[][*?\\]/\\&/g')   # unzip reads a name as a pattern: escape [ * ? and \
+    for z in "$root/.history"/history-"$month"*.zip; do
+      [ -f "$z" ] || continue
+      [ -s "$z" ] || continue   # a 0-byte archive is an empty one
+      # only the names the extension reads: months 01 to 12, parts from .2 up
+      printf '%s\n' "$z" | grep -Eq '/history-[0-9]{4}-(0[1-9]|1[0-2])(\.([2-9]|[1-9][0-9]{1,5}))?\.zip$' || continue
+      reads=1
+      while :; do   # four tries, a second apart, as zip_try does
+        # the escaped name selects the entry byte for byte, whatever unzip prints: exit 0 is taken, 11 is free
+        if LC_ALL=$loc unzip -Z1 "$z" "$pat" > /dev/null 2>&1; then zs=0; else zs=$?; fi   # not a bare command: 11 must not stop a shell that has set -e
+        if [ "$zs" -eq 0 ]; then taken=yes; break; fi
+        if [ "$zs" -eq 11 ]; then break; fi
+        if [ "$reads" -ge 4 ]; then unreadable=$z; break; fi
+        reads=$((reads + 1)); sleep 1
+      done
+      if [ -n "$unreadable" ]; then break; fi
+    done
+    if [ -n "$unreadable" ]; then
+      vname=
+      echo "can't read $unreadable, no checkpoint written: $file"
+      break
+    fi
+    if [ -n "$taken" ]; then vname=; sleep 1; continue; fi
+    mkdir -p "$vdir"
+    stmp="$vdir/$vname.meta.json.$$.hk-tmp"
+    vtmp="$vdir/$vname.$$.hk-tmp"
+    if printf '%s\n' "$meta" > "$stmp" && cp -- "$file" "$vtmp" && [ ! -e "$vdir/$vname" ] &&
+       ln -- "$stmp" "$vdir/$vname.meta.json" 2>/dev/null; then
+      if ln -- "$vtmp" "$vdir/$vname" 2>/dev/null; then rm -f -- "$stmp" "$vtmp"; break; fi
+      if printf '%s\n' "$meta" | cmp -s - "$vdir/$vname.meta.json"; then rm -f -- "$vdir/$vname.meta.json"; fi
+    fi
+    rm -f -- "$stmp" "$vtmp"
+    vname=
+    sleep 1
+  done
+  if [ -n "$vname" ]; then
+    ls -1 "$vdir"
+    cat "$vdir/$vname.meta.json"
+  elif [ -z "$unreadable" ]; then
+    echo "no checkpoint written: $file"
+  fi
 fi
 ```
 
@@ -474,21 +925,26 @@ The sidecar reads:
 }
 ```
 
+Before it links, the block looks for `src/parse_20261205103000.ts` in `.history/history-2026-12.zip` and its later parts, and takes the next second when the name is there. A listing that fails writes nothing and says why.
+
 In a VS Code window with the project open, the History view shows the version under Today with the note "Before splitting parse()", a bookmark icon in purple and the tooltip line "Written by an agent". History: Restore Version... on it brings the content back, and keeps what the file has then as a `beforeRestore` version.
 
-In `folder` mode, only the folder changes. `vdir` is `<storage folder>/alpha-<hash>/src`, and the locate block computes it. For a file outside the project, it is `<storage folder>/_external/<the file's folder>`.
+In `folder` mode, only the folders change. `vdir` is `<storage folder>/alpha-<hash>/src`, and the locate block computes it. The archives are in `<storage folder>/alpha-<hash>`, and the checkpoint block of scenario 3 looks there for you. For a file outside the project, `vdir` is `<storage folder>/_external/<the file's folder>`.
 
 ## Checklist
 **Before you finish**:
 
 - [ ] You found the settings (Rule 2), the mode and the storage folder (Rules 3 to 5), or asked the user.
 - [ ] The version folder of each file is the one Rule 6 gives. You checked it with `ls`.
-- [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it.
+- [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it, in the folder or in the month's archive.
 - [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note and `"source": "agent"`. The sidecar was linked into place before the version.
 - [ ] You wrote temp files that end in `.hk-tmp`, linked them into place with `ln` and deleted the temp names. No `.hk-tmp` file of yours is left in the folder.
+- [ ] Before each `ln`, you looked for the name in the month's archive and its later parts (Rule 8).
+- [ ] You read archives only through a view or the helpers (`zip_versions`, `zip_get`), never with `zipgrep`, and you ran `view-drop` before you wrote anything.
+- [ ] You changed no archive: no `zip -d`, `zip -u` or `zip -m`, no archive manager (Rule 20).
 - [ ] You wrote no checkpoint of a file bigger than `maxFileSizeMB`, of a secret, or when `enabled` is `never`.
 - [ ] You did not edit, rename, move or delete a version without `"source": "agent"`, or a `project.json`.
-- [ ] You deleted only checkpoints of your own, with their sidecars.
+- [ ] You deleted only checkpoints of your own, with their sidecars, and only while they were plain files. For one in an archive, you asked the user to delete it in the History view.
 - [ ] For edits on disk, you checked `captureExternalChanges`, kept bursts under 20 files in 3 seconds, and looked at the newest version about 4 seconds after your last write (plus `mergeWindow` seconds when you changed a file several times), then again a few seconds later when it was missing. You wrote a checkpoint of each state in between that you want to keep, and you knew that a file outside the workspace folders is watched only when it is open or was saved in VS Code.
 - [ ] In `project` mode, `.history` is not staged for a commit, and `.gitignore` lists it, or the user was told it doesn't.
 - [ ] You told the user which files you wrote history for, and what the notes say.

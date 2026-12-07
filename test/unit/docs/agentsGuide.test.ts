@@ -5,13 +5,111 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
 import { DEFAULT_BURST } from '../../../src/core/rules/burst';
-import { AGENT_SCENARIOS, docCodeBlocks, docLinks, headingTexts, inOrder, isExternalLink, readDoc, repoRoot, sectionText } from './docText';
+import {
+  ARCHIVE_NAME_PATTERN,
+  ARCHIVE_PART_PATTERN,
+  STALE_LOCK_SUFFIX,
+  archiveChangingLines,
+  damagedKeepText,
+  entryLimitText,
+  sizeLimitText,
+  unreadableArchiveNames,
+} from './archiveDocText';
+import {
+  AGENT_SCENARIOS,
+  codeSpans,
+  docCodeBlocks,
+  docLinks,
+  docTables,
+  headingTexts,
+  inOrder,
+  isExternalLink,
+  proseBlocks,
+  readDoc,
+  readManifest,
+  repoRoot,
+  sectionText,
+  sentences,
+  unquoteCell,
+  withoutCodeBlocks,
+} from './docText';
 
 const GUIDE_PATH = 'docs/agents-history-keeper.md';
 
 /** The guide's text, read fresh for each caller. */
 function guide(): string {
   return readDoc(GUIDE_PATH);
+}
+
+/** A key phrase: a pattern, or a text that must appear as written. */
+type Phrase = RegExp | string;
+
+/** The phrases of `phrases` that `text` lacks, as strings for the failure message. */
+function missingPhrases(text: string, phrases: readonly Phrase[]): string[] {
+  return phrases.filter((phrase) => (typeof phrase === 'string' ? !text.includes(phrase) : !phrase.test(text))).map(String);
+}
+
+/** The top-level items of `## Rules` by number: each item's lines, code included, up to the next top-level number. */
+function rules(): Map<number, string> {
+  const found = new Map<number, string[]>();
+  let current: string[] | undefined;
+  for (const line of sectionLines('Rules')) {
+    const match = /^(\d+)\. /.exec(line);
+    if (match) {
+      current = [line];
+      found.set(Number(match[1]), current);
+    } else {
+      current?.push(line);
+    }
+  }
+  return new Map([...found].map(([number, lines]) => [number, lines.join('\n')]));
+}
+
+/** The prose of Rule `number`, without its code blocks. Fails the test when there is no such rule. */
+function ruleProse(number: number): string {
+  const rule = rules().get(number);
+  if (rule === undefined) {
+    throw new Error(`## Rules has no item ${number}`);
+  }
+  return withoutCodeBlocks(rule);
+}
+
+/** The text between the end of the locate block and `### 1. Recover lost code`: the part on reading archives. */
+function readingPart(): string {
+  const lines = guide().split('\n');
+  const marker = lines.findIndex((line) => /^\s*<!-- sh: locate -->\s*$/.test(line));
+  const open = lines.findIndex((line, i) => marker >= 0 && i > marker && line.trimStart().startsWith('```'));
+  const close = lines.findIndex((line, i) => open >= 0 && i > open && line.trimStart().startsWith('```'));
+  const scenario = lines.findIndex((line) => line === '### 1. Recover lost code');
+  if (close < 0 || scenario < close) {
+    throw new Error('no locate block followed by ### 1. Recover lost code');
+  }
+  return lines.slice(close + 1, scenario).join('\n');
+}
+
+/** The prose blocks between the H1 and the first H2, without the table of contents. */
+function introBlocks(): string[] {
+  const lines = guide().split('\n');
+  const firstH2 = lines.findIndex((line) => line.startsWith('## '));
+  return proseBlocks(lines.slice(1, firstH2 < 0 ? undefined : firstH2).join('\n')).filter(
+    (block) => !block.startsWith('>') && !block.startsWith('**'),
+  );
+}
+
+/** The schema of a setting in package.json. */
+interface SettingSchema {
+  default?: unknown;
+  enum?: unknown[];
+}
+
+/** The schema of `id` in package.json. Fails the test when package.json lacks it. */
+function settingSchema(id: string): SettingSchema {
+  const manifest = readManifest() as { contributes: { configuration: { properties: Record<string, SettingSchema> } } };
+  const schema = manifest.contributes.configuration.properties[id];
+  if (!schema) {
+    throw new Error(`package.json has no setting ${id}`);
+  }
+  return schema;
 }
 
 /** The H2s of the guide without Links, which only holds external links. */
@@ -29,11 +127,16 @@ function hasNumberedList(lines: readonly string[]): boolean {
   return lines.some((line) => /^1\. \S/.test(line));
 }
 
-/** The text of each `###` scenario under `## Scenarios`: heading and body. */
+/**
+ * The text of each numbered `### N. ` scenario under `## Scenarios`: heading and body, up to the next `###`. An
+ * unnumbered `###`, like one over the part on reading archives, is not a scenario.
+ */
 function scenarios(): { heading: string; body: string[] }[] {
   const lines = sectionLines('Scenarios');
   const starts = lines.flatMap((line, index) => (line.startsWith('### ') ? [index] : []));
-  return starts.map((start, i) => ({ heading: (lines[start] ?? '').slice(4).trim(), body: lines.slice(start + 1, starts[i + 1]) }));
+  return starts
+    .map((start, i) => ({ heading: (lines[start] ?? '').slice(4).trim(), body: lines.slice(start + 1, starts[i + 1]) }))
+    .filter((scenario) => /^\d+\. /.test(scenario.heading));
 }
 
 /** The H2 whose name says it holds the example. */
@@ -190,5 +293,357 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
       const missing = checks.flatMap(([name, pattern]) => (pattern.test(text) ? [] : [name]));
       assert.deepEqual(missing, []);
     });
+  });
+
+  // Round A3: versions live in monthly zip archives as well as in plain files. Agents read them through a view
+  // extracted outside the project, keep writing checkpoints as plain files, and never change an archive.
+  describe('monthly archives', () => {
+    describe('intro', () => {
+      it('names the monthly zip archives in the intro', () => {
+        assert.ok(
+          introBlocks().some((block) => /\bzips?\b/i.test(block) && /\bmonth/i.test(block)),
+          'no intro paragraph names the monthly zip archives',
+        );
+      });
+
+      it('has no intro sentence that calls the copies plain files without naming the archives', () => {
+        const plainOnly = introBlocks()
+          .flatMap((block) => sentences(block))
+          .filter((sentence) => /\bplain files?\b/i.test(sentence) && !/\b(zips?|archives?)\b/i.test(sentence));
+        assert.deepEqual(plainOnly, []);
+      });
+    });
+
+    describe('reading part, between the locate block and scenario 1', () => {
+      it('has a tool table with macOS, Linux and Windows columns, in that order', () => {
+        const table = docTables(readingPart()).find((t) => {
+          const at = ['macos', 'linux', 'windows'].map((name) => t.header.findIndex((cell) => cell.toLowerCase() === name));
+          return at.every((index) => index >= 0) && (at[0] ?? 0) < (at[1] ?? 0) && (at[1] ?? 0) < (at[2] ?? 0);
+        });
+        assert.ok(table, 'no table with macOS, Linux and Windows columns between the locate block and ### 1. Recover lost code');
+      });
+
+      it('says the archives are extracted into a folder outside the project', () => {
+        const prose = withoutCodeBlocks(readingPart());
+        assert.deepEqual(missingPhrases(prose, [/\bextract/i, /\boutside the project\b/i]), []);
+      });
+
+      it('says to run view-drop before writing', () => {
+        assert.ok(
+          proseBlocks(readingPart()).some((block) => block.includes('view-drop') && /\bwrit(e|es|ing)\b/i.test(block)),
+          'no paragraph between the locate block and scenario 1 says to run view-drop before writing',
+        );
+      });
+
+      // Round 4 guard: the refusal of a view inside the project or the store.
+      it('says the view refusal compares the real paths and keeps a view built before', () => {
+        assert.ok(
+          proseBlocks(readingPart()).some(
+            (block) => missingPhrases(block, ['No view made.', /\bcompares the real paths\b/i, /\bview you built before stays open\b/i]).length === 0,
+          ),
+          'no paragraph of the reading part gives the refusal with "compares the real paths" and "a view you built before stays open"',
+        );
+      });
+    });
+
+    describe('Scenarios', () => {
+      it('says in scenario 3, step 5, to check "in the folder, or in the month\'s archive"', () => {
+        const scenario = scenarios().find((s) => /checkpoint/i.test(s.heading));
+        assert.ok(scenario, 'no checkpoint scenario');
+        const step = scenario.body.find((line) => line.startsWith('5. '));
+        assert.ok(step, 'the checkpoint scenario has no step 5');
+        assert.ok(step.includes("in the folder, or in the month's archive"), step);
+      });
+
+      /** The prose blocks of `## Scenarios` before its first `###`, without code. */
+      function scenariosIntro(): string[] {
+        const lines = sectionLines('Scenarios');
+        const first = lines.findIndex((line) => line.startsWith('### '));
+        return proseBlocks(lines.slice(0, first < 0 ? undefined : first).join('\n'));
+      }
+
+      // Review M3: variables and functions don't carry over between shell commands.
+      it("says in the Scenarios intro to run one task's blocks, from set to view-drop, in one shell command", () => {
+        assert.ok(
+          scenariosIntro().some((block) => missingPhrases(block, ['`set`', '`view-drop`', /\bone shell command\b/i]).length === 0),
+          'no paragraph before the first ### of Scenarios names `set`, `view-drop` and "one shell command"',
+        );
+      });
+
+      it('says in the Scenarios intro how to drop a view left from an earlier command: set view to its path, then view-drop', () => {
+        assert.ok(
+          scenariosIntro().some(
+            (block) => missingPhrases(block, [/\b(earlier|previous|another) (shell )?command\b/i, '`view`', /\bpath\b/i, '`view-drop`']).length === 0,
+          ),
+          'no paragraph before the first ### of Scenarios says to set `view` to the path of a view left from an earlier command and run `view-drop`',
+        );
+      });
+
+      /** True when one paragraph of the Scenarios intro holds every phrase. */
+      function introSays(phrases: readonly Phrase[]): boolean {
+        return scenariosIntro().some((block) => missingPhrases(block, phrases).length === 0);
+      }
+
+      // Round 4 guards: the blocks are POSIX sh and read exit statuses, and a stopped run leaves temp folders.
+      it('says in the Scenarios intro to run the blocks with sh (sh script.sh or sh -c), not the login shell', () => {
+        assert.ok(introSays([/`sh (script\.sh|-c)\b/, /\bnot with your login shell\b|\bnot (in|with) the login shell\b/i]));
+      });
+
+      it('says in the Scenarios intro not to turn on set -e', () => {
+        assert.ok(introSays([/\b(don't|do not|never) turn on `set -e`/i]));
+      });
+
+      it('names the leftover hk-try.*, hk-names.* and hk-bad.* folders in the Scenarios intro, and says to delete them', () => {
+        assert.ok(introSays(['`hk-try.*`', '`hk-names.*`', '`hk-bad.*`', /\bdelete\b/i]));
+      });
+
+      it("says in scenario 5, step 2, that a can't read line on stderr means the list may be missing files", () => {
+        const scenario = scenarios().find((s) => /deleted/i.test(s.heading));
+        assert.ok(scenario, 'no deleted-file scenario');
+        const step = scenario.body.find((line) => line.startsWith('2. '));
+        assert.ok(step, 'the deleted-file scenario has no step 2');
+        assert.deepEqual(missingPhrases(step, ["`can't read`", /\bstderr\b/, /\bmay be missing files\b/i]), []);
+      });
+    });
+
+    describe('tools', () => {
+      /** The prose blocks of the whole guide, without code. */
+      function guideProse(): string[] {
+        return proseBlocks(guide());
+      }
+
+      // Review L6: other unzip builds don't take the options the blocks use.
+      it('says the blocks need Info-ZIP unzip', () => {
+        assert.ok(
+          guideProse().some((block) => block.includes('Info-ZIP') && /\bunzip\b/.test(block)),
+          'no paragraph names Info-ZIP unzip',
+        );
+      });
+
+      it('says to set zip_tool=python3 with another unzip, such as BusyBox', () => {
+        assert.ok(
+          guideProse().some((block) => block.includes('zip_tool=python3') && block.includes('BusyBox')),
+          'no paragraph says to set zip_tool=python3 with a BusyBox unzip',
+        );
+      });
+
+      // Review L9: tar on Windows reads entry names as patterns too.
+      it('says that tar on Windows reads names as patterns, so a name with [, * or ? needs the whole month extracted', () => {
+        assert.ok(
+          guideProse().some((block) => missingPhrases(block, [/\btar\b/, /\bpatterns?\b/i, /\bwhole month\b/i]).length === 0),
+          'no paragraph says tar reads names as patterns and to extract the whole month',
+        );
+      });
+    });
+
+    describe('Rules', () => {
+      it('numbers the rules 1 to 20, so Rules 18, 19 and 20 follow Rule 17', () => {
+        assert.deepEqual(
+          [...rules().keys()],
+          Array.from({ length: 20 }, (_, i) => i + 1),
+        );
+      });
+
+      const RULE_18: readonly (readonly [string, readonly Phrase[]])[] = [
+        [`names a month's archive ${ARCHIVE_NAME_PATTERN}`, [ARCHIVE_NAME_PATTERN]],
+        ['puts the archives in each storage root', [/\bstorage roots?\b/i]],
+        ["takes the month from the version's own timestamp", [/\bmonth\b/i, /\b(time ?stamp|stamp)\b/i]],
+        [`names the later parts of a month ${ARCHIVE_PART_PATTERN}`, [ARCHIVE_PART_PATTERN]],
+        ['names the entries as the plain layout names the files', [/\bentr(y|ies)\b/i, /\blayout\b/i]],
+        ['keeps sidecars as entries', [/\bsidecars?\b/i, /\bentr(y|ies)\b/i]],
+        ['says project.json stays a plain file', ['project.json', /\bplain file\b/i]],
+      ];
+      for (const [what, phrases] of RULE_18) {
+        it(`Rule 18 (archive layout) ${what}`, () => {
+          assert.deepEqual(missingPhrases(ruleProse(18), phrases), []);
+        });
+      }
+
+      const RULE_19: readonly (readonly [string, readonly Phrase[]])[] = [
+        ['says to match names exactly', [/\bexact(ly)?\b/i]],
+        ['says to escape [, * and ? in a name', [/\bescap/i, '`[`', '`*`', '`?`']],
+        ['says to retry a failed read up to three times', [/\b(retry|retries|again)\b/i, /\b(three|3)( more)? times\b/i]],
+        ['says never to write a restore target from a pipe', [/\bpipe\b/i, /\brestor/i]],
+        ['says a version in an archive and in a plain file counts once', [/\bplain\b/i, /\bonce\b/i]],
+        ['warns about names that differ only by case', [/\bdiffer/i, /\bcase\b/i]],
+        ['says to run view-drop before writing', ['view-drop', /\bwrit(e|es|ing)\b/i]],
+      ];
+      for (const [what, phrases] of RULE_19) {
+        it(`Rule 19 (reading archives) ${what}`, () => {
+          assert.deepEqual(missingPhrases(ruleProse(19), phrases), []);
+        });
+      }
+
+      // Review N6: "never" anywhere in the rule isn't enough, the sentence that names zipgrep must say it.
+      it('Rule 19 says never to use zipgrep, in one sentence', () => {
+        assert.ok(
+          sentences(ruleProse(19)).some((sentence) => sentence.includes('zipgrep') && /\bnever\b/i.test(sentence)),
+          'no sentence of Rule 19 holds both "zipgrep" and "never"',
+        );
+      });
+
+      // Review N2: the extension matches folders that differ only by case on a case-insensitive disk, the helpers don't.
+      it('Rule 19 says to look under the old spelling too after a folder rename that only changed case', () => {
+        assert.ok(
+          proseBlocks(ruleProse(19)).some((block) => missingPhrases(block, [/\brenam/i, /\bcase\b/i, /\bold spelling\b/i]).length === 0),
+          'no bullet of Rule 19 holds a rename, case and "old spelling"',
+        );
+      });
+
+      // Review N4: the numbers of Rule 18 come from the writer's tunables.
+      for (const [what, text] of [
+        ['the entry limit of a part', `${entryLimitText()} entries`],
+        ['the size limit of a part', sizeLimitText()],
+        ['how long a damaged copy is kept', damagedKeepText()],
+      ] as const) {
+        it(`Rule 18 gives ${what} as ARCHIVE_TUNABLES does: ${text}`, () => {
+          assert.ok(ruleProse(18).includes(text), `Rule 18 doesn't say "${text}"`);
+        });
+      }
+
+      // Review N3: a lock moved aside while it is judged or broken.
+      it(`Rule 18 names the ${STALE_LOCK_SUFFIX} files next to the lock`, () => {
+        assert.ok(STALE_LOCK_SUFFIX.startsWith('.hk-'), `the code's suffix is "${STALE_LOCK_SUFFIX}"`);
+        assert.ok(ruleProse(18).includes(STALE_LOCK_SUFFIX), `Rule 18 doesn't name ${STALE_LOCK_SUFFIX}`);
+      });
+
+      it('Rule 20 says never to modify an archive', () => {
+        assert.deepEqual(missingPhrases(ruleProse(20), [/\b(never|don't|do not)\b/i, /\b(modify|change|edit)\b/i, /\barchives?\b/i]), []);
+      });
+
+      it('Rule 20 names zip -d, zip -u and zip -m', () => {
+        assert.deepEqual(missingPhrases(ruleProse(20), ['zip -d', 'zip -u', 'zip -m']), []);
+      });
+
+      it("Rule 8 says to look for the name in the month's archive before the ln", () => {
+        assert.deepEqual(missingPhrases(ruleProse(8), [/\barchive\b/i, /\bmonth/i, /\bbefore\b/i, '`ln`']), []);
+      });
+
+      it('Rule 10 says checkpoints are still written as plain files, and History Keeper moves them into the archive', () => {
+        assert.deepEqual(
+          missingPhrases(ruleProse(10), [/\bplain files?\b/i, /\barchive\b/i, /\b(History Keeper|the extension)\b/, /\b(moves?|sweeps?)\b/i]),
+          [],
+        );
+      });
+
+      it('Rule 13 says to delete a checkpoint of yours only while it is a plain file, else to ask the user to delete it in the History view', () => {
+        assert.deepEqual(missingPhrases(ruleProse(13), [/\bplain file\b/i, /\bask the user\b/i, 'History view']), []);
+      });
+
+      it('Rule 16 names the Windows tools tar, Select-String and New-Item -ItemType HardLink, applied by hand', () => {
+        assert.deepEqual(missingPhrases(ruleProse(16), [/\btar(\.exe)?\b/, 'Select-String', 'New-Item -ItemType HardLink', /\bby hand\b/i]), []);
+      });
+    });
+
+    describe('Settings', () => {
+      const ID = 'historyKeeper.storage.archive';
+
+      /** The guide's row for storage.archive. Fails the test when the Settings table has none. */
+      function archiveRow(): string[] {
+        const table = docTables(sectionText(guide(), 'Settings')).find((t) => (t.header[0] ?? '').toLowerCase() === 'setting');
+        assert.ok(table, '## Settings has no table that starts with a Setting column');
+        const row = table.rows.find((cells) => codeSpans(cells[0] ?? '')[0] === ID);
+        assert.ok(row, `the Settings table has no row for ${ID}`);
+        return row;
+      }
+
+      it('lists historyKeeper.storage.archive in the Settings table', () => {
+        archiveRow();
+      });
+
+      it('gives historyKeeper.storage.archive every value package.json gives', () => {
+        const values = (settingSchema(ID).enum ?? []).map(String);
+        assert.ok(values.length > 0, `package.json gives ${ID} no enum`);
+        const spans = codeSpans(archiveRow()[1] ?? '');
+        assert.deepEqual(
+          values.filter((value) => !spans.includes(value)),
+          [],
+        );
+      });
+
+      it('gives historyKeeper.storage.archive the default package.json gives', () => {
+        assert.equal(unquoteCell(archiveRow()[2] ?? ''), String(settingSchema(ID).default));
+      });
+
+      it('names historyKeeper.storage.archive in the list of settings to leave alone', () => {
+        const lines = sectionLines('Settings');
+        const intro = lines.findIndex((line) => /^Leave these alone\b/.test(line));
+        assert.ok(intro >= 0, 'no "Leave these alone" line under ## Settings');
+        const items = lines.slice(intro + 1).filter((line) => line.startsWith('- '));
+        assert.ok(
+          items.some((item) => item.includes(`\`${ID}\``)),
+          `no leave-alone item names \`${ID}\``,
+        );
+      });
+    });
+
+    describe('Checklist', () => {
+      /** The checklist's items. */
+      function items(): string[] {
+        return sectionLines('Checklist').filter((line) => line.startsWith('- [ ] '));
+      }
+
+      /** True when some checklist item matches every phrase. */
+      function hasItem(phrases: readonly Phrase[]): boolean {
+        return items().some((item) => missingPhrases(item, phrases).length === 0);
+      }
+
+      it('has an item that you read archives only through a view or the helpers', () => {
+        assert.ok(hasItem([/\barchives?\b/i, /\bview\b/i, /\bhelpers?\b|zip_get|zip_versions/i]));
+      });
+
+      it('has an item that you modified no archive', () => {
+        assert.ok(hasItem([/\barchives?\b/i, /\b(modif\w*|chang\w*|edit\w*)\b/i, /\b(no|not|never)\b/i]));
+      });
+
+      it("has an item that you checked the month's archive before each ln", () => {
+        assert.ok(hasItem([/\bmonth/i, /\barchive\b/i, '`ln`']));
+      });
+
+      it('has an item that you deleted checkpoints of your own only while they were plain files', () => {
+        assert.ok(hasItem([/\bdelet/i, /\bcheckpoints?\b/i, /\bplain\b/i]));
+      });
+
+      it('still says "of yours" in the item about .hk-tmp files', () => {
+        assert.ok(hasItem(['.hk-tmp', 'of yours']));
+      });
+    });
+
+    describe('shell blocks', () => {
+      it('runs neither zipgrep nor zip -d, -u or -m in any sh block', () => {
+        const found = docCodeBlocks(guide())
+          .filter((block) => block.lang === 'sh')
+          .flatMap((block) => archiveChangingLines(block.body));
+        assert.deepEqual(found, []);
+      });
+    });
+
+    it('gives only archive names the code reads, like history-2026-12.2.zip', () => {
+      assert.deepEqual(unreadableArchiveNames(guide()), []);
+    });
+  });
+});
+
+describe('the archive-changing command check', () => {
+  it('finds zipgrep', () => {
+    assert.deepEqual(archiveChangingLines('zipgrep parseConfig "$zip"'), ['zipgrep parseConfig "$zip"']);
+  });
+
+  it('finds zip -d, zip -u and zip -m, also combined with or after other options', () => {
+    const lines = ['zip -d a.zip x', 'zip -u a.zip x', 'zip -m a.zip x', 'zip -qd a.zip x', 'zip -q -m a.zip x', '  && /usr/bin/zip --delete a.zip x'];
+    assert.deepEqual(archiveChangingLines(lines.join('\n')), lines);
+  });
+
+  it('lets unzip, the helpers, variables named zip and names ending in .zip through', () => {
+    const script = [
+      'unzip -q -n "$zip" -d "$view"',
+      'unzip -Z1 history-2026-12.zip',
+      'zip_names "$zip" | grep -Fxq -e "$entry"',
+      'for zip in $(zips); do zip_get "$zip" "$entry" "$tmp" -d; done',
+      '${zip} -d',
+      'python3 -I -m zipfile -l "$zip"',
+      'zip -r out.zip dir',
+    ].join('\n');
+    assert.deepEqual(archiveChangingLines(script), []);
   });
 });
