@@ -5,9 +5,11 @@
 // Inodes: the bridge gives each file it sees a stable `ino`. A file that is created, or renamed over, gets a new one; a
 // rename keeps the moved file's. A handle keeps its inode, so after a rename over its path or a delete it reads and
 // writes a detached copy, as an open file on disk does. A change made through the fake (not the port) counts as a write
-// in place: same `ino`, new mtime. `link` makes a copy with the same `ino` (only lock put-back uses it). mtimes come from
-// the archive host's clock and never repeat, so two writes in one fake millisecond keep their stamps apart, as the Node
-// port's microsecond mtimes do.
+// in place: same `ino`, new mtime. `link` makes a copy with the same `ino`. mtimes come from the archive host's clock and
+// never repeat, so two writes in one fake millisecond keep their stamps apart, as the Node port's microsecond mtimes do.
+//
+// Volumes: on a fake disk built with `volumes`, `link` and `rename` between two volumes reject as `io` with an `EXDEV`
+// cause, as link(2) and rename(2) do across devices. `link` onto a taken name rejects as `exists` first, as link(2) does.
 import * as path from 'node:path';
 import { ArchiveError } from '../../../src/core/archive/ports';
 import type { ArchiveFiles, ArchiveHandle, FileStamp } from '../../../src/core/archive/ports';
@@ -65,6 +67,19 @@ function ioError(code: string, op: string, filePath: string): ArchiveError {
   return new ArchiveError('io', filePath, `${code}: ${op} ${filePath}`, errnoError(code, op, filePath));
 }
 
+/**
+ * The error the Node port gives for a failed call with errno `code` (EPERM, ENOTSUP, EXDEV...): an `ArchiveError` `io`
+ * with the Node error as cause. For `failNext` and `failWhere`.
+ */
+export function portError(code: string, op: string, filePath: string): ArchiveError {
+  return ioError(code, op, filePath);
+}
+
+/** The first half of `data`, at least one byte short of the whole. */
+function halfOf(data: Uint8Array): Uint8Array {
+  return data.slice(0, Math.floor(data.length / 2));
+}
+
 /** The archive port of the storage tests, on the same files as a `FakeFileSystem`. Posix paths. */
 export class FakeArchiveFiles implements ArchiveFiles {
   /** Every call, in order. */
@@ -73,10 +88,14 @@ export class FakeArchiveFiles implements ArchiveFiles {
   before: ((call: ArchiveCall) => void | Promise<void>) | undefined;
   /** How many handles are open now. */
   openHandles = 0;
+  /** A file system that reports inode 0 for every folder (some network and FUSE mounts do): `stamp` of a folder says so. */
+  zeroFolderInodes = false;
   private readonly inodes = new Map<string, Inode>();
   /** Inode numbers of folders and links, which `stamp` describes too. */
   private readonly otherInodes = new Map<string, bigint>();
-  private readonly failures: { readonly op: ArchiveOp; readonly path: string | undefined; readonly error: Error }[] = [];
+  private readonly failures: { readonly op: ArchiveOp; readonly match: (call: ArchiveCall) => boolean; readonly error: Error }[] = [];
+  /** Matchers of writes that stop part way. Each is used once. */
+  private readonly partialWrites: ((call: ArchiveCall) => boolean)[] = [];
   private nextIno = 100n;
   private lastMtime = 0;
 
@@ -115,7 +134,24 @@ export class FakeArchiveFiles implements ArchiveFiles {
 
   /** Makes the next call of `op` (on `filePath`, when given) reject with `error`, by default an `ArchiveError` `io` (EIO). */
   failNext(op: ArchiveOp, filePath?: string, error?: Error): void {
-    this.failures.push({ op, path: filePath, error: error ?? ioError('EIO', `injected ${op}`, filePath ?? '') });
+    this.failures.push({ op, match: (call) => filePath === undefined || call.path === filePath, error: error ?? ioError('EIO', `injected ${op}`, filePath ?? '') });
+  }
+
+  /**
+   * Makes the next call of `op` that `match` accepts reject with `error`, by default an `ArchiveError` `io` (EIO). For a
+   * call whose path the test can't know, like a temp file's: `match` sees the recorded call, `to` included.
+   */
+  failWhere(op: ArchiveOp, match: (call: ArchiveCall) => boolean, error?: Error): void {
+    this.failures.push({ op, match, error: error ?? ioError('EIO', `injected ${op}`, '') });
+  }
+
+  /**
+   * Makes the next `createExclusive` with data, or handle `write`, that `match` accepts stop part way, as a write to a
+   * full disk does: the first half of its bytes lands in the file, and the call rejects as `io` with an `ENOSPC` cause.
+   * Those bytes stay. Used once.
+   */
+  failPartWay(match: (call: ArchiveCall) => boolean): void {
+    this.partialWrites.push(match);
   }
 
   /** The `ino` the port gives the file at `filePath` now, or undefined when no file is there. */
@@ -153,12 +189,17 @@ export class FakeArchiveFiles implements ArchiveFiles {
   }
 
   async createExclusive(filePath: string, data?: Uint8Array): Promise<ArchiveHandle> {
-    await this.enter({ op: 'createExclusive', path: filePath });
+    const call: ArchiveCall = { op: 'createExclusive', path: filePath };
+    await this.enter(call);
     if (this.fs.leafKind(filePath) !== undefined) {
       throw new ArchiveError('exists', filePath, `${filePath} exists.`);
     }
     this.requireParent(filePath, 'createExclusive');
-    this.fs.placeBytes(filePath, Uint8Array.from(data ?? new Uint8Array(0)));
+    const partial = data !== undefined && data.length > 0 && this.takePartial(call);
+    this.fs.placeBytes(filePath, Uint8Array.from(partial ? halfOf(data) : (data ?? new Uint8Array(0))));
+    if (partial) {
+      throw ioError('ENOSPC', 'injected createExclusive part way', filePath);
+    }
     return this.handle(filePath, this.mustInode(filePath), true);
   }
 
@@ -172,6 +213,9 @@ export class FakeArchiveFiles implements ArchiveFiles {
       return undefined;
     }
     const key = `${kind}:${this.fs.identityOf(filePath)}`;
+    if (this.zeroFolderInodes) {
+      return { dev: 1n, ino: 0n, size: 0, mtimeMs: this.clock.time };
+    }
     const ino = this.otherInodes.get(key) ?? this.newIno();
     this.otherInodes.set(key, ino);
     return { dev: 1n, ino, size: 0, mtimeMs: this.clock.time };
@@ -198,6 +242,9 @@ export class FakeArchiveFiles implements ArchiveFiles {
     if (this.fs.leafKind(to) === 'folder') {
       throw ioError('EISDIR', 'rename', to);
     }
+    if (this.fs.onDifferentVolumes(from, to)) {
+      throw ioError('EXDEV', 'rename', to);
+    }
     this.requireParent(to, 'rename');
     const moving = this.mustInode(from);
     this.detach(to);
@@ -218,6 +265,9 @@ export class FakeArchiveFiles implements ArchiveFiles {
       throw new ArchiveError('exists', newPath, `${newPath} exists.`);
     }
     this.requireParent(newPath, 'link');
+    if (this.fs.onDifferentVolumes(existing, newPath)) {
+      throw ioError('EXDEV', 'link', newPath);
+    }
     const source = this.mustInode(existing);
     const copy = Uint8Array.from(source.data);
     this.fs.placeBytes(newPath, copy);
@@ -345,13 +395,23 @@ export class FakeArchiveFiles implements ArchiveFiles {
     if (this.before !== undefined) {
       await this.before(call);
     }
-    const index = this.failures.findIndex((failure) => failure.op === call.op && (failure.path === undefined || failure.path === call.path));
+    const index = this.failures.findIndex((failure) => failure.op === call.op && failure.match(call));
     if (index >= 0) {
       const [failure] = this.failures.splice(index, 1);
       if (failure !== undefined) {
         throw failure.error;
       }
     }
+  }
+
+  /** Whether `call` is the one a `failPartWay` waits for; that matcher is then used up. */
+  private takePartial(call: ArchiveCall): boolean {
+    const index = this.partialWrites.findIndex((match) => match(call));
+    if (index < 0) {
+      return false;
+    }
+    this.partialWrites.splice(index, 1);
+    return true;
   }
 
   /** New bytes for `inode`: on the fake disk too while it is the file at its path. */
@@ -390,13 +450,19 @@ export class FakeArchiveFiles implements ArchiveFiles {
         return inode.data.slice(position, position + length);
       },
       write: async (position, data) => {
-        await this.enter({ op: 'write', path: filePath, position, length: data.length });
+        const call: ArchiveCall = { op: 'write', path: filePath, position, length: data.length };
+        await this.enter(call);
         check('write', true);
         this.isLive(inode);
-        const next = new Uint8Array(Math.max(inode.data.length, position + data.length));
+        const partial = data.length > 0 && this.takePartial(call);
+        const written = partial ? halfOf(data) : data;
+        const next = new Uint8Array(Math.max(inode.data.length, position + written.length));
         next.set(inode.data);
-        next.set(data, position);
+        next.set(written, position);
         this.store(inode, next);
+        if (partial) {
+          throw ioError('ENOSPC', 'injected write part way', filePath);
+        }
       },
       truncate: async (length) => {
         await this.enter({ op: 'truncate', path: filePath, length });

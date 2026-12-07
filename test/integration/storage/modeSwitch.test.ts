@@ -1,8 +1,10 @@
 // Switching storage.mode and storage.folder: storageSettingsChanged, and applyStorageSettings with and without moving.
+// New versions go into month archives (the default), and the moves take them along.
 import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { PROJECT_FILE, PROJECT_HISTORY_FOLDER, type FileHistory } from '../../../src/model';
+import { basename, dirname, join, relative } from 'node:path';
+import { EXTERNAL_FOLDER, META_SUFFIX, PROJECT_FILE, PROJECT_HISTORY_FOLDER, type FileHistory } from '../../../src/model';
+import { archiveFilesIn, assertArchived, entryNamesIn, versionFolderOf } from './archiveHelpers';
 import {
   cleanupStorage,
   externalDir,
@@ -36,12 +38,6 @@ describe('storage: switching modes', () => {
 
   beforeEach(async () => {
     env = await setUpStorage();
-    // A storage move refuses roots that hold archives in this version, so these tests keep plain versions. They start
-    // from an empty storage folder of their own: the window's default one may hold the archive of `_external`, which
-    // other tests' saves of files outside the folders fill, and a move takes `_external` along.
-    await usePlainFiles();
-    await setSetting('storage.folder', tempDir('switch-base'));
-    await env.store.applyStorageSettings(false);
     id = unique();
   });
   afterEach(cleanupStorage);
@@ -70,7 +66,9 @@ describe('storage: switching modes', () => {
     assert.deepEqual(versionKeys(await env.store.listFiles(env.alpha)), before);
   });
 
-  it('moves the sidecar of a checkpoint with its version', async () => {
+  it('moves the sidecar of a plain checkpoint with its version', async () => {
+    // The plain layout on disk is the point here: the archived case is the next test.
+    await usePlainFiles();
     const source = writeSource(join(env.alpha.root, 'src', `hk-switch-${id}.ts`), `checkpoint ${id}\n`);
     const version = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Before the move', source: 'agent' }));
     assert.ok(existsSync(sidecarPath(version.versionPath)), 'the checkpoint has no sidecar before the move');
@@ -84,6 +82,28 @@ describe('storage: switching modes', () => {
       { kind: listed?.kind, note: listed?.note, source: listed?.source, versionPath: listed?.versionPath },
       { kind: 'checkpoint', note: 'Before the move', source: 'agent', versionPath: moved },
     );
+  });
+
+  it("moves an archived checkpoint with its sidecar entry into the folder root's archive of its month", async () => {
+    const source = writeSource(join(env.alpha.root, 'src', `hk-switch-${id}.ts`), `checkpoint ${id}\n`);
+    const version = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Before the move', source: 'agent' }));
+    const before = assertArchived(version, 'setup: the checkpoint');
+    const folder = tempDir('switch-archived');
+    await useFolderMode(env.store, folder, true);
+    const root = folderRoot(folder, env.alpha);
+    const moved = join(root, relative(alphaHistory(), version.versionPath));
+    const [listed] = await env.store.listVersions(source);
+    assert.deepEqual(
+      { kind: listed?.kind, note: listed?.note, source: listed?.source, versionPath: listed?.versionPath },
+      { kind: 'checkpoint', note: 'Before the move', source: 'agent', versionPath: moved },
+    );
+    const after = assertArchived({ ...version, versionPath: moved }, 'the moved checkpoint');
+    assert.ok(
+      (await entryNamesIn(after.archivePath)).includes(`${before.entryName}${META_SUFFIX}`),
+      `the sidecar entry ${before.entryName}${META_SUFFIX} is not in ${after.archivePath}`,
+    );
+    assert.ok(listed);
+    assert.equal(new TextDecoder().decode(await env.store.readVersion(listed)), `checkpoint ${id}\n`);
   });
 
   it('moves the history back into alpha/.history when switching from folder to project mode', async () => {
@@ -131,18 +151,30 @@ describe('storage: switching modes', () => {
     await env.store.applyStorageSettings(false);
     const notes = writeSource(join(env.outside, `hk-switch-${id}.txt`), `outside ${id}\n`);
     const version = savedVersion(await env.store.saveVersion(notes, { kind: 'save' }));
-    assert.ok(existsSync(version.versionPath), 'no version in the first folder');
+    // An outside version goes into the month's archive directly in `_external`.
+    const archived = assertArchived(version, 'setup: the outside version in the first folder');
+    assert.equal(dirname(archived.archivePath), join(first, EXTERNAL_FOLDER), 'setup: the archive is not directly in _external');
     await setSetting('storage.folder', second);
     await env.store.applyStorageSettings(true);
-    const moved = join(externalDir(second, dirname(notes)), basename(version.versionPath));
-    assert.ok(existsSync(moved), `the outside version is not at ${moved}`);
-    assert.ok(!existsSync(version.versionPath), 'the outside version is still in the first folder');
+    const moved = join(second, EXTERNAL_FOLDER, relative(join(first, EXTERNAL_FOLDER), version.versionPath));
+    const listed = await env.store.listVersions(notes);
+    assert.deepEqual(
+      listed.map((item) => item.versionPath),
+      [moved],
+    );
+    assert.equal(dirname(assertArchived({ ...version, versionPath: moved }, 'the moved version').archivePath), join(second, EXTERNAL_FOLDER));
+    assert.equal(versionFolderOf(moved), externalDir(second, dirname(notes)), 'the moved version is not in the folder that mirrors the outside file');
+    assert.deepEqual(archiveFilesIn(join(first, EXTERNAL_FOLDER)), [], 'an archive is still in the first folder');
+    const [movedVersion] = listed;
+    assert.ok(movedVersion);
+    assert.equal(new TextDecoder().decode(await env.store.readVersion(movedVersion)), `outside ${id}\n`);
   });
 
   it('fires one change without source paths when applying the settings', async () => {
     await setSetting('storage.mode', 'folder');
     await setSetting('storage.folder', tempDir('switch-event'));
-    // The switch in `beforeEach` gives watcher events of its own, 200 ms late: they must not count as this apply's.
+    // `setUpStorage` put alpha's `.history` back, which gives watcher events of their own, about 200 ms late: they must
+    // not count as this apply's.
     await untilQuiet(recordChanges(env.store));
     const changes = recordChanges(env.store);
     await env.store.applyStorageSettings(false);

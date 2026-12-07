@@ -1,6 +1,6 @@
 // Monthly archives as the integration tests see them: whether a version path runs through an archive file, the archive's
 // entries read straight from disk with the archive layer (not through the store), the version texts of a file on disk in
-// both layouts, and the store's log lines.
+// both layouts, the store's log lines, and the wait for the store's work in the background.
 import * as assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, parse, relative, sep } from 'node:path';
@@ -149,6 +149,33 @@ export async function versionTextsOnDisk(store: HistoryStore, sourcePath: string
  * warnings can't be seen otherwise.
  */
 export function storeLogLines(api: HistoryKeeperApi): string[] {
+  const { storage, hooks } = logLists(api);
+  return [...storage, ...hooks];
+}
+
+/** Where `storeLogLines` stood at one moment: the length of each of the two lists it joins. */
+export interface LogMark {
+  readonly storage: number;
+  readonly hooks: number;
+}
+
+/**
+ * Marks the current end of the store's and section B's log lists, for `storeLogLinesSince`. One length of the joined
+ * list can't serve as a mark: a store line logged later lands before the hooks lines, so slicing by it would miss it.
+ */
+export function logMark(api: HistoryKeeperApi): LogMark {
+  const { storage, hooks } = logLists(api);
+  return { storage: storage.length, hooks: hooks.length };
+}
+
+/** The store's lines logged after `mark`, followed by section B's lines logged after it. */
+export function storeLogLinesSince(api: HistoryKeeperApi, mark: LogMark): string[] {
+  const { storage, hooks } = logLists(api);
+  return [...storage.slice(mark.storage), ...hooks.slice(mark.hooks)];
+}
+
+/** The two log lists apart, failing when the storage section gives the tests no `logged` list. */
+function logLists(api: HistoryKeeperApi): { readonly storage: string[]; readonly hooks: string[] } {
   const storage = api.test?.storage as { readonly logged?: unknown } | undefined;
   const hooks = api.test?.hooks as { readonly logged?: unknown } | undefined;
   const lines = (value: unknown): string[] => (Array.isArray(value) ? value.filter((line): line is string => typeof line === 'string') : []);
@@ -156,5 +183,34 @@ export function storeLogLines(api: HistoryKeeperApi): string[] {
     storage !== undefined && Array.isArray(storage.logged),
     "api.test.storage.logged is missing: the store's log lines can't be read by the tests",
   );
-  return [...lines(storage.logged), ...lines(hooks?.logged)];
+  return { storage: lines(storage.logged), hooks: lines(hooks?.logged) };
+}
+
+/** How long `untilStoreIdle` gives the file watcher to report changes that already happened. */
+const WATCHER_EVENT_MS = 300;
+
+/**
+ * Waits for the store's work in the background, `api.test.storage.idle()`: the migration of plain versions into archives
+ * (at activation, and each time `storage.archive` goes back to `monthly`), the sweep of agent checkpoints (running or
+ * timed) and Unpack. A test that puts alpha's `.history` back from the tracked fixture waits for it first, so a migration
+ * still running can't take the fresh copy's versions into an archive. Fails when the storage section gives the tests no
+ * `idle`, since that wait can't be done otherwise.
+ *
+ * `idle()` only knows the work that has started. The file watcher reports a change some time after it happened, and the
+ * sweep check it arms is new work. So the helper first gives pending events time to arrive, then waits for `idle()`, then
+ * waits once more and asks `idle()` again, for events that the first round of work itself caused (its claims and writes).
+ */
+export async function untilStoreIdle(api: HistoryKeeperApi): Promise<void> {
+  const storage = api.test?.storage as { readonly idle?: unknown } | undefined;
+  const idle = storage?.idle;
+  assert.ok(
+    typeof idle === 'function',
+    "api.test.storage.idle is missing: the tests can't wait for the store's migration and sweep to finish before they put alpha's .history back",
+  );
+  const waitForIdle = (): Promise<unknown> => (idle as () => Promise<unknown>).call(storage);
+  const eventsArrive = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, WATCHER_EVENT_MS));
+  await eventsArrive();
+  await waitForIdle();
+  await eventsArrive();
+  await waitForIdle();
 }

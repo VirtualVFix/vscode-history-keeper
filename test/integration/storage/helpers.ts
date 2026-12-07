@@ -10,7 +10,7 @@ import { ConfigurationTarget, extensions, workspace, type Disposable } from 'vsc
 import { CONFIG_SECTION, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryChange, HistoryKeeperApi, HistoryStore, SaveOutcome } from '../../../src/contracts';
 import { PROJECT_HISTORY_FOLDER, type ProjectInfo, type Version } from '../../../src/model';
-import { archivedAt } from './archiveHelpers';
+import { archivedAt, untilStoreIdle } from './archiveHelpers';
 
 /** What a storage test works with. */
 export interface StorageEnv {
@@ -53,6 +53,8 @@ export async function storageEnv(): Promise<StorageEnv> {
  */
 export async function setUpStorage(): Promise<StorageEnv> {
   const env = await storageEnv();
+  // The migration at activation, or one an earlier test file started, must not take the fresh copy into an archive.
+  await untilStoreIdle(env.api);
   restoreAlphaHistory(env.alpha.root);
   await setSetting('enabled', 'never');
   await setSetting('captureExternalChanges', 'off');
@@ -172,8 +174,8 @@ export function savedVersion(outcome: SaveOutcome): Version {
 }
 
 /**
- * Sets `storage.archive` to `off` until `cleanupStorage`, so new versions are plain files: for tests of the plain layout
- * on disk, and of renames and storage moves, which this version refuses for history in archives.
+ * Sets `storage.archive` to `off` until `cleanupStorage`, so new versions are plain files and the sweep leaves plain
+ * agent checkpoints alone: for tests of the plain layout on disk.
  */
 export async function usePlainFiles(): Promise<void> {
   await setSetting('storage.archive', 'off');
@@ -343,6 +345,9 @@ export async function cleanupStorage(): Promise<void> {
       await restore();
     }
     await env.store.applyStorageSettings(false);
+    // `storage.archive` back to `monthly` starts a migration, and a plain agent checkpoint has a sweep timed: both end
+    // before alpha's `.history` is put back below.
+    await untilStoreIdle(env.api);
   } finally {
     for (const path of trackedPaths) {
       removeQuietly(path);

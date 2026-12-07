@@ -10,7 +10,7 @@ import { createDefaultUi } from './ui';
 export const activateTree: ActivateTree = (context, store, log) => {
   const ui = createDefaultUi();
   const tree = new HistoryTree(context.workspaceState, store, log);
-  context.subscriptions.push(tree, ...registerTreeCommands(tree, ui));
+  context.subscriptions.push(tree, ...registerTreeCommands(tree, store, ui));
   if (context.extensionMode !== ExtensionMode.Test) {
     return { selection: tree };
   }

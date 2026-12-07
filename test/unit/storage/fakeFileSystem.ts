@@ -78,6 +78,8 @@ interface FakeLink {
   readonly link: string;
   /** The folder or file it points to. */
   readonly target: string;
+  /** A bind mount: the folder under a second path, which `realPath` can't tell from a folder of its own. */
+  readonly bind?: boolean;
 }
 
 /**
@@ -105,6 +107,8 @@ export class FakeFileSystem implements HistoryFileSystem {
   private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
   /** Symbolic links to folders, keyed by `fold(link)`. */
   private readonly links = new Map<string, FakeLink>();
+  /** Paths (and what is below them) whose real path can't be told. */
+  private readonly unresolved: string[] = [];
   private clock = 1_000_000;
 
   constructor(private readonly options: FakeOptions = {}) {}
@@ -130,6 +134,22 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.addFolder(path.posix.dirname(this.real(linkPath)));
     const link = path.posix.join(this.real(path.posix.dirname(linkPath)), path.posix.basename(linkPath));
     this.links.set(this.fold(link), { link, target: targetPath });
+  }
+
+  /**
+   * Makes `mountPath` a second path of the folder `targetPath`, as a bind mount does: every path through it reaches the
+   * folder, it lists as a folder, and its stamp is the folder's. `realPath` does not resolve it, so the two paths look
+   * like different folders to anything that goes by real paths.
+   */
+  bind(mountPath: string, targetPath: string): void {
+    this.addFolder(path.posix.dirname(this.real(mountPath)));
+    const link = path.posix.join(this.real(path.posix.dirname(mountPath)), path.posix.basename(mountPath));
+    this.links.set(this.fold(link), { link, target: targetPath, bind: true });
+  }
+
+  /** Makes `realPath` reject for `somePath` and everything below it, as it does for a link that leads nowhere. */
+  unresolvable(somePath: string): void {
+    this.unresolved.push(somePath);
   }
 
   /** The folder or file a link points to, or undefined when no link is at the path. */
@@ -249,6 +269,11 @@ export class FakeFileSystem implements HistoryFileSystem {
   /** The names directly in a folder, as `readDirectory` lists them. Not logged. */
   namesIn(folderPath: string): string[] {
     return this.listing(folderPath).map(([name]) => name);
+  }
+
+  /** Whether two paths (parents' links resolved) sit on different volumes of `FakeOptions.volumes`. Not logged. */
+  onDifferentVolumes(a: string, b: string): boolean {
+    return this.crossesVolumes(this.resolveLink(a), this.resolveLink(b));
   }
 
   /** Makes the next rename that `match` accepts delete its target, as VS Code's does, and then reject. */
@@ -448,9 +473,9 @@ export class FakeFileSystem implements HistoryFileSystem {
       return [];
     }
     const entries: [string, ListedEntryType][] = [];
-    for (const { link } of this.links.values()) {
+    for (const { link, bind: bound } of this.links.values()) {
       if (this.key(path.posix.dirname(link)) === this.key(folderPath)) {
-        entries.push([path.posix.basename(link), this.files.has(this.key(link)) ? 'fileLink' : 'symlink']);
+        entries.push([path.posix.basename(link), bound ? 'directory' : this.files.has(this.key(link)) ? 'fileLink' : 'symlink']);
       }
     }
     for (const [key, folder] of this.folders) {
@@ -473,7 +498,11 @@ export class FakeFileSystem implements HistoryFileSystem {
 
   async realPath(somePath: string): Promise<string> {
     this.log({ op: 'realPath', path: somePath });
-    return this.real(somePath);
+    const key = this.fold(somePath);
+    if (this.unresolved.some((blocked) => key === this.fold(blocked) || key.startsWith(this.fold(blocked) + '/'))) {
+      throw new Error(`ENOENT: can't resolve ${somePath}`);
+    }
+    return this.real(somePath, false);
   }
 
   // Internals.
@@ -488,12 +517,14 @@ export class FakeFileSystem implements HistoryFileSystem {
     return this.options.caseInsensitive === true ? somePath.toLowerCase() : somePath;
   }
 
-  /** The path with every link in it replaced by its target. */
-  private real(somePath: string): string {
+  /** The path with every link in it replaced by its target; bind mounts too unless `binds` is false. */
+  private real(somePath: string, binds = true): string {
     let current = somePath;
     for (let step = 0; this.links.size > 0; step += 1) {
       const key = this.fold(current);
-      const hit = [...this.links.values()].find(({ link }) => key === this.fold(link) || key.startsWith(this.fold(link) + '/'));
+      const hit = [...this.links.values()].find(
+        ({ link, bind: bound }) => (binds || bound !== true) && (key === this.fold(link) || key.startsWith(this.fold(link) + '/')),
+      );
       if (hit === undefined) {
         return current;
       }
@@ -508,7 +539,12 @@ export class FakeFileSystem implements HistoryFileSystem {
   /** The path with the links in its parents resolved, and its last name left alone. */
   private resolveLink(somePath: string): string {
     const parent = path.posix.dirname(somePath);
-    return parent === somePath ? somePath : path.posix.join(this.real(parent), path.posix.basename(somePath));
+    if (parent === somePath) {
+      return somePath;
+    }
+    const joined = path.posix.join(this.real(parent), path.posix.basename(somePath));
+    // A bind mount is a folder under another path, not a link: its last name leads to the folder.
+    return this.links.get(this.fold(joined))?.bind === true ? this.real(joined) : joined;
   }
 
   /** What is at a path whose parents are resolved, without following a link at the end. */

@@ -18,6 +18,7 @@ import {
   writeSource,
   type StorageEnv,
 } from './helpers';
+import { archivedPathOf } from './intakeHelpers';
 
 describe('storage: sidecars', () => {
   let env: StorageEnv;
@@ -62,10 +63,13 @@ describe('storage: sidecars', () => {
     writeLikeAgent(versionPath, `by hand ${id}\n`);
     writeLikeAgent(sidecarPath(versionPath), JSON.stringify({ kind: 'checkpoint', note: 'Agent was here', source: 'agent' }));
     const versions = await env.store.listVersions(source);
+    // An agent's checkpoint is swept into the month's archive once both files are quiet for 2 s: it is read at either path.
+    const sweptPath = archivedPathOf(join(env.alpha.root, PROJECT_HISTORY_FOLDER), versionPath);
     assert.deepEqual(
-      versions.map((version) => ({ versionPath: version.versionPath, kind: version.kind, note: version.note, source: version.source })),
-      [{ versionPath, kind: 'checkpoint', note: 'Agent was here', source: 'agent' }],
+      versions.map((version) => ({ kind: version.kind, note: version.note, source: version.source })),
+      [{ kind: 'checkpoint', note: 'Agent was here', source: 'agent' }],
     );
+    assert.ok([versionPath, sweptPath].includes(versions[0]?.versionPath ?? ''), `listed at ${versions[0]?.versionPath ?? 'nothing'}`);
   });
 
   it('reads the sidecar in versionAt', async () => {

@@ -5,10 +5,16 @@ import type { HistoryStore, Log } from '../contracts';
 import { displayText } from '../core/rules/encoding';
 import { errorText } from '../hooks/errorText';
 import { versionPathOf } from '../shared/historyUri';
+import { mayServeMoved, signatureOf, type BytesSignature } from './servedBytes';
+
+/** How many documents' served bytes are remembered. */
+const MAX_SERVED = 500;
 
 /** Serves `historykeeper:` URIs from the store. VS Code opens provider documents read-only. */
 export class HistoryDocuments implements TextDocumentContentProvider, Disposable {
   private readonly changes = new EventEmitter<Uri>();
+  /** What each document was last served, by URI. */
+  private readonly served = new Map<string, BytesSignature>();
   private readonly subscriptions: Disposable[];
   readonly onDidChange = this.changes.event;
 
@@ -28,14 +34,47 @@ export class HistoryDocuments implements TextDocumentContentProvider, Disposable
   /** The text of the version `uri` points to. */
   async provideTextDocumentContent(uri: Uri): Promise<string> {
     const versionPath = versionPathOf(uri);
-    const version = versionPath === undefined ? undefined : await this.store.versionAt(versionPath);
-    if (!version) {
+    const bytes = versionPath === undefined ? undefined : await this.bytesAt(uri, versionPath);
+    if (bytes === undefined) {
       throw new Error('This version no longer exists.');
     }
-    const bytes = await this.store.readVersion(version);
+    this.remember(uri, bytes);
     // Bytes that aren't lossless in a known encoding still open, with replacement characters: this text is for reading
     // only, and restore decides on its own whether the bytes are safe to write back.
     return displayText(bytes);
+  }
+
+  /** The bytes of the version at `versionPath`, or of the archived version it became since; undefined when neither is there. */
+  private async bytesAt(uri: Uri, versionPath: string): Promise<Uint8Array | undefined> {
+    const version = await this.store.versionAt(versionPath);
+    return version ? this.store.readVersion(version) : this.bytesOfMovedVersion(uri, versionPath);
+  }
+
+  /**
+   * The bytes of the archived version that the plain file at `versionPath` became, when an editor still holds its URI
+   * (the sweep or migration moved the file into an archive). Only when they are what this document showed before, or
+   * when it showed nothing yet (an editor restored after a reload): another version is never shown in its place.
+   */
+  private async bytesOfMovedVersion(uri: Uri, versionPath: string): Promise<Uint8Array | undefined> {
+    const moved = await this.store.versionMovedFrom(versionPath);
+    if (!moved) {
+      return undefined;
+    }
+    const bytes = await this.store.readVersion(moved);
+    return mayServeMoved(this.served.get(uri.toString()), signatureOf(bytes)) ? bytes : undefined;
+  }
+
+  /** Remembers the size and CRC-32 of the bytes served for `uri`, for `bytesOfMovedVersion`. Only the last `MAX_SERVED` URIs are kept. */
+  private remember(uri: Uri, bytes: Uint8Array): void {
+    const key = uri.toString();
+    this.served.delete(key);
+    this.served.set(key, signatureOf(bytes));
+    for (const oldest of this.served.keys()) {
+      if (this.served.size <= MAX_SERVED) {
+        break;
+      }
+      this.served.delete(oldest);
+    }
   }
 
   /**

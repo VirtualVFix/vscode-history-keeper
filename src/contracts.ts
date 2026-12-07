@@ -94,6 +94,17 @@ export interface MoveReport {
   readonly left: readonly string[];
 }
 
+/** What History: Unpack Archives did. */
+export interface UnpackReport {
+  /** How many versions became plain version files. */
+  readonly extracted: number;
+  /**
+   * Archived versions that stayed in their archive because something different was at their plain path, as paths
+   * through the archive. Each is also named in the log. Empty when every archive was unpacked.
+   */
+  readonly left: readonly string[];
+}
+
 /** A storage move that stopped part way, kept across reloads until it finishes or the user keeps both. */
 export interface PendingMove {
   /** Where the move started. */
@@ -183,6 +194,28 @@ export interface HistoryStore extends Disposable {
    * relocated again once they are sorted out.
    */
   relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport>;
+  /**
+   * Moves the agent checkpoints that are still plain version files (sidecar `"source": "agent"`, both files quiet for
+   * 2 s) into their month's archive, in every storage root this window may write as archives. Does nothing while
+   * `storage.archive` is `off`. A checkpoint whose name the archive holds with other bytes stays plain, with a warning.
+   */
+  sweep(): Promise<void>;
+  /**
+   * The archived version that a plain version file at `versionPath` became when the sweep or migration moved it into its
+   * month's archive: the entry of that name in that month's archives of the same storage root. Undefined when there is none.
+   */
+  versionMovedFrom(versionPath: string): Promise<Version | undefined>;
+  /**
+   * Turns every archive in the storage roots of this window that may be written back into plain version files, never
+   * replacing a file that is there: such a version stays in its archive and is reported in `left`. Each archive is then
+   * rewritten without what was extracted, or deleted when nothing is left. Fires one change.
+   */
+  unpackArchives(): Promise<UnpackReport>;
+  /**
+   * Whether any storage root of this window holds a month's archive, in every place a root holds history now (both
+   * places of a root whose move has begun).
+   */
+  holdsArchives(): Promise<boolean>;
 }
 
 /** The History view's selection, which Compare Selected reads when it runs from the palette. */

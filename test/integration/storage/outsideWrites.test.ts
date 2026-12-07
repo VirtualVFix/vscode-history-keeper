@@ -46,11 +46,12 @@ describe('storage: versions written from outside', function () {
     await waitForChange(changes, mainTs());
   });
 
-  it('fires onDidChange for src/main.ts when an agent writes a sidecar next to an existing version', async () => {
+  it('fires onDidChange for src/main.ts when a sidecar is written next to an existing version', async () => {
     const root = join(env.alpha.root, PROJECT_HISTORY_FOLDER);
     await untilWatched(env.store, root);
     const changes = recordChanges(env.store);
-    writeLikeAgent(sidecarPath(join(root, 'src', 'main_20261121100000.ts')), JSON.stringify({ kind: 'checkpoint', note: 'Agent note', source: 'agent' }));
+    // No `"source": "agent"`: with it, the sweep would take the fixture's version into an archive 2 s later.
+    writeLikeAgent(sidecarPath(join(root, 'src', 'main_20261121100000.ts')), JSON.stringify({ kind: 'checkpoint', note: 'Another window wrote this' }));
     await waitForChange(changes, mainTs());
   });
 

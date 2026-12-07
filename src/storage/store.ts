@@ -2,13 +2,13 @@
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
-import type { HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../contracts';
+import type { HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
 import { STATE_KEYS } from '../constants';
 import { DEFAULT_STORAGE_SUBFOLDER, PROJECT_HISTORY_FOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
-import { readSettings } from '../shared/settings';
+import { affectsSettings, readSettings } from '../shared/settings';
 import { NodeArchiveFiles, nodeArchiveHost } from './archiveFiles';
 import { createVscodeFileSystem } from './vscodeFileSystem';
 
@@ -74,8 +74,30 @@ export class VscodeHistoryStore implements HistoryStore {
       workspace.onDidChangeWorkspaceFolders(() => {
         void this.rebuildWatchers().then(() => this.emitter.fire({}));
       }),
+      // Archives of a project's own `.history` may be written once the workspace is trusted.
+      workspace.onDidGrantWorkspaceTrust(() => this.startMigration()),
+      workspace.onDidChangeConfiguration((event) => {
+        if (affectsSettings(event, 'storageArchive') && readSettings().storageArchive === 'monthly') {
+          this.startMigration();
+        }
+      }),
     );
     void this.rebuildWatchers();
+    this.startMigration();
+  }
+
+  /**
+   * Moves the plain versions of every root into archives, in the background. Each batch is a task of the core's write queue
+   * that waits for nothing else, so a save or the shutdown drain waits for the batch in progress at most. The core ends it
+   * at `dispose`. A failure is logged and ends only this run.
+   */
+  private startMigration(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.core.migrate().catch((error: unknown) => {
+      this.log.warn(`Couldn't move plain versions into archives: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   get target(): StorageTarget {
@@ -171,6 +193,27 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.relocate(oldRoot, project);
   }
 
+  sweep(): Promise<void> {
+    return this.core.sweep();
+  }
+
+  versionMovedFrom(versionPath: string): Promise<Version | undefined> {
+    return this.core.versionMovedFrom(versionPath);
+  }
+
+  /** Resolves when no migration, intake, sweep or unpack is running or waiting. For the integration tests, through the test hooks only. */
+  whenIdle(): Promise<void> {
+    return this.core.whenIdle();
+  }
+
+  unpackArchives(): Promise<UnpackReport> {
+    return this.core.unpack();
+  }
+
+  holdsArchives(): Promise<boolean> {
+    return this.core.holdsArchives();
+  }
+
   dispose(): void {
     this.disposed = true;
     this.generation += 1;
@@ -231,6 +274,8 @@ export class VscodeHistoryStore implements HistoryStore {
     if (uri.scheme !== 'file') {
       return;
     }
+    // A plain version or sidecar that an agent wrote is swept into its archive once it is quiet.
+    this.core.notePlainChange(this.rootPathOf(uri.fsPath) ?? uri.fsPath);
     const change = this.core.changeFor(uri.fsPath) ?? this.changeForRealPath(uri.fsPath);
     if (change !== undefined) {
       this.batcher.add(change);
