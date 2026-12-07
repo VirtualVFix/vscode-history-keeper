@@ -24,7 +24,10 @@ function freshFixture(name) {
 // User settings for every test window. VS Code 1.149 leaves focus in the chat input of a window that
 // lacks OS focus, so editor commands like deleteLines or undo miss the editor. Older builds ignore the key.
 // Files the tests delete are removed outright instead of landing in the user's Trash.
-const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true, 'files.enableTrash': false };
+// `historyKeeper.mergeWindow` is 0 so a test's idle() never waits for a version held for the end of a window: with
+// the real default of 5 s the multi-root suite takes about 32 minutes instead of 6, past CI's limit per attempt.
+// The window tests set their own value.
+const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true, 'files.enableTrash': false, 'historyKeeper.mergeWindow': 0 };
 
 // `trustWorkspace` leaves workspace trust on, with `extraSettings` added to the user settings: the restricted window needs both.
 // `extensionsDir` gives the window an extensions folder of its own and leaves installed extensions on, for the window that
