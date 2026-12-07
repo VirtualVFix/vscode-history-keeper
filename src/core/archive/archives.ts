@@ -6,6 +6,7 @@ import type { Log } from '../../contracts';
 import { asDirectory, closeQuietly, DirectoryCache, Hold, isKind, noop, viaPort } from './hold';
 import type { ArchiveDirectory, ArchiveWriter, HoldEnv } from './hold';
 import { LeftoverCleaner } from './leftovers';
+import { LockWaitLimit } from './lock';
 import { ARCHIVE_TUNABLES, ArchiveError } from './ports';
 import type { ArchiveFiles, ArchiveHandle, ArchiveHost, ArchiveTunables } from './ports';
 import { readArchive, readEntryData } from './reader';
@@ -37,6 +38,12 @@ interface HoldScope {
   active: boolean;
 }
 
+/**
+ * A step of `update` that runs under the lock after the path check of the run it follows passed (never when the task or the
+ * check failed), and once more for each rerun its own failure causes. It gets the task's value and the writer, and answers the final value.
+ */
+export type Landed<T> = (value: T, writer: ArchiveWriter) => Promise<T>;
+
 /** One try at reading an entry: its bytes, or the `unreadable` error, and whether the directory came from the cache. */
 type EntryRead = { data: Uint8Array; cached: boolean } | { data?: undefined; error: ArchiveError; cached: boolean };
 
@@ -47,6 +54,8 @@ export class Archives {
   private readonly leftovers: LeftoverCleaner;
   private readonly insideHold = new AsyncLocalStorage<HoldScope>();
   private queue: Promise<unknown> = Promise.resolve();
+  /** How many jobs of `exclusive` were started and haven't ended: the running one and the ones queued behind it. */
+  private unsettled = 0;
 
   constructor(private readonly deps: ArchivesDeps) {
     this.env = {
@@ -55,6 +64,7 @@ export class Archives {
       log: deps.log,
       tunables: { ...ARCHIVE_TUNABLES, ...deps.tunables },
       cache: this.cache,
+      lockLimit: new LockWaitLimit(deps.host),
       announce: (report) => this.announce(report),
     };
     this.leftovers = new LeftoverCleaner(this.env);
@@ -78,8 +88,8 @@ export class Archives {
    * The task runs again with a fresh writer on `conflict` or `moved`, up to `conflictRetries` times, so it decides only
    * from `w.directory`. An error the task throws comes out unchanged; errors of the files come out as `ArchiveError`.
    */
-  update<T>(archivePath: string, task: (w: ArchiveWriter) => Promise<T>): Promise<T> {
-    return this.exclusive(archivePath, () => this.withReruns(archivePath, task));
+  update<T>(archivePath: string, task: (w: ArchiveWriter) => Promise<T>, landed?: Landed<T>): Promise<T> {
+    return this.exclusive(archivePath, () => this.withReruns(archivePath, task, landed));
   }
 
   /**
@@ -98,6 +108,18 @@ export class Archives {
       });
       return report;
     });
+  }
+
+  /**
+   * From now on, every lock wait of this instance, the ones running and the ones still to start, ends at most `ms` after
+   * this call: a wait that can't get the lock by then throws `lockTimeout`. A pause inside a wait wakes at once to look
+   * again, and a second look at a live holder's lock that is cut short never breaks that lock. A later call with a later
+   * end doesn't lengthen it. It is one instance's limit rather than a second `Archives` with a short wait, so waits that
+   * already run when the store shuts down are cut short too, not only the ones that start afterwards. The queue behind a
+   * running hold counts as a wait: an update still queued at the end throws `lockTimeout`, the running hold is left alone.
+   */
+  limitLockWaits(ms: number): void {
+    this.env.lockLimit.limit(ms);
   }
 
   // Reads.
@@ -188,29 +210,61 @@ export class Archives {
 
   // Updates.
 
-  /** Runs `job` as the only hold of this instance, after the ones queued before it. Throws `nested` from inside a task. */
+  /**
+   * Runs `job` as the only hold of this instance, after the ones queued before it. Throws `nested` from inside a task. A
+   * job that has to wait in the queue past the end of the lock wait limit throws `lockTimeout` without running: the queue
+   * is a lock wait too, and a hold that started before the limit may run as long as it needs.
+   */
   private async exclusive<T>(archivePath: string, job: () => Promise<T>): Promise<T> {
     if (this.insideHold.getStore()?.active === true) {
       throw new ArchiveError('nested', archivePath, `An update of ${archivePath} was started inside the task of another update`);
     }
     const scope: HoldScope = { active: true };
-    const run = this.queue.then(() =>
-      this.insideHold.run(scope, async () => {
-        try {
-          return await job();
-        } finally {
-          scope.active = false;
-        }
-      }),
-    );
-    this.queue = run.then(noop, noop);
+    const previous = this.queue;
+    // Only a job that finds the queue busy waits in it, so a free instance still takes its job after the limit has run out.
+    const mustWait = this.unsettled > 0;
+    this.unsettled += 1;
+    const run = (async (): Promise<T> => {
+      try {
+        await this.turn(previous, mustWait, archivePath);
+        return await this.insideHold.run(scope, async () => {
+          try {
+            return await job();
+          } finally {
+            scope.active = false;
+          }
+        });
+      } finally {
+        this.unsettled -= 1;
+      }
+    })();
+    // The jobs behind this one wait for the one before it as well: this one may have timed out while that one still runs.
+    this.queue = Promise.all([previous, run.then(noop, noop)]).then(noop);
     return run;
   }
 
-  private async withReruns<T>(archivePath: string, task: (hold: Hold) => Promise<T>): Promise<T> {
+  /** Waits for the jobs before this one; a job that waits past the end of the lock wait limit throws `lockTimeout`. */
+  private async turn(previous: Promise<unknown>, mustWait: boolean, archivePath: string): Promise<void> {
+    if (!mustWait) {
+      await previous;
+      return;
+    }
+    const { lockLimit } = this.env;
+    const watch = lockLimit.untilEnd();
+    try {
+      await Promise.race([previous, watch.ended]);
+    } finally {
+      watch.cancel();
+    }
+    if (lockLimit.expired) {
+      throw new ArchiveError('lockTimeout', archivePath, `Could not start the update of ${archivePath}: it waited in the queue behind another update past the end of the lock wait limit.`);
+    }
+  }
+
+  private async withReruns<T>(archivePath: string, task: (hold: Hold) => Promise<T>, landed?: Landed<T>): Promise<T> {
     for (let rerun = 0; ; rerun++) {
       try {
-        return await this.holdOnce(archivePath, task);
+        return await this.holdOnce(archivePath, task, landed);
       } catch (error) {
         if (rerun >= this.env.tunables.conflictRetries || !isKind(error, 'conflict', 'moved')) {
           throw error;
@@ -220,7 +274,7 @@ export class Archives {
     }
   }
 
-  private async holdOnce<T>(archivePath: string, task: (hold: Hold) => Promise<T>): Promise<T> {
+  private async holdOnce<T>(archivePath: string, task: (hold: Hold) => Promise<T>, landed?: Landed<T>): Promise<T> {
     const hold = await Hold.begin(this.env, archivePath);
     try {
       await this.leftovers.cleanIfDue(archivePath);
@@ -233,7 +287,18 @@ export class Archives {
         throw error;
       }
       await hold.finish();
-      return value;
+      if (landed === undefined) {
+        return value;
+      }
+      // The path was checked: the write is in the file every reader opens. Only now may a caller act on it. What the step
+      // writes itself is checked again; a step that wrote nothing leaves the directory object as it was, and checking then
+      // would only fail for a file the task never wrote (an archive that was missing and is still missing).
+      const before = hold.directory;
+      const final = await landed(value, hold);
+      if (hold.directory !== before) {
+        await hold.finish();
+      }
+      return final;
     } finally {
       await hold.end();
     }
