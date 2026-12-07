@@ -9,6 +9,7 @@ import { compareCommands } from './compare';
 import { manageCommands } from './manage';
 import { restoreCommands } from './restore';
 import type { CommandSpec } from './spec';
+import { unpackCommands, type ArchiveOffNotice } from './unpack';
 
 /** The version picked with Select for Compare, shared by the commands and the test hooks. */
 export interface CompareSelection {
@@ -38,6 +39,8 @@ export interface CommandDeps {
   persist<T>(work: Promise<T>): Promise<T>;
   /** The locale for dates: `dateLocale`, else VS Code's language, checked. Read fresh on each call. */
   locale(): string | undefined;
+  /** Unpack Archives turns archives off itself, and tells the `off` question so it doesn't ask about that change. */
+  readonly archiveOff: ArchiveOffNotice;
 }
 
 /** Runs `spec` so it never throws: a failure is logged and shown as "Couldn't <action>: <reason>". */
@@ -53,7 +56,12 @@ async function runGuarded(deps: CommandDeps, spec: CommandSpec, args: unknown[])
 
 /** Registers the commands of `HOOK_COMMANDS`. */
 export function registerCommands(deps: CommandDeps): Disposable[] {
-  const table: Readonly<Record<string, CommandSpec>> = { ...compareCommands(deps), ...restoreCommands(deps), ...manageCommands(deps) };
+  const table: Readonly<Record<string, CommandSpec>> = {
+    ...compareCommands(deps),
+    ...restoreCommands(deps),
+    ...manageCommands(deps),
+    ...unpackCommands(deps),
+  };
   const registrations = HOOK_COMMANDS.map((id) => {
     const spec = table[id];
     if (spec === undefined) {

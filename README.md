@@ -341,7 +341,7 @@ The default of `historyKeeper.exclude`:
 Start a pattern with `**/` to match in any folder. Matching includes dotfiles. Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
 
 ## Commands
-These 11 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder.
+These 12 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder.
 
 | Command | Title | What it does |
 |---------|-------|--------------|
@@ -355,6 +355,7 @@ These 11 appear in the command palette, under the category History. Three of the
 | `historyKeeper.restoreDeleted` | History: Restore Deleted File... | Lists the files that have history but no source, and writes the one you pick back from a version |
 | `historyKeeper.purge` | History: Purge Old Versions | Deletes the versions that `daysLimit` and `maxVersionsPerFile` drop, in every project and in `_external` |
 | `historyKeeper.relocateProject` | History: Relocate Project... | Moves the history of a project whose folder moved to the open project. See Moving history |
+| `historyKeeper.unpackArchives` | History: Unpack Archives | Writes the versions in monthly archives back as plain version files and sidecars, for going back to plain storage or to an older version. It asks first and shows a progress notification. While `historyKeeper.storage.archive` is `monthly`, the next start would pack them again, so it offers Unpack and Turn Off, which also sets the setting to `off`. A version whose file name is taken stays in its archive, and the Output channel names it |
 | `historyKeeper.saveCheckpoint` | History: Save Checkpoint... | Keeps the active file's current content as a checkpoint, with an optional note |
 
 The other 12 are for the History view. They are hidden from the palette, and they show in the Keyboard Shortcuts editor.
@@ -479,7 +480,8 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Error | `The ignore question for <project> failed: <error>` | Add `.history/` to `.gitignore` by hand |
 | Error | `Couldn't update .gitignore in <project>: <error>` | The same |
 | Error | `Couldn't update <search.exclude or files.watcherExclude> in <project>: <error>` | Add `**/.history/**` to that setting by hand |
-| Error | `Couldn't <action>: <reason>` | A command failed. The action is one of: compare with the current version, compare with the previous version, compare the file with a version, select the version, compare with the selected version, compare the selected versions, show all versions, show the current version, open the version, save a checkpoint, delete the version, delete the file history, purge old versions, relocate the project, restore the version, restore the deleted file |
+| Error | `Couldn't unpack archives: <error>` | The question "Unpack archived history into plain files?", which comes when `historyKeeper.storage.archive` turns `off`, failed to unpack. Run History: Unpack Archives. The versions that were not unpacked stay in their archives and are read as before |
+| Error | `Couldn't <action>: <reason>` | A command failed. The action is one of: compare with the current version, compare with the previous version, compare the file with a version, select the version, compare with the selected version, compare the selected versions, show all versions, show the current version, open the version, save a checkpoint, delete the version, delete the file history, purge old versions, relocate the project, unpack archives, restore the version, restore the deleted file |
 | Error | `History view refresh failed: <error>` | Run Refresh |
 
 Two notices that follow a move point to this channel. After a storage switch, "<n> entries stayed at the old place because something different was in the way. The Output channel lists them." After Relocate Project, "Moved the history of <old> to <new>. <n> entries stayed in the old folder because something different was in the way. Run Relocate Project again once it's sorted out." In both, look for the warnings that start with "Left" above, fix what they name, then move again.

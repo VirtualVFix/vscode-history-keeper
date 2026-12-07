@@ -45,6 +45,7 @@ const PUBLIC_COMMANDS: readonly string[] = [
   COMMANDS.purge,
   COMMANDS.relocateProject,
   COMMANDS.saveCheckpoint,
+  COMMANDS.unpackArchives,
 ];
 
 describe('package.json', () => {
