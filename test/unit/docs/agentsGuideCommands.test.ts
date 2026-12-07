@@ -1,12 +1,10 @@
 // The shell blocks of the agents guide, run with a POSIX `sh` against disposable folders and checked against the
-// storage code, so a block that stops matching the code fails a test.
+// storage code, so a block that stops matching the code fails a test. The harness is in guideShell.ts; the blocks that
+// read and write monthly archives have their own tests in agentsGuideArchives.test.ts.
 import * as assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { HistoryCore } from '../../../src/core/storage/historyCore';
-import { folderRootName, locate, projectStorageRoot, resolveStorageFolder, storageTarget } from '../../../src/core/storage/layout';
+import { folderRootName, projectStorageRoot, storageTarget } from '../../../src/core/storage/layout';
 import {
   formatTimestamp,
   parseVersionFileName,
@@ -18,552 +16,62 @@ import {
   versionNameOfSidecar,
 } from '../../../src/core/storage/names';
 import { parseSidecar, serializeSidecar } from '../../../src/core/storage/sidecar';
+import { DEFAULT_SETTINGS, META_SUFFIX, PROJECT_FILE, type ProjectInfo, type VersionMeta } from '../../../src/model';
 import {
-  DEFAULT_SETTINGS,
-  DEFAULT_STORAGE_SUBFOLDER,
-  META_SUFFIX,
-  PROJECT_FILE,
-  type FileLocation,
-  type ProjectInfo,
-  type StorageMode,
-  type Version,
-  type VersionKind,
-  type VersionMeta,
-} from '../../../src/model';
-import { RecordingLog } from '../storage/fakeFileSystem';
-import { defaultStoreSettings, localTime } from '../storage/helpers';
-import { NodeFileSystem } from '../storage/nodeFileSystem';
-
-const posix = path.posix;
-/** The repository root, from `out/test/unit/docs`. */
-const REPO = path.resolve(__dirname, '../../../..');
-const GUIDE = fs.readFileSync(path.join(REPO, 'docs', 'agents-history-keeper.md'), 'utf8');
-const MANIFEST = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')) as { publisher: string; name: string };
-const SHELL_LANGS = ['sh', 'bash', 'shell', 'zsh', 'console'];
-const MARKER = /^\s*<!-- sh: (\S+) -->\s*$/;
-/** The guide's own note in the checkpoint and example blocks. */
-const GUIDE_NOTE = 'Before splitting parse()';
-const MB = 1024 * 1024;
-
-// Guide text
-
-/** One fenced block of the guide: its info string, its body dedented as Markdown reads it, and its name marker. */
-interface Fence {
-  readonly lang: string;
-  readonly body: string;
-  /** 1-based line of the opening fence. */
-  readonly line: number;
-  /** The NAME of a `<!-- sh: NAME -->` line right above the fence. */
-  readonly marker?: string;
-}
-
-/** Every fenced block of `text`, indented ones (under list items) included. */
-function fences(text: string): Fence[] {
-  const lines = text.split('\n');
-  const found: Fence[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const open = /^( *)```(\S*)\s*$/.exec(lines[i] ?? '');
-    if (open === null) {
-      continue;
-    }
-    const indent = (open[1] ?? '').length;
-    let end = i + 1;
-    while (end < lines.length && (lines[end] ?? '').trim() !== '```') {
-      end++;
-    }
-    const body = lines
-      .slice(i + 1, end)
-      .map((line) => line.slice(Math.min(indent, line.length - line.trimStart().length)))
-      .join('\n');
-    const marker = MARKER.exec(lines[i - 1] ?? '')?.[1];
-    found.push({ lang: open[2] ?? '', body, line: i + 1, ...(marker === undefined ? {} : { marker }) });
-    i = end;
-  }
-  return found;
-}
-
-/** The `sh` fences of the guide. */
-function shFences(): Fence[] {
-  return fences(GUIDE).filter((fence) => fence.lang === 'sh');
-}
-
-/** The names of the `sh` blocks the tests below run, filled while mocha loads the file, before any test runs. */
-const COVERED = new Set<string>();
-
-/** Records that the tests of the enclosing `describe` run block `name`. */
-function covers(name: string): void {
-  COVERED.add(name);
-}
-
-/** The body of the `sh` block named `name`, or a failed assertion. */
-function block(name: string): string {
-  const found = shFences().filter((fence) => fence.marker === name);
-  assert.equal(found.length, 1, `expected one sh block marked <!-- sh: ${name} -->, found ${found.length}`);
-  return found[0]?.body ?? '';
-}
-
-/** `block(name)` with the line that matches `line` replaced by `replacement`, or a failed assertion when none does. */
-function blockWithLine(name: string, line: RegExp, replacement: string): string {
-  const body = block(name);
-  assert.match(body, line, `expected a line matching ${String(line)} in the ${name} block`);
-  return body.replace(line, replacement);
-}
-
-/** The text of the guide under the `## heading` line, up to the next `## ` heading. */
-function guideSection(heading: string): string {
-  const start = GUIDE.indexOf(`\n## ${heading}\n`);
-  assert.ok(start >= 0, `no "## ${heading}" section in the guide`);
-  const next = GUIDE.indexOf('\n## ', start + 1);
-  return GUIDE.slice(start, next < 0 ? undefined : next);
-}
-
-// Sandboxes
-
-/** A disposable folder with a space in its name: HOME and working dir of the shell, with a project in it. */
-interface Box {
-  readonly dir: string;
-  /** The project's folder, `<dir>/my app` by default. */
-  readonly root: string;
-  readonly project: ProjectInfo;
-  /** Where the runner keeps each part's output, outside every storage root. */
-  readonly out: string;
-  /** Put first on PATH when a test needs fake commands. */
-  readonly bin: string;
-}
-
-const boxes: string[] = [];
-
-/** A new box under the OS temp folder, removed after the test. */
-function makeBox(rootName = 'my app'): Box {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hk guide '));
-  boxes.push(dir);
-  const root = path.join(dir, rootName);
-  const out = path.join(dir, 'shell out');
-  const bin = path.join(dir, 'fake bin');
-  for (const folder of [root, out, bin]) {
-    fs.mkdirSync(folder, { recursive: true });
-  }
-  return { dir, root, project: { name: rootName, root }, out, bin };
-}
-
-/** Removes every box made since the last call. */
-function removeBoxes(): void {
-  for (const dir of boxes.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-/** Writes `content` to `file`, creating its folders. */
-function writeFile(file: string, content: string | Buffer): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content);
-}
-
-/** Writes an executable `name` into the box's `bin` that runs `body` with `/bin/sh`. */
-function fakeCommand(box: Box, name: string, body: string): void {
-  const file = path.join(box.bin, name);
-  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`);
-  fs.chmodSync(file, 0o755);
-}
-
-/** What a fake `ln` does once, the first time it links a sidecar or a version, before it runs the real `ln`. */
-interface LnRace {
-  /** Which link the race comes before. */
-  readonly on: 'sidecar' | 'version';
-  /** The user's version the extension writes at the name the block is about to take. */
-  readonly content: string;
-  /** The user's sidecar the extension writes with it, over whatever is there. */
-  readonly sidecar?: string;
-}
-
-/** A fake `ln` in the box: where it logs its arguments, and where it records the version path it raced for. */
-interface FakeLn {
-  readonly log: string;
-  readonly mark: string;
-}
-
-/**
- * Puts a fake `ln` first on the box's PATH that logs its arguments, plays `race` once when given, then runs the real
- * `ln`. The race stands for History Keeper saving a version at the same name between the block's check and its link.
- */
-function fakeLn(box: Box, race?: LnRace): FakeLn {
-  const log = path.join(box.dir, 'ln log.txt');
-  const mark = path.join(box.dir, 'ln race.txt');
-  const realLn = spawnSync('/bin/sh', ['-c', 'command -v ln'], { encoding: 'utf8' }).stdout.trim();
-  const lines = ['for last; do :; done', `printf '%s\\n' "$@" >> ${shQuote(log)}`];
-  if (race !== undefined) {
-    lines.push(
-      `case $last in *${META_SUFFIX}) call=sidecar ;; *) call=version ;; esac`,
-      `if [ ! -e ${shQuote(mark)} ] && [ "$call" = ${race.on} ]; then`,
-      `  v=\${last%${META_SUFFIX}}`,
-      `  printf '%s' "$v" > ${shQuote(mark)}`,
-      `  printf '%s' ${shQuote(race.content)} > "$v"`,
-      ...(race.sidecar === undefined ? [] : [`  printf '%s' ${shQuote(race.sidecar)} > "$v${META_SUFFIX}"`]),
-      'fi',
-    );
-  }
-  lines.push(`exec ${shQuote(realLn)} "$@"`);
-  fakeCommand(box, 'ln', lines.join('\n'));
-  return { log, mark };
-}
-
-/** The version path the fake `ln` raced for, or a failed assertion when the race never ran. */
-function racedFor(fake: FakeLn): string {
-  assert.ok(fs.existsSync(fake.mark), 'the block never linked a file with ln, so the race never ran');
-  return fs.readFileSync(fake.mark, 'utf8');
-}
-
-/** The targets the fake `ln` was called with, in order (each call logs `--`, the source and the target). */
-function lnTargets(fake: FakeLn): string[] {
-  return fs.existsSync(fake.log) ? linesOf(fs.readFileSync(fake.log, 'utf8')).filter((_, index) => index % 3 === 2) : [];
-}
-
-/** Every file under `dir`, relative path to base64 content, so a test can tell whether anything changed. */
-function snapshot(dir: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  const walk = (folder: string): void => {
-    if (!fs.existsSync(folder)) {
-      return;
-    }
-    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else {
-        result[path.relative(dir, full)] = fs.readFileSync(full).toString('base64');
-      }
-    }
-  };
-  walk(dir);
-  return result;
-}
-
-/** Every file under `dir` whose name ends in `.hk-tmp`. */
-function tempFilesUnder(dir: string): string[] {
-  return Object.keys(snapshot(dir)).filter((file) => file.endsWith(TEMP_SUFFIX));
-}
-
-/** Strings in byte order, as `LC_ALL=C sort` puts them. */
-function byteSorted(values: readonly string[]): string[] {
-  return [...values].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-}
-
-/** The lines of `text`, without the empty one after a final newline. */
-function linesOf(text: string): string[] {
-  return text === '' ? [] : text.replace(/\n$/, '').split('\n');
-}
-
-// The code as the oracle
-
-/**
- * The storage folder the guide gives for an empty `historyKeeper.storage.folder`, under `home`: VS Code's global
- * storage of the extension (`<publisher>.<name>` from package.json) plus the code's own subfolder.
- */
-function defaultStorageFolder(home: string): string {
-  const appData = process.platform === 'darwin' ? posix.join(home, 'Library', 'Application Support') : posix.join(home, '.config');
-  return posix.join(appData, 'Code', 'User', 'globalStorage', `${MANIFEST.publisher}.${MANIFEST.name}`, DEFAULT_STORAGE_SUBFOLDER);
-}
-
-/** The settings and projects a `HistoryCore` oracle runs with. */
-interface CoreOptions {
-  readonly mode?: StorageMode;
-  /** `historyKeeper.storage.folder` as the user writes it. */
-  readonly folder?: string;
-  readonly maxFileSizeMB?: number;
-  readonly projects?: readonly ProjectInfo[];
-}
-
-/** A `HistoryCore` over the real disk of the box, HOME at the box, keeping every version it is given. */
-function coreFor(box: Box, options: CoreOptions = {}): HistoryCore {
-  const settings = {
-    ...defaultStoreSettings(),
-    storageMode: options.mode ?? 'project',
-    storageFolder: options.folder ?? '',
-    maxFileSizeMB: options.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB,
-    daysLimit: 0,
-    maxVersionsPerFile: 0,
-    mergeWindow: 0,
-    skipUnchanged: false,
-  };
-  return new HistoryCore({
-    fs: new NodeFileSystem(),
-    path: posix,
-    projects: () => options.projects ?? [box.project],
-    settings: () => settings,
-    home: box.dir,
-    fallbackFolder: defaultStorageFolder(box.dir),
-    log: new RecordingLog(),
-    notify: () => undefined,
-  });
-}
-
-/** Where the code keeps the versions of `file`, for the box's project and these options. */
-function codeLocation(box: Box, file: string, options: CoreOptions = {}): FileLocation {
-  const folder = resolveStorageFolder(options.folder ?? '', box.dir, defaultStorageFolder(box.dir), posix).folder;
-  return locate(file, options.projects ?? [box.project], storageTarget(options.mode ?? 'project', folder), posix);
-}
-
-/** What a version made through the code carries besides its content. */
-interface KeepOptions {
-  readonly kind?: VersionKind;
-  readonly note?: string;
-  readonly source?: 'agent';
-}
-
-/** Saves a version of `sourcePath` with `content` at `time` through the code. Returns its path. */
-async function keep(core: HistoryCore, sourcePath: string, time: number, content: string, options: KeepOptions = {}): Promise<string> {
-  const outcome = await core.saveVersion(sourcePath, {
-    kind: options.kind ?? 'save',
-    content: new TextEncoder().encode(content),
-    time,
-    force: true,
-    ...(options.note === undefined ? {} : { note: options.note }),
-    ...(options.source === undefined ? {} : { source: options.source }),
-  });
-  if (!outcome.saved) {
-    assert.fail(`the code kept no version of ${sourcePath}: ${outcome.reason}`);
-  }
-  return outcome.version.versionPath;
-}
-
-/** A local time on 20 November 2026, `minute` minutes after 09:00. */
-function past(minute: number): number {
-  return localTime(2026, 11, 20, 9, minute, 0);
-}
-
-/** A local time today. */
-function todayAt(hour: number, minute: number, second: number): number {
-  const today = new Date();
-  return new Date(today.getFullYear(), today.getMonth(), today.getDate(), hour, minute, second).getTime();
-}
-
-/** The search text of the recover blocks. */
-const SEARCH_TEXT = 'parseConfig';
-
-/** A storage root with versions made by the code and files the store doesn't read as versions, all with the text. */
-interface MessyStore {
-  /** A project file with no history, for the locate block. */
-  readonly file: string;
-  /** The storage root of the project. */
-  readonly hist: string;
-  /** The files in the storage root that are not versions to the store, each with the search text. */
-  readonly strays: readonly string[];
-}
-
-/**
- * Valid versions made by the code, today's and older ones, a deleted source among them, plus files that hold the search
- * text but are not versions to the store: a README, notes, a `project.json`, names with an out-of-range timestamp
- * (today's date with hour 99, month 13, 30 February, 29 February of a year that has none), names whose name and
- * extension don't split back (`a.b_<ts>`), and one whose timestamp is not at the end.
- */
-async function messyStore(box: Box, options: CoreOptions): Promise<MessyStore> {
-  const core = coreFor(box, options);
-  const kept = path.join(box.root, 'src', 'a.ts');
-  writeFile(kept, 'nothing\n');
-  await keep(core, kept, past(0), `${SEARCH_TEXT}();\n`, { kind: 'checkpoint', note: `${SEARCH_TEXT} here` });
-  await keep(core, kept, localTime(2024, 2, 29, 12, 0, 0), `${SEARCH_TEXT} on a leap day\n`);
-  await keep(core, kept, todayAt(0, 0, 5), 'nothing\n');
-  await keep(core, kept, todayAt(0, 0, 9), `${SEARCH_TEXT} today\n`);
-  await keep(core, path.join(box.root, 'lib dir', 'gone.ts'), todayAt(0, 0, 7), `x = ${SEARCH_TEXT}\n`);
-  await keep(core, path.join(box.root, 'notes.md'), past(5), 'no text\n');
-  const loc = codeLocation(box, kept, options);
-  const hist = loc.storageRoot;
-  const sub = loc.versionDir;
-  const today = formatTimestamp(todayAt(12, 0, 0)).slice(0, 8);
-  const strays = [
-    path.join(hist, 'README.md'),
-    path.join(sub, 'notes.txt'),
-    path.join(hist, 'a_20261399000000.ts'),
-    path.join(sub, `b_${today}990000.ts`),
-    path.join(sub, 'y_20260230120000.md'),
-    path.join(sub, 'z_20260229120000.md'),
-    path.join(hist, 'a.b_20261201093000'),
-    path.join(sub, `c.d_${today}093000`),
-    path.join(sub, 'x_20261201093000_extra.txt'),
-  ];
-  for (const stray of strays) {
-    writeFile(stray, `${SEARCH_TEXT}\n`);
-  }
-  const projectJson = path.join(hist, PROJECT_FILE);
-  if (options.mode === 'folder') {
-    assert.ok(fs.existsSync(projectJson), 'the code wrote no project.json in folder mode');
-    assert.ok(fs.readFileSync(projectJson, 'utf8').includes(SEARCH_TEXT), 'the root name should put the text in project.json');
-  } else {
-    writeFile(projectJson, `{ "name": "${SEARCH_TEXT}" }\n`);
-  }
-  for (const stray of [...strays, projectJson]) {
-    assert.equal(parseVersionFileName(posix.basename(stray)), undefined, `the store reads ${stray} as a version`);
-  }
-  return { file: path.join(box.root, 'src', 'none.ts'), hist, strays: [...strays, projectJson] };
-}
-
-/** Every version the store lists for the box's project, by the code. */
-async function storeVersions(box: Box, options: CoreOptions): Promise<Version[]> {
-  return (await coreFor(box, options).listFiles(box.project)).flatMap((history) => history.versions);
-}
-
-/**
- * After a race for the version name `taken`: the code reads the user's version there with its own kind and no source,
- * and exactly one agent checkpoint of `file`, under another name, with the guide's note and the file's content. No temp
- * file is left.
- */
-async function assertRaceOutcome(box: Box, file: string, taken: string, userKind: VersionKind): Promise<void> {
-  const versions = await coreFor(box).listVersions(file);
-  const user = versions.find((version) => version.versionPath === taken);
-  assert.ok(user, `the code no longer lists the user's ${taken}`);
-  assert.equal(user.kind, userKind, "the user's version changed kind");
-  assert.equal(user.source, undefined, "the user's version reads as an agent's");
-  const agents = versions.filter((version) => version.source === 'agent');
-  assert.equal(agents.length, 1, `expected one agent checkpoint, found ${agents.length}`);
-  const agent = agents[0];
-  assert.ok(agent);
-  assert.notEqual(agent.versionPath, taken);
-  assert.equal(agent.kind, 'checkpoint');
-  assert.equal(agent.note, GUIDE_NOTE);
-  assert.deepEqual(fs.readFileSync(agent.versionPath), fs.readFileSync(file));
-  assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
-}
-
-// Running blocks
-
-/** One part of a shell program: a guide block, or lines a test adds. */
-interface Part {
-  readonly key: string;
-  readonly script: string;
-}
-
-/** The guide block `name`, unchanged. */
-function guidePart(name: string): Part {
-  return { key: name, script: block(name) };
-}
-
-/** Lines the test adds, under `key`. */
-function rawPart(key: string, script: string): Part {
-  return { key, script };
-}
-
-/** `text` in single quotes for `sh`. */
-function shQuote(text: string): string {
-  return `'${text.replace(/'/g, `'\\''`)}'`;
-}
-
-/** Variable assignments, the values quoted, as an agent fills in the set block. */
-function assign(values: Readonly<Record<string, string>>): Part {
-  return rawPart(
-    'assign',
-    Object.entries(values)
-      .map(([name, value]) => `${name}=${shQuote(value)}`)
-      .join('\n'),
-  );
-}
-
-/** Prints `name=value` for each variable, read back by `vars`. */
-function show(...names: string[]): Part {
-  return rawPart('vars', names.map((name) => `printf '%s=%s\\n' ${name} "$${name}"`).join('\n'));
-}
-
-/** What one part printed and its exit status. */
-interface PartOutput {
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly status: number;
-}
-
-/** The outputs of a run, by part key; a key used twice gets `#2`. */
-interface RunResult {
-  readonly parts: ReadonlyMap<string, PartOutput>;
-}
-
-/** How a program runs. */
-interface RunOptions {
-  /** The POSIX shell to run it with. */
-  readonly shell: string;
-  /** Put the box's fake `bin` first on PATH. */
-  readonly fakeBin?: boolean;
-}
-
-/**
- * Runs the parts in one shell, in order, with HOME and the working dir at the box. Each part runs in a `{ }` group in
- * the same shell, so variables and functions carry over, with its output and status kept apart.
- */
-function run(box: Box, parts: readonly Part[], options: RunOptions): RunResult {
-  const keys: string[] = [];
-  const script = parts
-    .map((part, index) => {
-      const file = (suffix: string): string => shQuote(path.join(box.out, `${index}.${suffix}`));
-      const count = keys.filter((key) => key === part.key || key.startsWith(`${part.key}#`)).length;
-      keys.push(count === 0 ? part.key : `${part.key}#${count + 1}`);
-      return `{\n${part.script}\n} > ${file('out')} 2> ${file('err')}\nprintf '%s' "$?" > ${file('status')}`;
-    })
-    .join('\n');
-  const basePath = process.env['PATH'] ?? '/usr/bin:/bin';
-  const timeZone = process.env['TZ'];
-  const result = spawnSync(options.shell, ['-c', script], {
-    cwd: box.dir,
-    env: {
-      PATH: options.fakeBin === true ? `${box.bin}${path.delimiter}${basePath}` : basePath,
-      HOME: box.dir,
-      ...(timeZone === undefined ? {} : { TZ: timeZone }),
-    },
-    encoding: 'utf8',
-    timeout: 60_000,
-  });
-  assert.equal(result.error, undefined, `could not run ${options.shell}: ${String(result.error)}`);
-  const outputs = new Map<string, PartOutput>();
-  keys.forEach((key, index) => {
-    const read = (suffix: string): string => {
-      const file = path.join(box.out, `${index}.${suffix}`);
-      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-    };
-    outputs.set(key, { stdout: read('out'), stderr: read('err'), status: Number(read('status') || '-1') });
-  });
-  return { parts: outputs };
-}
-
-/** The output of part `key`, or a failed assertion. */
-function output(result: RunResult, key: string): PartOutput {
-  const found = result.parts.get(key);
-  assert.ok(found, `no part ${key} in the run`);
-  return found;
-}
-
-/** The stdout of part `key`, after checking it wrote nothing to stderr. */
-function cleanStdout(result: RunResult, key: string): string {
-  const found = output(result, key);
-  assert.equal(found.stderr, '', `the ${key} block wrote to stderr`);
-  return found.stdout;
-}
-
-/** The variables a `show` part printed. */
-function vars(result: RunResult): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const line of linesOf(cleanStdout(result, 'vars'))) {
-    const eq = line.indexOf('=');
-    values[line.slice(0, eq)] = line.slice(eq + 1);
-  }
-  return values;
-}
-
-/** The set block followed by the test's own values, then the locate block: what every block but example needs first. */
-function setAndLocate(values: { root: string; file: string; mode?: StorageMode; folder?: string }): Part[] {
-  return [
-    guidePart('set'),
-    assign({ root: values.root, file: values.file, mode: values.mode ?? 'project', folder: values.folder ?? '' }),
-    guidePart('locate'),
-  ];
-}
-
-/** The POSIX shells to run blocks with: `/bin/sh`, and `dash` too when it is a different shell. */
-function shells(): string[] {
-  const found = ['/bin/sh'];
-  for (const candidate of ['/bin/dash', '/usr/bin/dash']) {
-    if (fs.existsSync(candidate) && !found.some((shell) => fs.realpathSync(shell) === fs.realpathSync(candidate))) {
-      found.push(candidate);
-      break;
-    }
-  }
-  return found;
-}
+  assertRaceOutcome,
+  assign,
+  block,
+  blockWithLine,
+  byteSorted,
+  cleanStdout,
+  codeLocation,
+  COVERED,
+  coreFor,
+  covers,
+  defaultStorageFolder,
+  fakeCommand,
+  fakeLn,
+  fences,
+  GUIDE,
+  GUIDE_NOTE,
+  guidePart,
+  guideSection,
+  keep,
+  linesOf,
+  lnTargets,
+  makeBox,
+  MARKER,
+  MB,
+  messyStore,
+  output,
+  past,
+  posix,
+  racedFor,
+  rawPart,
+  realCommand,
+  removeBoxes,
+  run,
+  SEARCH_TEXT,
+  setAndLocate,
+  SHELL_LANGS,
+  shFences,
+  shQuote,
+  shells,
+  show,
+  snapshot,
+  storeVersions,
+  tempFilesUnder,
+  todayAt,
+  unview,
+  vars,
+  viewParts,
+  viewVars,
+  writeFile,
+  zipParts,
+  type Box,
+  type CoreOptions,
+  type RunResult,
+} from './guideShell';
 
 // Tests
 
@@ -592,6 +100,7 @@ describe('agents guide: the shell blocks and their markers', () => {
     );
   });
 
+  // COVERED holds the blocks of every spec file that uses guideShell.ts: mocha loads them all before any test runs.
   it('runs every named sh block in some test below', () => {
     const names = shFences().flatMap((fence) => (fence.marker === undefined ? [] : [fence.marker]));
     assert.ok(names.length > 0, 'no named sh blocks in the guide');
@@ -936,34 +445,33 @@ for (const shell of shells()) {
         assert.equal(cleanStdout(result, 'versions'), versions.map((v) => `${v}\n`).join(''));
       });
 
-      it('prints the versions, then those with the text, newest first, then the diff of the newest matching version with the file', async () => {
+      it('prints the versions, then those with the text, newest first, then the diff of the newest matching version with the file, through the view', async () => {
         const box = makeBox();
         const { file, versions, withText } = await history(box);
         assert.notEqual(withText[0], versions[0], 'the fixture needs a newest version without the text');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('recover'), show('v')], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('recover'), show('v'), viewVars()], { shell });
         const recover = output(result, 'recover');
         assert.equal(recover.stderr, '');
         assert.equal(recover.status, 1, 'diff reports that the newest matching version and the file differ');
+        const stdout = unview(result, recover.stdout);
         const listed = [...versions, ...withText].map((v) => `${v}\n`).join('');
-        assert.ok(recover.stdout.startsWith(listed), `expected the lists first:\n${recover.stdout}`);
-        const diff = recover.stdout.slice(listed.length).split('\n');
-        assert.ok(
-          diff[0]?.startsWith(`--- ${withText[0] ?? ''}`),
-          `expected the newest version with the text as the old side: ${diff[0] ?? ''}`,
-        );
+        assert.ok(stdout.startsWith(listed), `expected the lists first:\n${stdout}`);
+        const diff = stdout.slice(listed.length).split('\n');
+        assert.ok(diff[0]?.startsWith(`--- ${withText[0] ?? ''}`), `expected the newest version with the text as the old side: ${diff[0] ?? ''}`);
         assert.ok(diff[1]?.startsWith(`+++ ${file}`), `expected the file as the new side: ${diff[1] ?? ''}`);
-        assert.equal(vars(result)['v'], withText[0], 'v is not the newest version with the text');
+        assert.equal(unview(result, vars(result)['v'] ?? ''), withText[0], 'v is not the newest version with the text');
       });
 
       it('sets v empty, diffs nothing and prints no diff when versions exist but none has the text', async () => {
         const box = makeBox();
         const { file, versions } = await history(box);
         const recover = blockWithLine('recover', /^text='parseConfig'.*$/m, "text='notInAnyVersion'");
-        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('recover', recover), show('v')], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), rawPart('recover', recover), show('v'), viewVars()], { shell });
         const printed = output(result, 'recover');
         assert.equal(printed.stderr, '', 'the block wrote to stderr, as diff does for a missing version');
-        assert.ok(printed.stdout.startsWith(versions.map((v) => `${v}\n`).join('')), `expected the versions first:\n${printed.stdout}`);
-        const diffLines = linesOf(printed.stdout).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
+        const stdout = unview(result, printed.stdout);
+        assert.ok(stdout.startsWith(versions.map((v) => `${v}\n`).join('')), `expected the versions first:\n${stdout}`);
+        const diffLines = linesOf(stdout).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
         assert.deepEqual(diffLines, [], 'the block diffed the file against a version without the text');
         assert.equal(vars(result)['v'], '', 'v names a version without the text');
       });
@@ -973,9 +481,10 @@ for (const shell of shells()) {
         const { file, versions } = await history(box);
         writeFile(versions[1] ?? '', '--verbose\n');
         const recover = blockWithLine('recover', /^text='parseConfig'.*$/m, "text='--verbose'");
-        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('recover', recover)], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), rawPart('recover', recover), viewVars()], { shell });
         assert.equal(output(result, 'recover').stderr, '');
-        assert.ok(output(result, 'recover').stdout.startsWith([...versions, versions[1] ?? ''].map((v) => `${v}\n`).join('')));
+        const stdout = unview(result, output(result, 'recover').stdout);
+        assert.ok(stdout.startsWith([...versions, versions[1] ?? ''].map((v) => `${v}\n`).join('')), stdout);
       });
 
       it('lists nothing for a file with no history, not even when its version folder is missing', () => {
@@ -990,7 +499,7 @@ for (const shell of shells()) {
         const box = makeBox();
         const { file, versions, withText } = await history(box);
         const before = snapshot(path.join(box.root, '.history'));
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('recover'), guidePart('recover-replace')], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('recover'), guidePart('recover-replace')], { shell });
         assert.equal(cleanStdout(result, 'recover-replace'), '');
         assert.equal(output(result, 'recover-replace').status, 0);
         assert.deepEqual(fs.readFileSync(file), fs.readFileSync(withText[0] ?? ''), 'the file does not hold the newest matching bytes');
@@ -1004,7 +513,7 @@ for (const shell of shells()) {
         const fileBefore = fs.readFileSync(file);
         const historyBefore = snapshot(path.join(box.root, '.history'));
         const recover = blockWithLine('recover', /^text='parseConfig'.*$/m, "text='notInAnyVersion'");
-        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('recover', recover), guidePart('recover-replace')], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), rawPart('recover', recover), guidePart('recover-replace')], { shell });
         assert.notEqual(cleanStdout(result, 'recover-replace'), '', 'expected a line that says nothing was copied');
         assert.deepEqual(fs.readFileSync(file), fileBefore, 'the file changed');
         assert.deepEqual(snapshot(path.join(box.root, '.history')), historyBefore, 'the history changed');
@@ -1014,7 +523,7 @@ for (const shell of shells()) {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'new.ts');
         writeFile(file, 'keep me\n');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), rawPart('v', 'v=$(versions | sed -n 1p)'), guidePart('recover-replace')], {
+        const result = run(box, [...viewParts({ root: box.root, file }), rawPart('v', 'v=$(versions | sed -n 1p)'), guidePart('recover-replace')], {
           shell,
         });
         assert.notEqual(cleanStdout(result, 'recover-replace'), '', 'expected a line that says nothing was copied');
@@ -1026,7 +535,7 @@ for (const shell of shells()) {
       covers('recover-project');
 
       for (const mode of ['project', 'folder'] as const) {
-        it(`lists every version in the project with the text, no sidecar or temp file, in ${mode} mode`, async () => {
+        it(`lists every version in the project with the text, no sidecar or temp file, through the view, in ${mode} mode`, async () => {
           const box = makeBox();
           const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
           const core = coreFor(box, options);
@@ -1043,10 +552,10 @@ for (const shell of shells()) {
             .flatMap((history) => history.versions.map((version) => version.versionPath))
             .filter((versionPath) => fs.readFileSync(versionPath, 'utf8').includes('parseConfig'));
           assert.equal(expected.length, 3);
-          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recover-project')], {
+          const result = run(box, [...viewParts({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recover-project'), viewVars()], {
             shell,
           });
-          const listed = linesOf(cleanStdout(result, 'recover-project'));
+          const listed = linesOf(unview(result, cleanStdout(result, 'recover-project')));
           assert.deepEqual(byteSorted(listed), byteSorted(expected));
           for (const versionPath of listed) {
             assert.ok(parseVersionFileName(posix.basename(versionPath)), `not a version name: ${versionPath}`);
@@ -1061,10 +570,10 @@ for (const shell of shells()) {
             .map((version) => version.versionPath)
             .filter((versionPath) => fs.readFileSync(versionPath, 'utf8').includes(SEARCH_TEXT));
           assert.equal(expected.length, 4, 'the fixture has four versions with the text');
-          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recover-project')], {
+          const result = run(box, [...viewParts({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recover-project'), viewVars()], {
             shell,
           });
-          const listed = linesOf(cleanStdout(result, 'recover-project'));
+          const listed = linesOf(unview(result, cleanStdout(result, 'recover-project')));
           assert.deepEqual(
             listed.filter((line) => strays.includes(line)),
             [],
@@ -1077,6 +586,15 @@ for (const shell of shells()) {
 
     describe('recent', () => {
       covers('recent');
+
+      /** The paths the recent block printed, as store paths: its lines that are paths, in order. */
+      function recentPaths(result: RunResult): string[] {
+        const recent = output(result, 'recent');
+        assert.equal(recent.stderr, '');
+        return unview(result, recent.stdout)
+          .split('\n')
+          .filter((line) => line.startsWith('/'));
+      }
 
       it("lists today's versions across the project newest first, then diffs each version of the file with the one before", async () => {
         const box = makeBox();
@@ -1101,10 +619,10 @@ for (const shell of shells()) {
           .map((version) => version.versionPath);
         assert.deepEqual(expectedToday, [third, second, other, first]);
 
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('recent')], { shell });
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('recent'), viewVars()], { shell });
         const recent = output(result, 'recent');
         assert.equal(recent.stderr, '');
-        const lines = recent.stdout.split('\n');
+        const lines = unview(result, recent.stdout).split('\n');
         assert.deepEqual(lines.slice(0, expectedToday.length), expectedToday);
         const headers = lines.slice(expectedToday.length).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
         const ordered = (await core.listVersions(file)).map((version) => posix.basename(version.versionPath));
@@ -1137,13 +655,8 @@ for (const shell of shells()) {
           .sort((a, b) => b.time - a.time)
           .map((version) => version.versionPath);
         assert.deepEqual(expected, [plain, fromToday]);
-        const result = run(box, [...setAndLocate({ root: box.root, file: path.join(box.root, 'a.ts') }), guidePart('recent')], { shell });
-        const recent = output(result, 'recent');
-        assert.equal(recent.stderr, '');
-        assert.deepEqual(
-          recent.stdout.split('\n').filter((line) => line.startsWith('/')),
-          expected,
-        );
+        const result = run(box, [...viewParts({ root: box.root, file: path.join(box.root, 'a.ts') }), guidePart('recent'), viewVars()], { shell });
+        assert.deepEqual(recentPaths(result), expected);
       });
 
       for (const mode of ['project', 'folder'] as const) {
@@ -1157,10 +670,8 @@ for (const shell of shells()) {
             .sort((a, b) => b.time - a.time)
             .map((version) => version.versionPath);
           assert.equal(expected.length, 3, "the fixture has three of today's versions");
-          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recent')], { shell });
-          const recent = output(result, 'recent');
-          assert.equal(recent.stderr, '');
-          const listed = recent.stdout.split('\n').filter((line) => line.startsWith('/'));
+          const result = run(box, [...viewParts({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('recent'), viewVars()], { shell });
+          const listed = recentPaths(result);
           assert.deepEqual(
             listed.filter((line) => strays.includes(line)),
             [],
@@ -1174,7 +685,7 @@ for (const shell of shells()) {
     describe('checkpoint', () => {
       covers('checkpoint');
 
-      /** Runs set, locate and the checkpoint block (or `checkpoint`) for `file`, and returns the run and its vars. */
+      /** Runs set, locate, zip-tools and the checkpoint block (or `checkpoint`) for `file`, and returns the run and its vars. */
       function checkpoint(
         box: Box,
         file: string,
@@ -1183,7 +694,7 @@ for (const shell of shells()) {
         const result = run(
           box,
           [
-            ...setAndLocate({ root: box.root, file, mode: options.mode ?? 'project', folder: options.folder ?? '' }),
+            ...zipParts({ root: box.root, file, mode: options.mode ?? 'project', folder: options.folder ?? '' }),
             options.checkpoint === undefined ? guidePart('checkpoint') : rawPart('checkpoint', options.checkpoint),
             show('vname', 'vdir', 'stmp', 'vtmp', 'ts'),
             rawPart('pid', "printf '%s' \"$$\""),
@@ -1510,8 +1021,8 @@ for (const shell of shells()) {
         const core = coreFor(box);
         await keep(core, file, past(0), 'old\n');
         const newest = await keep(core, file, past(1), 'edited\n', { kind: 'disk' });
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('disk-check')], { shell });
-        const lines = cleanStdout(result, 'disk-check');
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('disk-check'), viewVars()], { shell });
+        const lines = unview(result, cleanStdout(result, 'disk-check'));
         const sidecar = fs.readFileSync(newest + META_SUFFIX, 'utf8');
         assert.equal(lines, `${newest}\n${sidecar}the newest version equals the file\n`);
         const parsed = parseSidecar(sidecar);
@@ -1524,8 +1035,8 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'a.ts');
         writeFile(file, 'same\n');
         const newest = await keep(coreFor(box), file, past(0), 'same\n');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('disk-check')], { shell });
-        const lines = linesOf(cleanStdout(result, 'disk-check'));
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('disk-check'), viewVars()], { shell });
+        const lines = linesOf(unview(result, cleanStdout(result, 'disk-check')));
         assert.equal(lines[0], newest);
         const parsed = parseSidecar(lines[1] ?? '');
         assert.ok(parsed.ok, `not a sidecar: ${lines[1] ?? ''}`);
@@ -1538,8 +1049,8 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'a.ts');
         writeFile(file, 'newer\n');
         const newest = await keep(coreFor(box), file, past(0), 'older\n', { kind: 'disk' });
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('disk-check')], { shell });
-        const printed = cleanStdout(result, 'disk-check');
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('disk-check'), viewVars()], { shell });
+        const printed = unview(result, cleanStdout(result, 'disk-check'));
         assert.ok(printed.startsWith(`${newest}\n`));
         assert.ok(!printed.includes('the newest version equals the file'));
         assert.match(printed, /^-older$/m);
@@ -1577,7 +1088,7 @@ for (const shell of shells()) {
           const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
           const expected = await deletedHistory(box, options);
           const file = path.join(box.root, 'src', 'kept.ts');
-          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
+          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
           assert.deepEqual(linesOf(cleanStdout(result, 'deleted')), expected);
         });
 
@@ -1589,7 +1100,7 @@ for (const shell of shells()) {
             (await coreFor(box, options).listFiles(box.project)).filter((history) => history.deleted).map((history) => history.sourcePath),
           );
           assert.deepEqual(expected, byteSorted([path.join(box.root, 'lib dir', 'gone.ts'), path.join(box.root, 'notes.md')]));
-          const result = run(box, [...setAndLocate({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
+          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
           assert.deepEqual(linesOf(cleanStdout(result, 'deleted')), expected);
         });
       }
@@ -1603,12 +1114,14 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'sub dir', 'lost file.md');
         assert.ok(!fs.existsSync(path.dirname(file)), 'the fixture needs the folder of the deleted file to be gone too');
         const before = snapshot(path.join(box.dir, 'store dir'));
-        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: options.folder ?? '' }), guidePart('deleted-restore')], {
+        const result = run(box, [...zipParts({ root: box.root, file, mode: 'folder', folder: options.folder ?? '' }), guidePart('deleted-restore')], {
           shell,
         });
         assert.equal(cleanStdout(result, 'deleted-restore'), '');
         assert.equal(fs.readFileSync(file, 'utf8'), '# lost, newest\n');
         assert.deepEqual(snapshot(path.join(box.dir, 'store dir')), before);
+        // The fixture plants a temp file in the store; the block's own temp file sits next to the target, in the project.
+        assert.deepEqual(tempFilesUnder(box.root), [], 'temp files left');
         const listed = (await core.listFiles(box.project)).find((history) => history.sourcePath === file);
         assert.equal(listed?.deleted, false);
       });
@@ -1622,7 +1135,7 @@ for (const shell of shells()) {
         await keep(core, path.join(box.root, 'logs', 'old_20230101000000_b.md'), past(1), 'gone\n');
         const expected = (await core.listFiles(box.project)).filter((history) => history.deleted).map((history) => history.sourcePath);
         assert.deepEqual(expected, [path.join(box.root, 'logs', 'old_20230101000000_b.md')]);
-        const result = run(box, [...setAndLocate({ root: box.root, file: there }), guidePart('deleted')], { shell });
+        const result = run(box, [...zipParts({ root: box.root, file: there }), guidePart('deleted')], { shell });
         assert.deepEqual(linesOf(cleanStdout(result, 'deleted')), expected);
       });
 
@@ -1631,24 +1144,23 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'back.ts');
         await keep(coreFor(box), file, past(0), 'old content\n');
         writeFile(file, 'new content\n');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('deleted-restore')], { shell });
-        assert.notEqual(cleanStdout(result, 'deleted-restore'), '', 'expected a line that says nothing was restored');
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore')], { shell });
+        assert.equal(cleanStdout(result, 'deleted-restore'), `the file exists, nothing restored: ${file}\n`);
         assert.equal(fs.readFileSync(file, 'utf8'), 'new content\n');
       });
 
-      it('keeps a file another writer recreates after the check and before the copy, says nothing was restored, and leaves the history alone', async () => {
+      it('keeps a file another writer recreates after the check and before the link, says nothing was restored, and leaves the history alone', async () => {
         const box = makeBox();
         const file = path.join(box.root, 'gone dir', 'back file.ts');
         await keep(coreFor(box), file, past(0), 'old content\n');
         assert.ok(!fs.existsSync(path.dirname(file)), 'the fixture needs the folder of the deleted file to be gone');
-        // A fake mkdir: makes the folder, then, once, writes the other writer's file into it before the block copies.
+        // A fake mkdir: makes the folder, then, once, writes the other writer's file into it before the block links.
         const mark = path.join(box.dir, 'mkdir race.txt');
-        const realMkdir = spawnSync('/bin/sh', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).stdout.trim();
         fakeCommand(
           box,
           'mkdir',
           [
-            `${shQuote(realMkdir)} "$@" || exit $?`,
+            `${shQuote(realCommand('mkdir'))} "$@" || exit $?`,
             `if [ ! -e ${shQuote(mark)} ]; then`,
             `  : > ${shQuote(mark)}`,
             `  printf '%s' theirs > ${shQuote(file)}`,
@@ -1656,18 +1168,19 @@ for (const shell of shells()) {
           ].join('\n'),
         );
         const before = snapshot(path.join(box.root, '.history'));
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('deleted-restore')], { shell, fakeBin: true });
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore')], { shell, fakeBin: true });
         assert.ok(fs.existsSync(mark), 'the block never made the folder with mkdir, so the race never ran');
         assert.equal(fs.readFileSync(file, 'utf8'), 'theirs', 'the block replaced the file the other writer made');
-        assert.notEqual(output(result, 'deleted-restore').stdout, '', 'expected a line that says nothing was restored');
+        assert.equal(output(result, 'deleted-restore').stdout, `the file exists or can't be written, nothing restored: ${file}\n`);
         assert.deepEqual(snapshot(path.join(box.root, '.history')), before, 'the history changed');
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
       });
 
       it('creates neither the file nor its folder, and says so, when the file has no version', () => {
         const box = makeBox();
         const file = path.join(box.root, 'never dir', 'never.ts');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('deleted-restore')], { shell });
-        assert.notEqual(cleanStdout(result, 'deleted-restore'), '', 'expected a line that says nothing was restored');
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore')], { shell });
+        assert.equal(cleanStdout(result, 'deleted-restore'), `no version found, nothing restored: ${file}\n`);
         assert.ok(!fs.existsSync(path.dirname(file)), 'the folder was created');
       });
     });
@@ -1788,7 +1301,7 @@ for (const shell of shells()) {
         const hist = path.join(box.root, '.history');
         const before = snapshot(hist);
         const versionsBefore = await coreFor(box).listVersions(file);
-        const result = run(box, [...setAndLocate({ root: box.root, file }), guidePart('checkpoint'), show('vname'), guidePart('cleanup')], { shell });
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('checkpoint'), show('vname'), guidePart('cleanup')], { shell });
         const vname = vars(result)['vname'] ?? '';
         const written = path.join(codeLocation(box, file).versionDir, vname);
         const listed = linesOf(cleanStdout(result, 'cleanup'));
@@ -1804,22 +1317,31 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'a.ts');
         await mixedHistory(box, file);
         const hist = path.join(box.root, '.history');
-        const result = run(box, [...setAndLocate({ root: box.root, file }), assign({ vname: 'none_20000101000000.ts' }), guidePart('cleanup')], {
+        const vname = 'none_20000101000000.ts';
+        const result = run(box, [...setAndLocate({ root: box.root, file }), assign({ vname }), guidePart('cleanup')], {
           shell,
         });
         const cleanup = output(result, 'cleanup');
-        assert.deepEqual(byteSorted(linesOf(cleanup.stdout)), byteSorted(agentSidecars(hist)));
+        const listed = linesOf(cleanup.stdout).filter((line) => !line.startsWith(`${vname} `));
+        assert.deepEqual(byteSorted(listed), byteSorted(agentSidecars(hist)));
       });
 
       for (const which of ['userCheckpoint', 'escapedNote'] as const) {
-        it(`deletes nothing when vname names a user's version (${which})`, async () => {
+        it(`deletes nothing when vname names a user's version (${which}), and says it is not a plain checkpoint of yours`, async () => {
           const box = makeBox();
           const file = path.join(box.root, 'src', 'a.ts');
           const made = await mixedHistory(box, file);
           const hist = path.join(box.root, '.history');
           const before = snapshot(hist);
-          run(box, [...setAndLocate({ root: box.root, file }), assign({ vname: posix.basename(made[which]) }), guidePart('cleanup')], { shell });
+          const vname = posix.basename(made[which]);
+          const result = run(box, [...setAndLocate({ root: box.root, file }), assign({ vname }), guidePart('cleanup')], { shell });
           assert.deepEqual(snapshot(hist), before);
+          assert.ok(
+            linesOf(output(result, 'cleanup').stdout).includes(
+              `${vname} is not a plain checkpoint of yours. If it is in the month's archive, ask the user to delete it in the History view.`,
+            ),
+            `expected the refusal line:\n${output(result, 'cleanup').stdout}`,
+          );
         });
       }
     });
@@ -1886,10 +1408,12 @@ for (const shell of shells()) {
           const expected = (await storeVersions(box, options))
             .map((version) => version.versionPath)
             .filter((versionPath) => fs.readFileSync(versionPath, 'utf8').includes(SEARCH_TEXT));
-          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recover-project')], {
-            shell,
-          });
-          const listed = linesOf(cleanStdout(result, 'recover-project'));
+          const result = run(
+            box,
+            [...viewParts({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recover-project'), viewVars()],
+            { shell },
+          );
+          const listed = linesOf(unview(result, cleanStdout(result, 'recover-project')));
           assertBoundary(listed, store);
           assert.deepEqual(byteSorted(listed), byteSorted(expected));
         });
@@ -1903,10 +1427,16 @@ for (const shell of shells()) {
             .filter((version) => version.timestamp.startsWith(todayStamp))
             .sort((a, b) => b.time - a.time)
             .map((version) => version.versionPath);
-          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recent')], { shell });
+          const result = run(
+            box,
+            [...viewParts({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('recent'), viewVars()],
+            { shell },
+          );
           const recent = output(result, 'recent');
           assert.equal(recent.stderr, '');
-          const listed = recent.stdout.split('\n').filter((line) => line.startsWith('/'));
+          const listed = unview(result, recent.stdout)
+            .split('\n')
+            .filter((line) => line.startsWith('/'));
           assertBoundary(listed, store);
           assert.deepEqual(listed, expected);
         });
@@ -1920,7 +1450,7 @@ for (const shell of shells()) {
           );
           const atLimitSource = path.join(nested(box.root, READ_DEPTH), 'a.ts');
           const pastLimitSource = path.join(nested(box.root, READ_DEPTH + 1), 'b.ts');
-          const result = run(box, [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
+          const result = run(box, [...zipParts({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), guidePart('deleted')], { shell });
           const listed = linesOf(cleanStdout(result, 'deleted'));
           assert.ok(listed.includes(atLimitSource), `the block missed the source 64 levels down:\n${listed.join('\n')}`);
           assert.ok(!listed.includes(pastLimitSource), 'the block listed the source 65 levels down, which the store does not read');
@@ -1934,16 +1464,13 @@ for (const shell of shells()) {
           const expected = (await storeVersions(box, options))
             .filter((version) => version.source === 'agent')
             .map((version) => version.versionPath + META_SUFFIX);
+          const vname = 'none_20000101000000.ts';
           const result = run(
             box,
-            [
-              ...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }),
-              assign({ vname: 'none_20000101000000.ts' }),
-              guidePart('cleanup'),
-            ],
+            [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), assign({ vname }), guidePart('cleanup')],
             { shell },
           );
-          const listed = linesOf(output(result, 'cleanup').stdout);
+          const listed = linesOf(output(result, 'cleanup').stdout).filter((line) => !line.startsWith(`${vname} `));
           assert.ok(listed.includes(store.atLimit + META_SUFFIX), `the block missed the sidecar 64 levels down:\n${listed.join('\n')}`);
           assert.ok(!listed.includes(store.pastLimit + META_SUFFIX), 'the block listed the sidecar 65 levels down, which the store does not read');
           assert.deepEqual(byteSorted(listed), byteSorted(expected));

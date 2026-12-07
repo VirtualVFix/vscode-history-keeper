@@ -20,6 +20,7 @@ All notable changes to History Keeper are listed here, newest first.
 - Changed closing or reloading a window: it writes the versions held for the end of a window, within the 4 second wait.
 - Added `historyKeeper.watchOutsideFiles`, on by default. Files outside the workspace folders that are open in a tab, or got a version in this window, are watched, and their changes made outside VS Code are kept like the workspace's. `captureExternalChanges`, `exclude` and `enabled` apply. The window remembers up to 100 such files across reloads.
 - Added Output channel errors for a held version that couldn't be written, a window that couldn't end, and the list of outside files that couldn't be stored or updated.
+- Changed the agents guide for the monthly zip archives. An agent reads versions that are in zips by extracting the months it needs into a folder outside the project, checks the month's archive for a free name before it writes a checkpoint as a plain file, and never changes a zip.
 
 ## 0.1.2
 - Fixed a burst of changes in one workspace folder dropping the changes made on disk in the other folders. Bursts are now counted per folder, and the warning names it.

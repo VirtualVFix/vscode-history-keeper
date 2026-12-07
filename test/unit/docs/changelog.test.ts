@@ -127,6 +127,16 @@ describe('CHANGELOG (CHANGELOG.md)', () => {
     assert.deepEqual(changelogProblems(changelog()), []);
   });
 
+  it('has a ## Unreleased item about the agents guide and the monthly archives', () => {
+    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
+    assert.ok(unreleased, 'no ## Unreleased section');
+    const items = proseBlocks(unreleased.body).filter((block) => /^[-*] /.test(block));
+    assert.ok(
+      items.some((item) => /\bagents guide\b/i.test(item) && /\b(archives?|zips?)\b/i.test(item)),
+      'no ## Unreleased item names the agents guide and the archives',
+    );
+  });
+
   it('still follows the rule once the release script renames ## Unreleased to the next patch (skipped without ## Unreleased)', function () {
     const released = releasedChangelog(changelog());
     if (released === undefined) {

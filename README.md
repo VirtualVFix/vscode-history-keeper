@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/github/license/VirtualVFix/vscode-history-keeper)](LICENSE)
 [![AI agents](https://img.shields.io/badge/AI%20agents-supported-3FB950)](docs/agents-history-keeper.md)
 
-History Keeper keeps a copy of every file you save, so you can compare and restore old versions without git. The copies are plain files, in a `.history` folder inside each project or in one folder you pick for all projects. A History view lists them by date, any version can be compared with the current file or with another version, and a restore can be undone. Changes that another program makes on disk, like a coding agent's edits, get versions too.
+History Keeper keeps a copy of every file you save, so you can compare and restore old versions without git. The copies are kept in one zip per month, in a `.history` folder inside each project or in one folder you pick for all projects. A History view lists them by date, any version can be compared with the current file or with another version, and a restore can be undone. Changes that another program makes on disk, like a coding agent's edits, get versions too.
 
 ## Links
 - [VS Code's own local history](https://code.visualstudio.com/docs/editor/codebasics)
@@ -27,6 +27,7 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
   - [Folder mode](#folder-mode)
   - [Files outside the workspace](#files-outside-the-workspace)
   - [File layout](#file-layout)
+  - [Monthly archives](#monthly-archives)
   - [Moving history](#moving-history)
 - [The History view](#the-history-view)
 - [Comparing and restoring](#comparing-and-restoring)
@@ -59,6 +60,7 @@ npm run package
 - Keeps the file as it was on disk before your first save, so the first change has something to compare with.
 - Keeps versions of changes that another program makes on disk, marked "Changed on disk".
 - Stores versions in `.history` inside each project, or in one folder for all projects. Files outside every workspace folder are kept too.
+- Packs new versions into one zip per storage folder and month, `history-YYYY-MM.zip`. Versions that are plain files are still read, and a setting turns the zips off.
 - Shows a History view with its own icon in the activity bar, or as a section of the Explorer, with the versions of the active file, of all files, of files that match a pattern, or of deleted files.
 - Compares a version with the current file, with the previous version or with any other version, in a diff editor. Versions open read-only.
 - Restores a version, and keeps the content it replaced as a version first, so a restore can be undone. Brings back a deleted file from its newest version.
@@ -79,12 +81,12 @@ Yesterday's checkpoint compared with the file as it is now:
 ![A version of tax.ts compared with the current file in a diff editor](docs/images/compare.png)
 
 ## Storage
-`historyKeeper.storage.mode` picks where the versions of a project live. Both modes use the same file names and the same layout inside a storage root.
+`historyKeeper.storage.mode` picks where the versions of a project live. Both modes use the same file names and the same layout inside a storage root. New versions go into a zip of the month, see Monthly archives.
 
 | Mode | Storage root | Example version |
 |------|--------------|-----------------|
-| `project` (default) | `<project>/.history` | `.history/src/app/main_20261129120501.ts` |
-| `folder` | `<storage folder>/<name>-<hash>` | `~/history/alpha-afcf74e2/src/app/main_20261129120501.ts` |
+| `project` (default) | `<project>/.history` | The entry `src/app/main_20261129120501.ts` in `.history/history-2026-11.zip` |
+| `folder` | `<storage folder>/<name>-<hash>` | The entry `src/app/main_20261129120501.ts` in `~/history/alpha-afcf74e2/history-2026-11.zip` |
 
 ### Project mode
 Versions sit in a `.history` folder at the root of each project. The folder moves, is copied and is deleted with the project. Nothing is written outside the project, except for files that are outside every workspace folder (see Files outside the workspace).
@@ -124,6 +126,7 @@ A file that no workspace folder contains gets history too, when `historyKeeper.e
 | `C:\work\notes\todo.md` | `<storage folder>/_external/C/work/notes/todo_20261129120501.md` |
 | `\\server\share\todo.md` | `<storage folder>/_external/UNC/server/share/todo_20261129120501.md` |
 
+- With zips, these versions are entries of `<storage folder>/_external/history-YYYY-MM.zip`, named like the table's paths after `_external/`. Every window shares those zips.
 - With `project` mode and an empty `storage.folder`, `_external` sits in the extension's global storage folder. Setting the folder, and answering Move, takes `_external` along.
 - Changing `storage.mode` doesn't move `_external`. Changing `storage.folder` does, through the question under Moving history.
 - Every window and every project shares one `_external` folder, so the History view never lists all of it. The Current File filter shows the active file's versions wherever they live, and the compare, restore and checkpoint commands work on the active file.
@@ -131,7 +134,7 @@ A file that no workspace folder contains gets history too, when `historyKeeper.e
 - Changes made outside VS Code to these files are kept too, while the file is open in a tab or got a version in this window. See Changes made outside VS Code.
 
 ### File layout
-Inside a storage root, the layout mirrors the project: `<folder in the project>/<name>_<yyyyMMddHHmmss><ext>`. The time is local time, to the second. The file name splits into name and extension at the last dot, unless the dot starts the name:
+Inside a storage root, the layout mirrors the project: `<folder in the project>/<name>_<yyyyMMddHHmmss><ext>`. These names are the names of plain files and the names of the entries in a month's zip alike, see Monthly archives. The time is local time, to the second. The file name splits into name and extension at the last dot, unless the dot starts the name:
 
 | File | Version |
 |------|---------|
@@ -174,8 +177,25 @@ A sidecar exists only for a kind other than `save`, or when there is a note or a
 
 Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for every project and for `_external` at once. A delete or a purge removes files one at a time, never a folder that still holds something, and never follows a link out of a storage root (see Limits).
 
+### Monthly archives
+With `historyKeeper.storage.archive` at `monthly` (the default), History Keeper writes a new version into the zip of its month in the storage root, `history-YYYY-MM.zip`, for example `.history/history-2026-11.zip`. The month is the one in the version's own time, the first six digits of its name, so an older month can get a version too. `_external` has its zips too, shared by every window.
+
+- Inside a zip, an entry has the name the plain file would have, like `src/app/main_20261129120501.ts`. A sidecar is an entry next to its version, `src/app/main_20261129120501.ts.meta.json`. Unzipping a month into an empty folder gives the plain layout back.
+- A month goes on in a second part, `history-YYYY-MM.N.zip` (`history-2026-11.2.zip`, then `.3.zip`), once the zip holds 30,000 entries or reaches 2 GB. Each part is a zip of its own.
+- `project.json` stays a plain file in the storage root.
+- Plain versions are still read, and the History view shows them with the zips: the classic `.history` format, versions kept as plain files because a zip couldn't be written, and everything written while `storage.archive` was `off`. A plain file and a zip entry with the same name and the same bytes show as one version. With other bytes they show as two.
+- A save adds the version to the zip in place, under a lock file next to it, `history-2026-11.zip.hk-lock`, so several windows can write to one zip. When the lock isn't free for a few seconds, or the zip can't be written, the save keeps a plain version. It moves into the zip at the next migration pass: at start, once the workspace is trusted, or when you switch back to `monthly`. A lock that a crashed window left behind counts as stale after 15 seconds.
+- You may see more files next to a zip. A `.hk-stale` file, like `history-2026-11.zip.hk-lock.<token>.hk-stale`, is a stale lock that a window moved aside before it took over. A `.hk-tmp` file is a zip being rewritten, and a later write deletes it once it is an hour old. A `.hk-damaged` file is a copy of a zip that a crash cut in the middle of a write, kept for at least 7 days (see Limits).
+- Delete Version and Delete File History rewrite the zip at once, and the deleted bytes are gone. Retention (`daysLimit` and `maxVersionsPerFile`) and Purge Old Versions take versions out of the zip and mark them dead, so they can't be read. The bytes stay in the file until it is compacted, which happens after a quarter of the zip, and at least 1 MB, is dead. A zip with nothing left in it is deleted.
+- History from before the upgrade moves into the zips in the background, one storage root at a time, with one line per root in the Output channel. This includes a `.history` in the classic format. Each plain file is deleted once its copy in the zip is checked. The pass runs at every start, when you trust a workspace, and when you switch back to `monthly`. In a workspace you haven't trusted it waits. Versions kept as plain files because a zip couldn't be written move in during this pass too. Until it is done, the History view shows what is plain and what is in zips together.
+- A coding agent writes its checkpoints as plain files, with `"source": "agent"` in the sidecar. The sweep moves only these, as they come: once such a version has been quiet for a moment, History Keeper moves it into the zip of its month. The sweep runs when files change, at start and on Refresh. A checkpoint that is already in a zip can't be deleted as a file, so delete it in the History view.
+- Set `historyKeeper.storage.archive` to `off` to write new versions as plain files again. Zips are still read, so nothing is hidden. When you switch to `off`, History Keeper asks "Unpack archived history into plain files?", with Unpack and Keep Archives. History: Unpack Archives does the unpacking at any time. While the setting is `monthly`, the command offers "Unpack and Turn Off" (and Cancel), which unpacks and also sets `off`, because the next migration pass would pack the plain files into zips again otherwise. When the setting is already `off`, it only unpacks. Unpacking writes every version back as a plain file, never over a file that exists, leaves the ones that clash in the zip and names them in the Output channel, and removes what it unpacked from the zip. Run it before you go back to a 0.1.x version of History Keeper, which doesn't read zips.
+
+A zip is a standard zip file, so `unzip -l history-2026-11.zip` lists a month and any archive manager opens it. Read it, and don't change it: a program that writes to a zip while VS Code does can lose versions (see Limits). A reader can fail for a moment while a window writes, so read again. A coding agent extracts the months it needs into a folder outside the project, see [the agents guide](docs/agents-history-keeper.md).
+
 ### Moving history
 - Renaming or moving a file or a folder in VS Code moves its history along, when `historyKeeper.trackRenames` is on. Deleting a file keeps its history. The file then shows under the Deleted Files filter.
+- History in zips moves too. A rename or a move writes the entries of the file or folder under their new names in each month's zip that holds them. A storage move and Relocate Project take the zips along: a month with no zip at the new place moves as a file, and a month that has a zip at both places is merged. A version that clashes with a different one at the new place stays where it was, and the Output channel names it, as for plain files. A rename into a storage folder that doesn't take zips (`storage.archive` is `off`, or a project in a workspace you haven't trusted) writes the moved versions there as plain files, never over a file that exists. History in zips in a workspace you haven't trusted doesn't move: it stays under the old name, with a warning.
 - Changing `historyKeeper.storage.mode` or `historyKeeper.storage.folder` asks "Move existing history?" in a modal. The detail names where new versions go, and, when the storage folder changes, where `_external` sits now and where it goes. Move takes the old versions to the new place, merged with what is there. Keep Both leaves the old versions where they are. Escape works like Keep Both. The question waits a second after the last change, so typing a path in the Settings editor asks once. If the settings change again while the question is open, it asks again for the new place, so the history never goes to a place the question didn't name.
 - A move never deletes history to make room. Identical versions merge: a version with the same content, and the same note and kind, at the new place is not copied again. An entry that clashes with a different one at the new place stays where it was, and the Output channel names it. That is a different version with the same file name, or a file, a folder and a link under one name, or two places that are one folder through a link. After a storage switch, a message says how many entries stayed.
 - A move that stops part way is kept, not lost, and every version stays findable while it waits, before and after a reload. A move that can't write down its progress doesn't start that step. The next window asks "Finish moving the history?". The detail lists the storage folders that moved and the ones still to move, and says where `_external` sits. Move finishes the move. Keep Both leaves the rest where it is. Closing the question without an answer decides nothing, and it comes back at the next start or the next settings change. An error that stops a move says how many storage folders moved, like "Moved: 2 of 5 roots".
@@ -283,9 +303,9 @@ VS Code has its own local history. It is the Timeline view, with its `workbench.
 
 | | VS Code's built-in history | History Keeper |
 |--|----------------------------|----------------|
-| Where it lives | In VS Code's user data | Plain files in `.history` in each project, or in a folder you pick |
+| Where it lives | In VS Code's user data | Zips and plain files in `.history` in each project, or in a folder you pick |
 | Where you see it | The Timeline view | The History view, the palette and diff editors |
-| Other tools | It uses VS Code's own storage format | Any tool can list, read, diff and copy the files, a coding agent included |
+| Other tools | It uses VS Code's own storage format | Any tool can list, read, diff and copy the files, and any archive manager opens the zips, a coding agent included |
 | With the project | It stays in VS Code's user data | In `project` mode `.history` is inside the project, so it goes with the folder when you copy or move it |
 | After a reinstall | It is part of VS Code's user data | It stays where it is, because the files are not part of VS Code |
 | Several computers | Each has its own | A shared storage folder can serve computers where a project has the same path, since the folder name comes from the path |
@@ -298,7 +318,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.enabled` | `never`, `always`, `workspace` | `always` | Which saved files get history. `always`: every file you save on disk, inside or outside the workspace folders. `workspace`: only files inside a workspace folder. `never`: none |
 | `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where versions of project files live: `.history` in each project, or one folder for all projects. See Storage |
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode, and of `_external` in both modes. Empty uses a folder in VS Code's storage for this extension. Machine-scoped |
-| `historyKeeper.storage.archive` | `monthly`, `off` | `monthly` | How new versions are stored. `monthly`: one zip per storage folder and month, `history-YYYY-MM.zip`. `off`: plain files. History in zips and in plain files is always read, so `off` still shows the versions that are already in zips |
+| `historyKeeper.storage.archive` | `monthly`, `off` | `monthly` | How new versions are stored. `monthly`: one zip per storage folder and month, `history-YYYY-MM.zip`. `off`: plain files. History in zips and in plain files is always read, so `off` still shows the versions that are already in zips. Switching to `off` asks whether to unpack them. History: Unpack Archives unpacks them, and while the setting is `monthly` it also sets `off`. See Monthly archives |
 | `historyKeeper.exclude` | Array of globs | see below | Files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy |
 | `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically |
 | `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
@@ -469,9 +489,11 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 - Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between.
 - Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version, only when the file is still absent.
 
+An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later.
+
 The versions an agent writes have `"source": "agent"` in their sidecar. They show with a purple icon, and the tooltip says "Written by an agent". They are yours to keep or delete like any other version.
 
-The guide also gives the rules: where the history lives in each mode, how to compute the folder of a project, the name format, the sidecar, how to write a checkpoint so the extension never reads half a file, and what to leave alone.
+The guide also gives the rules: where the history lives in each mode, how to compute the folder of a project, the name format, the sidecar, how to read versions out of the zips, how to write a checkpoint so the extension never reads half a file, and what to leave alone.
 
 An agent reads it when your project points to it. Add this to your project's `AGENTS.md` or `CLAUDE.md`:
 
@@ -515,3 +537,15 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - When a move takes back its label copy, a label that another program writes at that name at the same moment can end up under a temp name ending in `.hk-tmp` next to the label name. The Output channel names it. If VS Code stops during that step, the entry stays under the temp name too, and nothing is warned about then.
 - On VS Code's disk provider, a rename that must not replace anything first checks the destination, then does a plain rename. If another writer puts a regular file, version or link at that exact name in that short interval, it is overwritten and lost. This applies when a save places a new version, and when history moves (after a rename in VS Code, a storage move or Relocate Project) places a version, its label or another file. A folder that arrives there is still protected: the save or move fails and the folder stays.
 - A save gets no version when the file changes again while its bytes are read, since the bytes may not be the saved ones. A write from outside VS Code in the same instant as a save's read can cost that save its version.
+- A lock file stops only the programs that use it. Editing a zip with `zip` or an archive manager while VS Code writes to it can lose versions, and no tool reports the loss.
+- After a crash, if the disk has no hard links, two windows that break the same stale lock at the same moment could both write once. A size check before each write catches most of it.
+- On network drives and synced folders, exclusive file creation, hard links and `fsync` may not hold, so the locks may not either. Keep a storage folder on a local disk.
+- A program that reads a zip while History Keeper writes it can see a broken file. That lasts milliseconds for a save, and as long as a migration or a rewrite runs. Read it again.
+- A crash or a power loss in the middle of a write loses the version being written (a torn write). History Keeper rebuilds the rest of the zip from the zip itself, and keeps a copy of the damaged file next to it for at least 7 days. The copy can hold versions you deleted, so delete it yourself if that matters.
+- Versions that retention (`daysLimit`, `maxVersionsPerFile`) or Purge Old Versions drop stay in the zip as unreadable dead bytes until the zip is compacted. Delete Version and Delete File History remove the bytes at once.
+- Backup and sync tools copy the whole zip of a month again after each change, where they used to copy one small file. Setting `historyKeeper.storage.archive` to `off` avoids that for a storage folder inside a synced folder.
+- On Windows, another program that holds a zip open can make a write fail. The save then keeps a plain version, which moves into the zip at the next migration pass.
+- History from before the upgrade moves into the zips in the background. Until that is done, a project's history is partly plain files and partly in zips, and the History view shows both.
+- Open windows that still run 0.1.x after the upgrade write plain files, and they don't see zips in their deletes, purges and storage moves until they reload.
+- An agent can't delete its checkpoint as a file once History Keeper has moved it into a zip. Delete it in the History view.
+- 0.1.x doesn't read zips. Run History: Unpack Archives before you go back to it.
