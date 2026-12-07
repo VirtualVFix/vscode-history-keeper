@@ -17,6 +17,7 @@ import {
   unique,
   untilWatched,
   useFolderMode,
+  usePlainFiles,
   waitForChange,
   wholeSecond,
   writeLikeAgent,
@@ -182,6 +183,8 @@ describe('tree: refresh', function () {
 
     it('moves the rows under All to the new name when a renamed file has its history moved', async () => {
       const { tree } = env;
+      // History in archives doesn't move in this version: this test moves a plain version.
+      await usePlainFiles();
       const oldPath = freshSource(env.alpha.root, 'rename-from');
       await saveAt(env, oldPath, wholeSecond(60));
       await runFilter(tree, COMMANDS.filterAll);

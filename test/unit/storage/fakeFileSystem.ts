@@ -205,6 +205,52 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.calls.length = 0;
   }
 
+  // Accessors for the archive port bridge (`fakeArchiveFiles.ts`): it works on the same files, unlogged.
+
+  /** What is at a path, a link at its end not followed. Not logged. */
+  leafKind(somePath: string): 'file' | 'folder' | 'link' | undefined {
+    return this.entryAt(this.resolveLink(somePath));
+  }
+
+  /** The key a path's entry is stored under (links in its parents resolved, case folded), the same for two spellings of one entry. */
+  identityOf(somePath: string): string {
+    return this.fold(this.resolveLink(somePath));
+  }
+
+  /** The stored bytes of the file at a path, by reference (don't change them), or undefined when no file is there. Not logged. */
+  peekBytes(somePath: string): Uint8Array | undefined {
+    return this.leafKind(somePath) === 'file' ? this.files.get(this.identityOf(somePath))?.data : undefined;
+  }
+
+  /**
+   * Stores `data` by reference as the file at a path, with a new mtime, as a write through a file handle does. The parent
+   * folder must exist (ENOENT otherwise) and no folder may be at the path (EISDIR). Not logged.
+   */
+  placeBytes(somePath: string, data: Uint8Array): void {
+    if (!this.isFolder(path.posix.dirname(somePath))) {
+      throw Object.assign(new Error(`ENOENT: no such folder: ${path.posix.dirname(somePath)}`), { code: 'ENOENT' });
+    }
+    if (this.leafKind(somePath) === 'folder') {
+      throw Object.assign(new Error(`EISDIR: is a folder: ${somePath}`), { code: 'EISDIR' });
+    }
+    const key = this.identityOf(somePath);
+    const existing = this.files.get(key);
+    this.files.set(key, { data, mtime: this.tick(), name: existing?.name ?? this.resolveLink(somePath) });
+  }
+
+  /** Removes the file or link at a path, never a folder and never a link's target. Not logged. */
+  removeLeaf(somePath: string): void {
+    const kind = this.leafKind(somePath);
+    if (kind === 'file' || kind === 'link') {
+      this.removeAt(this.resolveLink(somePath));
+    }
+  }
+
+  /** The names directly in a folder, as `readDirectory` lists them. Not logged. */
+  namesIn(folderPath: string): string[] {
+    return this.listing(folderPath).map(([name]) => name);
+  }
+
   /** Makes the next rename that `match` accepts delete its target, as VS Code's does, and then reject. */
   failRenameAfterDeletingTarget(match: (call: FsCall) => boolean): void {
     this.renameFailsAfterDelete.push(match);
@@ -393,6 +439,11 @@ export class FakeFileSystem implements HistoryFileSystem {
 
   async readDirectory(folderPath: string): Promise<readonly (readonly [string, ListedEntryType])[]> {
     this.log({ op: 'readDirectory', path: folderPath });
+    return this.listing(folderPath);
+  }
+
+  /** The entries directly in a folder, sorted by name, empty when it isn't one. */
+  private listing(folderPath: string): [string, ListedEntryType][] {
     if (!this.isFolder(folderPath)) {
       return [];
     }

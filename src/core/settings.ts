@@ -7,6 +7,7 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
   enabled: 'enabled',
   storageMode: 'storage.mode',
   storageFolder: 'storage.folder',
+  storageArchive: 'storage.archive',
   exclude: 'exclude',
   daysLimit: 'daysLimit',
   maxVersionsPerFile: 'maxVersionsPerFile',
@@ -27,6 +28,7 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
 const ENUMS: Partial<Record<keyof Settings, readonly string[]>> = {
   enabled: ['never', 'always', 'workspace'],
   storageMode: ['project', 'folder'],
+  storageArchive: ['monthly', 'off'],
   captureExternalChanges: ['off', 'tracked', 'all'],
   treeLocation: ['historyKeeper', 'explorer'],
 };

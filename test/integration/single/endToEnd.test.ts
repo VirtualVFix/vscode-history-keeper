@@ -1,5 +1,6 @@
-// End to end with one folder open (alpha, as a plain folder): a save keeps a classic version in alpha/.history, the
-// History view shows it under Current File, a click compares it with the file, and its row restores it.
+// End to end with one folder open (alpha, as a plain folder): a save keeps a version in alpha/.history (a classic
+// version file with `storage.archive` off, in the month's archive by default), the History view shows it under Current
+// File, a click compares it with the file, and its row restores it.
 import * as assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -61,6 +62,8 @@ describe('e2e with one folder', function () {
   }
 
   it('keeps a save as alpha/.history/src/<name>_<yyyyMMddHHmmss>.ts holding the saved text', async () => {
+    // The classic layout is what `storage.archive: off` writes; the default puts new versions into a month's archive.
+    await setUserSetting(cleanup, 'storage.archive', 'off');
     const source = freshFile('save', 'on disk\n');
     const before = localTimestamp(Math.floor(Date.now() / 1000) * 1000);
 
@@ -75,13 +78,19 @@ describe('e2e with one folder', function () {
     assert.ok(before <= saved.timestamp && saved.timestamp <= after, `timestamp ${saved.timestamp} is not the local time of the save`);
   });
 
+  /** The text of a row's version, read through the store: a new version is in the month's archive. */
+  async function rowText(row: VersionRow): Promise<string> {
+    return new TextDecoder().decode(await env.store.readVersion(row.node.version));
+  }
+
   it('shows the saves and the original of the active file under Current File, newest first', async () => {
     const { rows } = await savedTwice('rows');
 
-    assert.deepEqual(
-      rows.map((row) => readFileSync(row.node.version.versionPath, 'utf8')),
-      ['second save\n', 'first save\n', 'on disk\n'],
-    );
+    const texts: string[] = [];
+    for (const row of rows) {
+      texts.push(await rowText(row));
+    }
+    assert.deepEqual(texts, ['second save\n', 'first save\n', 'on disk\n']);
   });
 
   it('compares a clicked row with the current file, the version on the left and the file on the right', async () => {
@@ -96,7 +105,13 @@ describe('e2e with one folder', function () {
 
   /** Restores the version holding `text` from its row menu, answering Restore to the question. */
   async function restoreFromRow(rows: readonly VersionRow[], text: string): Promise<void> {
-    const row = rows.find((candidate) => readFileSync(candidate.node.version.versionPath, 'utf8') === text);
+    let row: VersionRow | undefined;
+    for (const candidate of rows) {
+      if ((await rowText(candidate)) === text) {
+        row = candidate;
+        break;
+      }
+    }
     assert.ok(row, `setup: no row of a version holding ${JSON.stringify(text)}`);
     stubConfirm(cleanup, env.hooks, true);
     await commands.executeCommand(COMMANDS.restore, row.node);
@@ -118,6 +133,8 @@ describe('e2e with one folder', function () {
 
     const safety = (await env.store.listVersions(source)).filter((version) => version.kind === 'beforeRestore');
     assert.equal(safety.length, 1, 'expected one beforeRestore version');
-    assert.equal(readFileSync(safety[0]?.versionPath ?? '', 'utf8'), 'second save\n');
+    const [kept] = safety;
+    assert.ok(kept);
+    assert.equal(new TextDecoder().decode(await env.store.readVersion(kept)), 'second save\n');
   });
 });

@@ -18,6 +18,7 @@ import {
   timestampOf,
   track,
   unique,
+  usePlainFiles,
   wholeSecond,
   writeSource,
   type StorageEnv,
@@ -36,6 +37,8 @@ describe('storage: renames and moves', () => {
 
   beforeEach(async () => {
     env = await setUpStorage();
+    // History in archives doesn't move in this version (archives.test.ts covers that): these tests move plain versions.
+    await usePlainFiles();
     id = unique();
   });
   afterEach(cleanupStorage);

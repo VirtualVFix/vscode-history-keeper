@@ -16,11 +16,14 @@ import {
   type Version,
   type VersionMeta,
 } from '../../model';
+import { parseArchiveFileName } from '../archive/names';
 import { historyVerdict } from '../rules/historyRules';
 import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, type OpenWindow } from '../rules/versionWindow';
+import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, versionPathOfEntry } from './archivePaths';
+import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
 import { eligibilityOfVerdict } from './eligibility';
-import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
+import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot } from './historyMoves';
 import {
@@ -67,13 +70,26 @@ import { exceedsSizeLimit, newestFirst, sameBytes, selectPurge } from './rules';
 import { deleteIfFile } from './safeDelete';
 import { needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
+import { foldFolder } from './volume';
 import { WriteQueue } from './writeQueue';
 
 /** The settings the store reads. Read again for every operation, so a change applies at once (except the target). */
 export type StoreSettings = Pick<
   Settings,
-  'storageMode' | 'storageFolder' | 'daysLimit' | 'maxVersionsPerFile' | 'maxFileSizeMB' | 'mergeWindow' | 'skipUnchanged' | 'enabled' | 'exclude'
+  | 'storageMode'
+  | 'storageFolder'
+  | 'storageArchive'
+  | 'daysLimit'
+  | 'maxVersionsPerFile'
+  | 'maxFileSizeMB'
+  | 'mergeWindow'
+  | 'skipUnchanged'
+  | 'enabled'
+  | 'exclude'
 >;
+
+export type { StoreArchiveDeps } from './archiveStore';
+export type { VolumeRules } from './volume';
 
 /** What `HistoryCore` works with. */
 export interface HistoryCoreDeps {
@@ -102,6 +118,8 @@ export interface HistoryCoreDeps {
    * memory, and a reload forgets it.
    */
   readonly moveJournal?: MoveJournalPort;
+  /** Monthly archives. Without it the store acts as with `storage.archive` `off` and lists no archive. */
+  readonly archive?: StoreArchiveDeps;
 }
 
 /** The longest delay `setTimeout` takes; a longer window re-arms its timer when it fires early. */
@@ -121,10 +139,21 @@ interface FileWindow {
   readonly serial: number;
 }
 
+/** The versions of one source file under some storage roots, plain and archived. */
+interface FileGroup {
+  readonly sourcePath: string;
+  readonly plain: Version[];
+  readonly archived: ArchivedVersion[];
+}
+
 /** The versions of a folder read from names alone, and the names of the sidecars next to them. */
 interface NameListing {
   readonly versions: readonly Version[];
+  /** The plain ones among `versions`. */
+  readonly plain: readonly Version[];
   readonly sidecars: ReadonlySet<string>;
+  /** The archived ones among `versions`, by version path. */
+  readonly archived: ReadonlyMap<string, ArchivedVersion>;
 }
 
 /** The source path of a parsed version name when it names the file at `loc`, else undefined. */
@@ -159,6 +188,8 @@ export class HistoryCore {
   /** The port behind the boundary guard: every path in a storage root is checked by real path. */
   private readonly fs: HistoryFileSystem;
   private readonly boundary: BoundaryFileSystem;
+  /** The monthly archives, when the host gave the core a port for them. */
+  private readonly archiveStore: ArchiveStore | undefined;
   private readonly folderDeps: FolderDeps;
   private readonly queue = new WriteQueue();
   /** The version window of each source file that has one open. A file that isn't here is idle. */
@@ -207,6 +238,10 @@ export class HistoryCore {
     this.boundary = new BoundaryFileSystem({ fs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots() });
     this.fs = this.boundary;
     this.folderDeps = { fs: this.fs, path: this.path, log: deps.log };
+    this.archiveStore =
+      deps.archive === undefined
+        ? undefined
+        : new ArchiveStore({ config: deps.archive, fs: this.fs, rawFs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots() });
     // A move that did not finish decides where the roots are: the settings may already name the place it was going to.
     this.journal = parseJournal(deps.moveJournal?.read(), this.path);
     this.currentTarget = this.journal?.previous ?? this.targetFromSettings();
@@ -277,17 +312,63 @@ export class HistoryCore {
     if (split.fileName === PROJECT_FILE && this.path.dirname(changedPath) === split.storageRoot) {
       return undefined;
     }
+    // An archive says what changed in it only once it is read (`archiveChangeFor`); its lock and leftover files say nothing.
+    if (this.path.dirname(changedPath) === split.storageRoot && isArchiveRelatedName(split.fileName)) {
+      return undefined;
+    }
     const versionName = versionNameOfSidecar(split.fileName) ?? split.fileName;
     const parsed = parseVersionFileName(versionName);
-    return parsed === undefined ? {} : { sourcePaths: [this.path.join(split.sourceDir, parsed.name + parsed.ext)] };
+    // A path a watcher reports is on the disk, so a folder named like an archive is a folder of plain history.
+    return parsed === undefined ? {} : { sourcePaths: [this.path.join(split.plainSourceDir ?? split.sourceDir, parsed.name + parsed.ext)] };
+  }
+
+  /**
+   * What a change on disk at `changedPath` means for listeners when it is a month's archive directly in a storage root:
+   * the source files whose versions the archive gained or lost since the store last looked, read from its directory.
+   * Undefined for any other path, and when nothing listed changed (the store's own write, seen again).
+   */
+  async archiveChangeFor(changedPath: string): Promise<HistoryChange | undefined> {
+    const split = this.splitStorage(changedPath);
+    if (
+      this.archiveStore === undefined ||
+      split === undefined ||
+      split.archive !== undefined ||
+      this.path.dirname(changedPath) !== split.storageRoot ||
+      parseArchiveFileName(split.fileName) === undefined
+    ) {
+      return undefined;
+    }
+    this.beginOperation();
+    const changed = await this.archiveStore.changedEntries(changedPath);
+    const sourcePaths = new Set<string>();
+    for (const entryName of changed ?? []) {
+      const fileName = entryFileName(entryName);
+      const parsed = parseVersionFileName(versionNameOfSidecar(fileName) ?? fileName);
+      if (parsed === undefined) {
+        continue;
+      }
+      const entrySplit = this.splitStorage(versionPathOfEntry(changedPath, entryName, this.path));
+      if (entrySplit !== undefined) {
+        sourcePaths.add(this.path.join(entrySplit.sourceDir, parsed.name + parsed.ext));
+      }
+    }
+    return sourcePaths.size === 0 ? undefined : { sourcePaths: [...sourcePaths] };
   }
 
   async versionAt(versionPath: string): Promise<Version | undefined> {
-    this.boundary.begin();
+    this.beginOperation();
     const split = this.splitStorage(versionPath);
     const parsed = split === undefined ? undefined : parseVersionFileName(split.fileName);
     if (split === undefined || parsed === undefined) {
       return undefined;
+    }
+    const sourcePath = this.path.join(split.sourceDir, parsed.name + parsed.ext);
+    if (split.archive !== undefined && this.archiveStore !== undefined) {
+      const type = await listedAt(this.folderDeps, split.archive.archivePath);
+      // A folder at the archive's name is a source folder called so: its versions are plain files.
+      if (type !== 'directory') {
+        return type === 'file' ? this.archiveStore.versionAt(split.archive.archivePath, split.archive.entryName, sourcePath) : undefined;
+      }
     }
     // The folder's listing, not a stat: a stat follows a link, and a version-named link to a file is no version.
     if ((await listedAt(this.folderDeps, versionPath)) !== 'file') {
@@ -295,11 +376,12 @@ export class HistoryCore {
     }
     const sidecar = versionPath + META_SUFFIX;
     const meta = (await this.fs.stat(sidecar)) === undefined ? { kind: 'save' as const } : await readMeta(this.folderDeps, sidecar);
-    return buildVersion(this.path.join(split.sourceDir, parsed.name + parsed.ext), versionPath, parsed, meta);
+    // Here the disk has a plain file: a folder named like an archive is the history of a source folder of that name.
+    return buildVersion(this.path.join(split.plainSourceDir ?? split.sourceDir, parsed.name + parsed.ext), versionPath, parsed, meta);
   }
 
   async listVersions(sourcePath: string): Promise<readonly Version[]> {
-    this.boundary.begin();
+    this.beginOperation();
     // A project's root has no folder of its own in the storage root: its versions would be looked up outside it.
     return this.isProjectRoot(sourcePath) ? [] : this.versionsOf(this.locate(sourcePath));
   }
@@ -326,6 +408,8 @@ export class HistoryCore {
    */
   dispose(): void {
     this.disposed = true;
+    // What is written from now on is within the shutdown budget: archive writes wait only briefly for a lock.
+    this.archiveStore?.beginShutdown();
     for (const [sourcePath, window] of [...this.windows]) {
       this.clearTimer(window.timer);
       if (window.state.held === undefined) {
@@ -335,7 +419,19 @@ export class HistoryCore {
   }
 
   async readVersion(version: Version): Promise<Uint8Array> {
-    this.boundary.begin();
+    this.beginOperation();
+    const archive = this.splitStorage(version.versionPath)?.archive;
+    if (archive !== undefined && this.archiveStore !== undefined) {
+      // A stat follows the link a guard looks through: an archive name that leads out of its root is refused here, and a
+      // folder at the name holds plain versions.
+      const stat = await this.fs.stat(archive.archivePath);
+      if (stat?.type === 'file') {
+        return this.archiveStore.readEntry(archive.archivePath, archive.entryName);
+      }
+      if (stat === undefined) {
+        throw new Error(`Can't read ${version.versionPath}: there is no archive at ${archive.archivePath}.`);
+      }
+    }
     return this.fs.readFile(version.versionPath);
   }
 
@@ -345,11 +441,13 @@ export class HistoryCore {
       // version is deleted only when it sits in a storage root, its name is a version name, that name belongs to the
       // source file the version says, and (in `removeVersions`) it is a file now.
       const owned = versions.filter((version) => this.isOwnVersion(version));
-      if (owned.length < versions.length) {
-        this.deps.log.warn(`Skipped ${versions.length - owned.length} version(s) that are not versions of their file in a storage folder.`);
+      try {
+        await this.removeVersions(owned, true, 'erase', { skippedBefore: versions.length - owned.length });
+      } finally {
+        // Also when a delete stopped part way: what it rewrote already moved the archive's baseline, so no watcher event
+        // would tell the view about it.
+        this.deps.notify({ sourcePaths: [...new Set(owned.map((version) => version.sourcePath))] });
       }
-      const sourcePaths = await this.removeVersions(owned);
-      this.deps.notify({ sourcePaths });
     });
   }
 
@@ -364,33 +462,63 @@ export class HistoryCore {
       if (versions.length === 0) {
         return 0;
       }
-      await this.removeVersions(versions);
-      this.deps.notify({ sourcePaths: [sourcePath] });
-      return versions.length;
+      try {
+        // What was really removed: an archive that may not be written keeps its versions.
+        return (await this.removeVersions(versions)).removed;
+      } finally {
+        // Also when the delete stopped part way, as in `deleteVersions`.
+        this.deps.notify({ sourcePaths: [sourcePath] });
+      }
     });
   }
 
   async listFiles(project: ProjectInfo): Promise<readonly FileHistory[]> {
-    this.boundary.begin();
-    // A root whose move has begun is read at both places, and a file with versions in both lists them together.
-    const groups = new Map<string, Version[]>();
-    for (const root of this.rootsOf(project)) {
-      const found = await walkVersions(this.folderDeps, root, (relativeDir) => joinRelative(project.root, relativeDir, this.path));
-      for (const [sourcePath, versions] of found) {
-        groups.set(sourcePath, [...(groups.get(sourcePath) ?? []), ...versions]);
-      }
-    }
+    this.beginOperation();
+    // A root whose move has begun is read at both places, and a file with versions in both lists them together. Archived
+    // versions join the plain ones of their file: where the volume folds case or Unicode, the folders of one file may be
+    // spelled differently, and the row takes the spelling of its newest version.
+    const roots = this.rootsOf(project).map((root) => ({ root, sourceDirOf: (relativeDir: string): string => joinRelative(project.root, relativeDir, this.path) }));
+    const groups = await this.versionGroups(roots, true);
     const files = await Promise.all(
-      [...groups].map(
-        async ([sourcePath, versions]): Promise<FileHistory> => ({
+      groups.map(async (group): Promise<FileHistory> => {
+        const found = await this.shownVersions(group.plain, group.archived);
+        const sourcePath = found[0]?.sourcePath ?? group.sourcePath;
+        return {
           sourcePath,
           project,
-          versions: newestFirst(versions),
+          versions: found.map((version) => (version.sourcePath === sourcePath ? version : { ...version, sourcePath })),
           deleted: (await this.fs.stat(sourcePath)) === undefined,
-        }),
-      ),
+        };
+      }),
     );
     return files.sort((a, b) => (b.versions[0]?.time ?? 0) - (a.versions[0]?.time ?? 0) || (a.sourcePath < b.sourcePath ? -1 : 1));
+  }
+
+  /**
+   * The versions under `roots`, plain and archived, grouped by the source file they belong to: where a volume folds case
+   * or Unicode, one file's folders may be spelled differently in different versions, and they share a group. Each group
+   * holds the spelling it met first. With `withMeta` the archived versions carry the kind, note and source of their
+   * sidecar entries.
+   */
+  private async versionGroups(roots: readonly { root: string; sourceDirOf: (relativeDir: string) => string }[], withMeta: boolean): Promise<FileGroup[]> {
+    const groups = new Map<string, FileGroup>();
+    const store = this.archiveStore;
+    for (const { root, sourceDirOf } of roots) {
+      const rules = store === undefined ? undefined : await store.rulesOf(root);
+      const groupOf = (sourcePath: string): FileGroup => {
+        const key = rules === undefined ? sourcePath : `${foldFolder(this.path.dirname(sourcePath), rules)}\0${this.path.basename(sourcePath)}`;
+        const group = groups.get(key) ?? { sourcePath, plain: [], archived: [] };
+        groups.set(key, group);
+        return group;
+      };
+      for (const [sourcePath, versions] of await walkVersions(this.folderDeps, root, sourceDirOf)) {
+        groupOf(sourcePath).plain.push(...versions);
+      }
+      for (const archived of store === undefined ? [] : await store.versionsIn(root, sourceDirOf, withMeta)) {
+        groupOf(archived.version.sourcePath).archived.push(archived);
+      }
+    }
+    return [...groups.values()];
   }
 
   async purge(): Promise<number> {
@@ -398,13 +526,16 @@ export class HistoryCore {
       const limits = this.deps.settings();
       const now = this.now();
       let deleted = 0;
-      for (const { root, sourceDirOf } of this.rootsWithSources()) {
-        for (const versions of (await walkVersions(this.folderDeps, root, sourceDirOf)).values()) {
-          const dropped = selectPurge(versions, now, limits);
-          if (dropped.length > 0) {
-            await this.removeVersions(dropped);
-            deleted += dropped.length;
-          }
+      for (const root of this.rootsWithSources()) {
+        // Names alone decide, and archived versions are dropped archive by archive, so a month whose every entry expired
+        // is deleted as a file.
+        const dropped: Version[] = [];
+        for (const group of await this.versionGroups([root], false)) {
+          dropped.push(...selectPurge(await this.shownVersions(group.plain, group.archived), now, limits));
+        }
+        if (dropped.length > 0) {
+          // Counts what was removed: an archive that is locked, or may not be written, keeps its versions.
+          deleted += (await this.removeVersions(dropped, true, 'drop')).removed;
         }
       }
       if (deleted > 0) {
@@ -426,6 +557,11 @@ export class HistoryCore {
       await this.flushWindows((windowPath) => isInside(windowPath, oldPath, this.path) || isInside(windowPath, newPath, this.path));
       // What is at the new path says whether a file or a folder moved. With nothing there, try both.
       const type = (await this.fs.stat(newPath))?.type;
+      // History that is partly in archives can't be moved yet, and moving only the plain part would split it between two names.
+      if (await this.hasArchivedHistory(oldPath, type)) {
+        this.deps.log.warn(`Didn't move the history of ${oldPath}: part of it is in archives, which this version can't move yet. Every version stays where it was.`);
+        return;
+      }
       let folderMoved = false;
       let fileMoved = false;
       // While a root is split between two places, its history sits in each of them: every place moves to the same place
@@ -440,7 +576,7 @@ export class HistoryCore {
         }
         seen.add(key);
         const folderHere = type !== 'file' && (await moveFolderVersions(this.folderDeps, from, to));
-        const fileHere = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.versionsAt(from), from, to));
+        const fileHere = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.plainVersionsAt(from), from, to));
         // A root that this move creates in a project without history yet must say whose it is, or Relocate Project can't
         // find it after the project moves. Decided by this place's own mode: while a root is split (a paused move between
         // folder and project mode), the mode of the place the root sits at now says nothing about this one.
@@ -461,6 +597,53 @@ export class HistoryCore {
         this.deps.notify({ sourcePaths: [oldPath, newPath] });
       }
     });
+  }
+
+  /**
+   * Whether an archive, in any place the roots of `oldPath` sit in, holds a version of the file at `oldPath` or of a file
+   * under the folder at `oldPath`. `type` is what is at the new path: a file or a folder moved, or undefined, when both
+   * are looked for.
+   */
+  private async hasArchivedHistory(oldPath: string, type: EntryType | undefined): Promise<boolean> {
+    const store = this.archiveStore;
+    if (store === undefined) {
+      return false;
+    }
+    const seen = new Set<string>();
+    for (const targets of this.targetsByPlace()) {
+      const from = locate(oldPath, this.projects(), targets, this.path);
+      if (seen.has(from.versionDir)) {
+        continue;
+      }
+      seen.add(from.versionDir);
+      const folder = entryFolderOf(from.storageRoot, this.path.join(from.versionDir, this.path.basename(oldPath)), this.path);
+      if ((type !== 'directory' && (await store.versionsOf(from, false)).length > 0) || (type !== 'file' && (await store.holdsVersionsUnder(from.storageRoot, folder)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Refuses a move of the roots in `roots` when one of them holds an archive file: this version can't move archives, and
+   * moving the rest would split the history. Logs each such root and throws for the first, before anything has changed.
+   */
+  private async refuseRootsWithArchives(roots: readonly string[]): Promise<void> {
+    const store = this.archiveStore;
+    if (store === undefined) {
+      return;
+    }
+    const refused: string[] = [];
+    for (const root of new Set(roots)) {
+      if ((await store.archivesIn(root)).length > 0) {
+        refused.push(root);
+        this.deps.log.warn(`Didn't move the history in ${root}: it holds archives, which this version can't move yet. Every version stays where it was.`);
+      }
+    }
+    const [first] = refused;
+    if (first !== undefined) {
+      throw new Error(`Didn't move the history in ${first}: it holds archives, which this version can't move yet. Every version stays where it was.`);
+    }
   }
 
   storageSettingsChanged(): boolean {
@@ -518,6 +701,9 @@ export class HistoryCore {
     // Where each root holds history now, where it sits first: a pending move may have put roots at `next`, and a root
     // that it began to move holds history at `next` too. All of it moves to `destination`, the place where it sits first.
     const sources = new Map(plan.map(({ id, project }) => [id, this.placesOf(project)]));
+    await this.refuseRootsWithArchives(
+      plan.flatMap(({ id, project }) => (sources.get(id) ?? []).map((place) => this.rootPath(project, place)).filter((from) => from !== this.rootPath(project, destination))),
+    );
     // What the new journal says about them: where each root sits (`elsewhere`), what is left to read at the other places
     // (`leftover`), and the roots that already hold history at `destination` (`started`: a stopped move of the same
     // destination left them in two places).
@@ -541,7 +727,7 @@ export class HistoryCore {
     let journal: MoveJournal = { previous, next: destination, done: [], started, elsewhere, leftover };
     await this.recordJournal(journal);
     // The destination is part of what the guard allows from now on.
-    this.boundary.begin();
+    this.beginOperation();
     for (const { id, project } of plan) {
       let begun = false;
       for (const place of sources.get(id) ?? []) {
@@ -674,7 +860,7 @@ export class HistoryCore {
     if (this.currentTarget.mode !== 'folder') {
       return [];
     }
-    this.boundary.begin();
+    this.beginOperation();
     const orphans: OrphanRoot[] = [];
     for (const [name, type] of await this.fs.readDirectory(this.currentTarget.folder)) {
       const orphan = type === 'directory' ? await this.orphanRootAt(this.path.join(this.currentTarget.folder, name), type) : undefined;
@@ -696,6 +882,7 @@ export class HistoryCore {
       const newRoot = this.currentRoot(project);
       const left: string[] = [];
       if (oldRoot !== newRoot) {
+        await this.refuseRootsWithArchives([oldRoot]);
         // The old `project.json` is not history: it is never merged, and the new root's names the project.
         const moved = await moveStorageRoot(this.folderDeps, { from: oldRoot, to: newRoot, hasIdentity: true, dropIdentity: false, ctx: { left } });
         if (moved) {
@@ -790,10 +977,16 @@ export class HistoryCore {
     return [...new Set(this.placesOf(project).map((place) => this.rootPath(project, place)))];
   }
 
+  /** Starts an operation: both boundary guards forget the real paths they resolved, because links may have changed since. */
+  private beginOperation(): void {
+    this.boundary.begin();
+    this.archiveStore?.begin();
+  }
+
   /** Runs `task` after the queued ones, with a fresh set of resolved real paths for the boundary guard. */
   private runQueued<T>(task: () => Promise<T>): Promise<T> {
     return this.queue.run(() => {
-      this.boundary.begin();
+      this.beginOperation();
       return task();
     });
   }
@@ -814,9 +1007,27 @@ export class HistoryCore {
    * its folder and name lead back to `version.sourcePath`, as `versionAt` finds them.
    */
   private isOwnVersion(version: Version): boolean {
+    return this.readsAsSource(version, 'either');
+  }
+
+  /**
+   * Whether the path of `version` leads back to `version.sourcePath` under the reading `form` names: through an archive
+   * file (`archive`), as plain folders (`plain`; a folder named like an archive is one), or either, when the disk isn't
+   * known. The folder of a row may be spelled as the volume folds it, as `listFiles` gives it: the entry says `Src`, the
+   * source file says `src`.
+   */
+  private readsAsSource(version: Version, form: 'archive' | 'plain' | 'either'): boolean {
     const split = this.splitStorage(version.versionPath);
     const parsed = split === undefined ? undefined : parseVersionFileName(split.fileName);
-    return split !== undefined && parsed !== undefined && this.path.join(split.sourceDir, parsed.name + parsed.ext) === version.sourcePath;
+    if (split === undefined || parsed === undefined) {
+      return false;
+    }
+    const plainDir = split.plainSourceDir ?? split.sourceDir;
+    const dirs = form === 'archive' ? [split.sourceDir] : form === 'plain' ? [plainDir] : [split.sourceDir, plainDir];
+    return dirs.some((dir) => {
+      const sourcePath = this.path.join(dir, parsed.name + parsed.ext);
+      return sourcePath === version.sourcePath || this.archiveStore?.sameSource(split.storageRoot, sourcePath, version.sourcePath) === true;
+    });
   }
 
   // Saving
@@ -1053,7 +1264,7 @@ export class HistoryCore {
     const force = request.force === true;
     // A change seen on disk is skipped when it equals the newest version whatever `skipUnchanged` says: the file did
     // not change, and the capture has no other way to tell.
-    if ((settings.skipUnchanged || request.kind === 'disk') && !force && newest !== undefined && (await this.sameAsVersion(newest, content))) {
+    if ((settings.skipUnchanged || request.kind === 'disk') && !force && newest !== undefined && (await this.sameAsVersion(listing, newest, content))) {
       return { saved: false, reason: 'unchanged' };
     }
 
@@ -1063,27 +1274,62 @@ export class HistoryCore {
       ...(note === undefined || note === '' ? {} : { note }),
       ...(request.source === undefined ? {} : { source: request.source }),
     };
-    const sameSecond = existing.find((version) => version.versionPath === versionPath);
-    const replaced = sameSecond === undefined ? undefined : await this.withSidecar(listing, sameSecond);
-    if (isHeld && replaced !== undefined && !isPlainRequest(replaced)) {
-      this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${replaced.versionPath} is not a plain version and the held one would have replaced it.`);
+    // The versions of this second: a plain file at `versionPath`, and an archived entry of this very name in any part of
+    // the month. An entry in another spelling of the folder is its own version, as a plain file in it would be.
+    const entryName = joinEntry(entryFolderOf(loc.storageRoot, loc.versionDir, this.path), versionName);
+    const sameSecond = await Promise.all(
+      existing
+        .filter((version) => version.timestamp === timestamp && (listing.archived.get(version.versionPath)?.entryName === entryName || version.versionPath === versionPath))
+        .map((version) => this.withSidecar(listing, version)),
+    );
+    const notPlain = sameSecond.find((version) => !isPlainRequest(version));
+    if (isHeld && notPlain !== undefined) {
+      this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${notPlain.versionPath} is not a plain version and the held one would have replaced it.`);
       // The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
       return { saved: false, reason: 'unchanged' };
     }
 
-    await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
-    if (replaced !== undefined && replaced.versionPath !== versionPath) {
-      await this.deleteWithSidecar(replaced.versionPath);
+    const archivePath = await this.saveToArchive(settings, { sourcePath, storageRoot: loc.storageRoot, entryName, timestamp, time, content }, meta);
+    let writtenPath = versionPath;
+    if (archivePath === undefined) {
+      await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
+    } else {
+      writtenPath = versionPathOfEntry(archivePath, entryName, this.path);
+      // A plain version of this second (kept plain by an earlier fallback) is replaced too.
+      if (sameSecond.some((version) => version.versionPath === versionPath)) {
+        await this.deleteWithSidecar(versionPath);
+      }
     }
     if (this.hasFolderRoot(loc.project)) {
       await this.ensureIdentity(loc.storageRoot, loc.project, false);
     }
 
-    const version = buildVersion(sourcePath, versionPath, { name: loc.name, ext: loc.ext, timestamp, time }, meta);
-    const dropped = selectPurge((await this.versionNamesOf(loc)).versions, this.now(), settings, versionPath);
-    await this.removeVersions(dropped, false);
+    // What a write replaced: the archived version when the new one is archived (the archive replaces it), else only the
+    // plain file, which a plain write overwrites.
+    const replacedPool = archivePath === undefined ? sameSecond.filter((version) => version.versionPath === versionPath) : sameSecond;
+    const replaced = replacedPool.find((version) => listing.archived.has(version.versionPath)) ?? replacedPool[0];
+    const written = buildVersion(sourcePath, writtenPath, { name: loc.name, ext: loc.ext, timestamp, time }, meta);
+    const version = archivePath === undefined ? written : { ...written, size: content.byteLength };
+    // Retention counts the list the user sees.
+    const after = await this.versionNamesOf(loc);
+    const counted = await this.shownVersions(after.plain, [...after.archived.values()]);
+    const dropped = selectPurge(counted, this.now(), settings, writtenPath);
+    // What was really removed: an archive that can't be reached keeps its versions, and the save is done all the same.
+    // The version just written stays even when it is a plain copy folded into an archived row that goes (`keepPath`).
+    const { removed } = await this.removeVersions(dropped, false, 'drop', { keepPath: writtenPath });
     this.deps.notify({ sourcePaths: [sourcePath] });
-    return { saved: true, version, ...(replaced === undefined ? {} : { replaced }), purged: dropped.length };
+    return { saved: true, version, ...(replaced === undefined ? {} : { replaced }), purged: removed };
+  }
+
+  /**
+   * Puts a version into its month's archive when archives are on and the root may be written as an archive. Returns the
+   * archive's path, or undefined when the version is to be written as a plain file.
+   */
+  private async saveToArchive(settings: StoreSettings, request: Omit<ArchiveSaveRequest, 'sidecar'>, meta: VersionMeta): Promise<string | undefined> {
+    if (this.archiveStore === undefined || settings.storageArchive !== 'monthly') {
+      return undefined;
+    }
+    return this.archiveStore.save({ ...request, sidecar: needsSidecar(meta.kind, meta.note, meta.source) ? serializeSidecar(meta) : undefined });
   }
 
   /**
@@ -1197,8 +1443,15 @@ export class HistoryCore {
     }
   }
 
-  /** Whether `content` equals the bytes of `version`. Sizes first, so a different size reads nothing. */
-  private async sameAsVersion(version: Version, content: Uint8Array): Promise<boolean> {
+  /**
+   * Whether `content` equals the bytes of `version`. Sizes first, so a different size reads nothing; an archived version
+   * is compared by the size and CRC-32 its archive's directory holds before its bytes are read.
+   */
+  private async sameAsVersion(listing: NameListing, version: Version, content: Uint8Array): Promise<boolean> {
+    const archived = listing.archived.get(version.versionPath);
+    if (archived !== undefined) {
+      return this.archiveStore !== undefined && this.archiveStore.sameBytes(archived, content);
+    }
     const stat = await this.fs.stat(version.versionPath);
     return stat !== undefined && stat.size === content.byteLength && sameBytes(await this.fs.readFile(version.versionPath), content);
   }
@@ -1230,8 +1483,23 @@ export class HistoryCore {
     return newestFirst(found);
   }
 
-  /** The versions of the file at `loc` in its own folder, newest first. */
+  /** The versions of the file at `loc`, plain and archived, newest first. */
   private async versionsAt(loc: FileLocation): Promise<Version[]> {
+    const plain = await this.plainVersionsAt(loc);
+    const archived = this.archiveStore === undefined ? [] : await this.archiveStore.versionsOf(loc, true);
+    return this.shownVersions(plain, archived);
+  }
+
+  /**
+   * The list the user sees for one file, newest first: its plain and archived versions, where a plain copy of an archived
+   * version's bytes stands for the archived one.
+   */
+  private async shownVersions(plain: readonly Version[], archived: readonly ArchivedVersion[]): Promise<Version[]> {
+    return this.archiveStore === undefined ? newestFirst(plain) : this.archiveStore.mergeWithPlain(plain, archived);
+  }
+
+  /** The plain versions of the file at `loc` in its own folder, newest first. */
+  private async plainVersionsAt(loc: FileLocation): Promise<Version[]> {
     const entries = await this.fs.readDirectory(loc.versionDir);
     const versions = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) => sourceOfParsed(loc, parsed));
     return newestFirst(versions);
@@ -1240,31 +1508,140 @@ export class HistoryCore {
   /**
    * The versions of the file at `loc`, newest first, from the file names alone: no sidecar is read, so every version
    * has kind `save` and no note. Enough for retention and the same-second check, which read only names and times.
-   * `sidecars` holds the sidecar names in the folder, for `withSidecar`.
+   * `sidecars` holds the sidecar names in the folder, for `withSidecar`. Archived versions are listed from the
+   * directories of the archives, and a plain version and an archived one of the same name are two entries.
    */
   private async versionNamesOf(loc: FileLocation): Promise<NameListing> {
     const entries = await this.fs.readDirectory(loc.versionDir);
-    const versions = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) => sourceOfParsed(loc, parsed), false);
-    return { versions: newestFirst(versions), sidecars: new Set(entries.map(([name]) => name).filter((name) => name.endsWith(META_SUFFIX))) };
+    const plain = await versionsInEntries(this.folderDeps, loc.versionDir, entries, (parsed) => sourceOfParsed(loc, parsed), false);
+    const archived = this.archiveStore === undefined ? [] : await this.archiveStore.versionsOf(loc, false);
+    return {
+      versions: newestFirst([...plain, ...archived.map((found) => found.version)]),
+      plain,
+      sidecars: new Set(entries.map(([name]) => name).filter((name) => name.endsWith(META_SUFFIX))),
+      archived: new Map(archived.map((found) => [found.version.versionPath, found])),
+    };
   }
 
   /** `version` from a name-only listing, with the kind and note of its sidecar when it has one. One sidecar read. */
   private async withSidecar(listing: NameListing, version: Version): Promise<Version> {
+    const archived = listing.archived.get(version.versionPath);
+    if (archived !== undefined) {
+      return this.archiveStore === undefined ? version : this.archiveStore.withMeta(archived);
+    }
     const sidecarName = this.path.basename(version.versionPath) + META_SUFFIX;
     return listing.sidecars.has(sidecarName) ? withMeta(version, await readMeta(this.folderDeps, version.versionPath + META_SUFFIX)) : version;
   }
 
   /**
-   * Deletes versions and their sidecars, then (with `pruneFolders`) the folders that became empty. Returns the source
-   * paths touched.
+   * The archive that holds `version`, when its path runs through an archive file (a folder called like one holds plain
+   * versions, and so does a path that doesn't run through an archive name: undefined). `gone` when the path runs through
+   * an archive name and nothing is there: the archive was deleted since the version was listed, and so was the version.
    */
-  private async removeVersions(versions: readonly Version[], pruneFolders = true): Promise<string[]> {
-    const sourcePaths = new Set<string>();
+  private async archiveOf(version: Version, listed: Map<string, Promise<ListedEntryType | undefined>>): Promise<{ archivePath: string; entryName: string } | 'gone' | undefined> {
+    const archive = this.splitStorage(version.versionPath)?.archive;
+    if (archive === undefined) {
+      return undefined;
+    }
+    let type = listed.get(archive.archivePath);
+    if (type === undefined) {
+      type = listedAt(this.folderDeps, archive.archivePath);
+      listed.set(archive.archivePath, type);
+    }
+    const found = await type;
+    return found === 'file' ? archive : found === undefined ? 'gone' : undefined;
+  }
+
+  /**
+   * Starts a compaction of an archive that a drop left past the thresholds, behind what the write queue holds now, and
+   * doesn't wait for it: the operation that dropped is done when its own writes are. None starts after `dispose`. A
+   * failure is logged.
+   */
+  private queueCompaction(store: ArchiveStore, archivePath: string): void {
+    if (this.disposed) {
+      return;
+    }
+    this.queue
+      .run(async () => {
+        if (!this.disposed) {
+          this.beginOperation();
+          await store.compact(archivePath);
+        }
+      })
+      .catch((error: unknown) => {
+        this.deps.log.warn(`Couldn't compact ${archivePath}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  }
+
+  /**
+   * Deletes versions and their sidecars, then (with `pruneFolders`) the folders that became empty. Archived versions are
+   * removed from their archives by `mode`; a plain copy of the bytes of an archived version that goes is removed with it.
+   * Once the store is disposed a `drop` leaves archived versions alone: retention can wait for the next window. A version
+   * whose path doesn't lead back to its source file as the disk reads it (through an archive file, or as folders when a
+   * folder has an archive's name) is skipped, and counted with `skippedBefore` in one warning. `keepPath` is a plain file
+   * that stays even when it is the copy of an archived version that goes. Returns how many versions really went (not
+   * their sidecars, and not what an archive that can't be written or reached kept).
+   */
+  private async removeVersions(
+    versions: readonly Version[],
+    pruneFolders = true,
+    mode: RemoveMode = 'erase',
+    { keepPath, skippedBefore = 0 }: { keepPath?: string; skippedBefore?: number } = {},
+  ): Promise<{ removed: number }> {
     const dirs = new Set<string>();
+    const store = this.archiveStore;
+    const archived = new Map<string, Set<string>>();
+    /** The plain copies to delete with the entries of each archive, once the entries are gone. */
+    const twins = new Map<string, string[]>();
+    const listedTypes = new Map<string, Promise<ListedEntryType | undefined>>();
+    let removed = 0;
+    let skipped = skippedBefore;
     for (const version of versions) {
-      await this.deleteWithSidecar(version.versionPath);
-      sourcePaths.add(version.sourcePath);
-      dirs.add(this.path.dirname(version.versionPath));
+      const archive = store === undefined ? undefined : await this.archiveOf(version, listedTypes);
+      if (archive === 'gone') {
+        // Nothing is left to remove, and nothing to tell: another window's delete or purge got there first.
+        continue;
+      }
+      // The disk has decided whether this path runs through an archive file; the claimed source file must agree.
+      if (!this.readsAsSource(version, archive === undefined ? 'plain' : 'archive')) {
+        skipped += 1;
+        continue;
+      }
+      if (store === undefined || archive === undefined) {
+        if (await this.deleteWithSidecar(version.versionPath)) {
+          removed += 1;
+        }
+        dirs.add(this.path.dirname(version.versionPath));
+        continue;
+      }
+      if (mode === 'drop' && this.disposed) {
+        continue;
+      }
+      archived.set(archive.archivePath, (archived.get(archive.archivePath) ?? new Set<string>()).add(archive.entryName));
+      // The row of an archived version stands for a plain copy of the same bytes, which must go with it. Looked for
+      // before the entry is gone, since its bytes are what the copy is compared with.
+      const twin = await store.plainTwinOf(archive.archivePath, archive.entryName);
+      if (twin !== undefined && twin !== keepPath) {
+        twins.set(archive.archivePath, [...(twins.get(archive.archivePath) ?? []), twin]);
+      }
+    }
+    if (skipped > 0) {
+      this.deps.log.warn(`Skipped ${skipped} version(s) that are not versions of their file in a storage folder.`);
+    }
+    // Only an archived version fills `archived`: without a store it is empty.
+    if (store !== undefined) {
+      for (const [archivePath, entryNames] of archived) {
+        const result = await store.removeEntries(archivePath, [...entryNames], mode);
+        removed += result.removed;
+        if (result.compact) {
+          this.queueCompaction(store, archivePath);
+        }
+        // A copy stays while its archived version does: the row it stands for is still listed.
+        for (const twin of result.removed > 0 ? (twins.get(archivePath) ?? []) : []) {
+          await this.deleteWithSidecar(twin);
+          dirs.add(this.path.dirname(twin));
+        }
+      }
     }
     for (const dir of pruneFolders ? dirs : []) {
       const root = this.splitStorage(dir)?.storageRoot;
@@ -1272,23 +1649,25 @@ export class HistoryCore {
         await removeEmptyFolders(this.folderDeps, dir, root);
       }
     }
-    return [...sourcePaths];
+    return { removed };
   }
 
   /**
    * Deletes a version file and its sidecar, each only when a stat says it is a file. A folder at the version's path
    * stays with the sidecar next to it (the name is not a version at all), and a folder at the sidecar's path stays too.
+   * Returns false for that folder, true otherwise.
    */
-  private async deleteWithSidecar(versionPath: string): Promise<void> {
+  private async deleteWithSidecar(versionPath: string): Promise<boolean> {
     const stat = await this.fs.stat(versionPath);
     if (stat?.type === 'directory') {
       this.deps.log.warn(`Left ${versionPath} where it is: it is a folder, not a file.`);
-      return;
+      return false;
     }
     if (stat !== undefined) {
       await this.fs.deleteFile(versionPath);
     }
     await deleteIfFile(this.folderDeps, versionPath + META_SUFFIX);
+    return true;
   }
 
   /** Each storage root in use with the way back from its folders to source folders, in `storageRoots()` order. */

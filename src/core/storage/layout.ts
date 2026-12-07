@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { PlatformPath } from 'node:path';
 import type { StorageTarget } from '../../contracts';
 import { EXTERNAL_FOLDER, PROJECT_HISTORY_FOLDER, type FileLocation, type ProjectInfo, type StorageMode } from '../../model';
+import { splitArchiveRelative } from './archivePaths';
 import { splitName } from './names';
 
 /** A resolved `storage.folder`, with a warning for the log when the setting was ignored. */
@@ -188,6 +189,18 @@ export interface StoragePath {
   readonly sourceDir: string;
   /** The last segment of the path. */
   readonly fileName: string;
+  /**
+   * Set when the path runs through a month's archive (its first segment under the root is an archive name such as
+   * `history-2026-12.zip`): the archive's path and the entry's name in it, with `/` separators. `sourceDir` then comes
+   * from the entry's folder. A real folder of that name (a source folder called so) is plain history: callers check the
+   * disk at `archivePath`.
+   */
+  readonly archive?: { readonly archivePath: string; readonly entryName: string };
+  /**
+   * Set with `archive`: the source folder the path's own folder mirrors when the archive's name is a real folder, as a
+   * plain path reads it. Paths that come from the disk (a watcher event) always read this way.
+   */
+  readonly plainSourceDir?: string;
 }
 
 /**
@@ -212,9 +225,18 @@ export function splitStoragePath(
       continue;
     }
     const relative = path.relative(root, filePath);
-    const relativeDir = path.dirname(relative) === '.' ? '' : path.dirname(relative);
-    const sourceDir = project === undefined ? externalSourceDir(relativeDir, path) : joinRelative(project.root, relativeDir, path);
-    return { storageRoot: root, ...(project === undefined ? {} : { project }), sourceDir, fileName: path.basename(filePath) };
+    const archive = splitArchiveRelative(root, relative, path);
+    // The folder of an entry in an archive stands where the folder below the root would for a plain version.
+    const plainRelativeDir = path.dirname(relative) === '.' ? '' : path.dirname(relative);
+    const relativeDir = archive !== undefined ? archive.relativeDir : plainRelativeDir;
+    const sourceDirOf = (dir: string): string => (project === undefined ? externalSourceDir(dir, path) : joinRelative(project.root, dir, path));
+    return {
+      storageRoot: root,
+      ...(project === undefined ? {} : { project }),
+      sourceDir: sourceDirOf(relativeDir),
+      fileName: path.basename(filePath),
+      ...(archive === undefined ? {} : { archive: { archivePath: archive.archivePath, entryName: archive.entryName }, plainSourceDir: sourceDirOf(plainRelativeDir) }),
+    };
   }
   return undefined;
 }

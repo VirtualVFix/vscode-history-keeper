@@ -1,4 +1,6 @@
 // Sidecars `<version file>.meta.json`: written on save, read back, deleted with their version, and broken ones ignored.
+// The tests that save through the store and look at sidecar files keep plain versions (`storage.archive` off). Sidecars
+// written by hand are read with the default on.
 import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,6 +12,7 @@ import {
   sidecarPath,
   timestampOf,
   unique,
+  usePlainFiles,
   wholeSecond,
   writeLikeAgent,
   writeSource,
@@ -31,6 +34,7 @@ describe('storage: sidecars', () => {
   afterEach(cleanupStorage);
 
   it('writes <version>.meta.json with the kind, note and source of a checkpoint', async () => {
+    await usePlainFiles();
     const version = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Before X', source: 'agent' }));
     const sidecar = sidecarPath(version.versionPath);
     assert.ok(existsSync(sidecar), `no sidecar at ${sidecar}`);
@@ -38,6 +42,7 @@ describe('storage: sidecars', () => {
   });
 
   it('writes a sidecar for a save with a note', async () => {
+    await usePlainFiles();
     const version = savedVersion(await env.store.saveVersion(source, { kind: 'save', note: 'Just a note' }));
     const sidecar = sidecarPath(version.versionPath);
     assert.ok(existsSync(sidecar), `no sidecar at ${sidecar}`);
@@ -45,6 +50,7 @@ describe('storage: sidecars', () => {
   });
 
   it('writes no sidecar for a plain save', async () => {
+    await usePlainFiles();
     const version = savedVersion(await env.store.saveVersion(source, { kind: 'save' }));
     assert.ok(existsSync(version.versionPath), 'no version file on disk');
     assert.ok(!existsSync(sidecarPath(version.versionPath)), 'a plain save got a sidecar');
@@ -105,6 +111,7 @@ describe('storage: sidecars', () => {
   });
 
   it('deletes the sidecar with its version in deleteVersions', async () => {
+    await usePlainFiles();
     const version = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Gone soon' }));
     assert.ok(existsSync(sidecarPath(version.versionPath)), 'no sidecar to delete');
     await env.store.deleteVersions([version]);
@@ -113,6 +120,7 @@ describe('storage: sidecars', () => {
   });
 
   it('deletes every version and sidecar of a file in deleteFileHistory and returns the count', async () => {
+    await usePlainFiles();
     const first = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'One', time: wholeSecond(20) }));
     writeSource(source, `changed ${id}\n`);
     const second = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(10) }));
@@ -124,6 +132,7 @@ describe('storage: sidecars', () => {
   });
 
   it('removes the sidecar of a replaced same-second version when the new one needs none', async () => {
+    await usePlainFiles();
     const second = wholeSecond(5);
     const first = savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Replaced', time: second }));
     assert.ok(existsSync(sidecarPath(first.versionPath)), 'the checkpoint has no sidecar');

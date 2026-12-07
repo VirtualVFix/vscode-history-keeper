@@ -10,6 +10,7 @@ import { ConfigurationTarget, extensions, workspace, type Disposable } from 'vsc
 import { CONFIG_SECTION, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryChange, HistoryKeeperApi, HistoryStore, SaveOutcome } from '../../../src/contracts';
 import { PROJECT_HISTORY_FOLDER, type ProjectInfo, type Version } from '../../../src/model';
+import { archivedAt } from './archiveHelpers';
 
 /** What a storage test works with. */
 export interface StorageEnv {
@@ -156,13 +157,26 @@ export function writeLikeAgent(path: string, content: string): void {
   trackedPaths.add(path);
 }
 
-/** The outcome's version, failing when nothing was saved. `cleanupStorage` deletes the version and its sidecar. */
+/**
+ * The outcome's version, failing when nothing was saved. `cleanupStorage` deletes the version and its sidecar: through
+ * the store, and a plain version's files with Node too. A path through an archive file is no file of its own.
+ */
 export function savedVersion(outcome: SaveOutcome): Version {
   assert.ok(outcome.saved, `expected a saved version, got ${outcome.saved ? '' : outcome.reason}`);
   trackedVersions.push(outcome.version);
-  trackedPaths.add(outcome.version.versionPath);
-  trackedPaths.add(sidecarPath(outcome.version.versionPath));
+  if (archivedAt(outcome.version.versionPath) === undefined) {
+    trackedPaths.add(outcome.version.versionPath);
+    trackedPaths.add(sidecarPath(outcome.version.versionPath));
+  }
   return outcome.version;
+}
+
+/**
+ * Sets `storage.archive` to `off` until `cleanupStorage`, so new versions are plain files: for tests of the plain layout
+ * on disk, and of renames and storage moves, which this version refuses for history in archives.
+ */
+export async function usePlainFiles(): Promise<void> {
+  await setSetting('storage.archive', 'off');
 }
 
 /** The sidecar path of a version file. */
@@ -331,13 +345,27 @@ export async function cleanupStorage(): Promise<void> {
     await env.store.applyStorageSettings(false);
   } finally {
     for (const path of trackedPaths) {
-      rmSync(path, { recursive: true, force: true });
+      removeQuietly(path);
     }
     trackedPaths.clear();
     // The fixture's beta has no `.history`: whatever is there now, a test made.
     rmSync(join(env.beta.root, PROJECT_HISTORY_FOLDER), { recursive: true, force: true });
     removeEmptyFolders(join(env.alpha.root, 'src'));
     restoreAlphaHistory(env.alpha.root);
+  }
+}
+
+/**
+ * Removes a file or folder if it is there. A path that runs through a file (a version path inside an archive, which
+ * the store deleted already) is skipped: Node reports it as ENOTDIR, not as missing.
+ */
+function removeQuietly(path: string): void {
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOTDIR') {
+      throw error;
+    }
   }
 }
 

@@ -5,7 +5,20 @@ import * as assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Uri, workspace, WorkspaceEdit } from 'vscode';
-import { cleanupStorage, savedVersion, setSetting, setUpStorage, sidecarPath, track, unique, waitFor, wholeSecond, writeSource, type StorageEnv } from './helpers';
+import {
+  cleanupStorage,
+  savedVersion,
+  setSetting,
+  setUpStorage,
+  sidecarPath,
+  track,
+  unique,
+  usePlainFiles,
+  waitFor,
+  wholeSecond,
+  writeSource,
+  type StorageEnv,
+} from './helpers';
 
 describe('storage: a folder renamed through a workspace edit', () => {
   let env: StorageEnv;
@@ -16,6 +29,8 @@ describe('storage: a folder renamed through a workspace edit', () => {
     id = unique();
     // Set outright, so the test doesn't depend on the window's own value. `cleanupStorage` puts the old one back.
     await setSetting('trackRenames', true);
+    // History in archives doesn't move in this version (archives.test.ts covers that): this test moves plain versions.
+    await usePlainFiles();
   });
   afterEach(cleanupStorage);
 

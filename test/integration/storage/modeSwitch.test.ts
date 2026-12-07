@@ -17,10 +17,12 @@ import {
   timestampOf,
   unique,
   useFolderMode,
+  usePlainFiles,
   wholeSecond,
   writeSource,
   type StorageEnv,
 } from './helpers';
+import { untilQuiet } from '../tree/helpers';
 
 /** Each listed version as `<source> @ <timestamp>`, sorted, to compare listings across a move. */
 function versionKeys(files: readonly FileHistory[]): string[] {
@@ -34,6 +36,12 @@ describe('storage: switching modes', () => {
 
   beforeEach(async () => {
     env = await setUpStorage();
+    // A storage move refuses roots that hold archives in this version, so these tests keep plain versions. They start
+    // from an empty storage folder of their own: the window's default one may hold the archive of `_external`, which
+    // other tests' saves of files outside the folders fill, and a move takes `_external` along.
+    await usePlainFiles();
+    await setSetting('storage.folder', tempDir('switch-base'));
+    await env.store.applyStorageSettings(false);
     id = unique();
   });
   afterEach(cleanupStorage);
@@ -134,6 +142,8 @@ describe('storage: switching modes', () => {
   it('fires one change without source paths when applying the settings', async () => {
     await setSetting('storage.mode', 'folder');
     await setSetting('storage.folder', tempDir('switch-event'));
+    // The switch in `beforeEach` gives watcher events of its own, 200 ms late: they must not count as this apply's.
+    await untilQuiet(recordChanges(env.store));
     const changes = recordChanges(env.store);
     await env.store.applyStorageSettings(false);
     assert.equal(changes.length, 1, `expected one change, got ${JSON.stringify(changes)}`);
