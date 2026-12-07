@@ -10,7 +10,7 @@
 //     --code-version <v>          VS Code to test: stable, or a version like 1.81.0. Default stable.
 //     --rerun-on-watcher-crash    Run a second time when the first attempt failed or froze and its output shows
 //                                 a file watcher crash. At most two attempts. Without it there is one attempt.
-//     --time-limit-seconds <n>    Longest one attempt may run before it is killed with all its processes, default 900.
+//     --time-limit-seconds <n>    Longest one attempt may run before it is killed with all its processes, default 1500.
 //     -- <command> [args...]      The test command. Default: npm run test:integration -- --code-version <v>
 //                                 (so out/ is cleared and every test config runs). The unit tests pass a fake.
 //
@@ -20,7 +20,9 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
-const DEFAULT_TIME_LIMIT_SECONDS = 900;
+// A whole stable run on a GitHub macOS runner takes about 16 minutes (the multi-root suite 14), so 25 minutes
+// leaves room for a slow runner and still ends a frozen attempt.
+const DEFAULT_TIME_LIMIT_SECONDS = 1500;
 const MAX_ATTEMPTS = 2;
 const FROZE_EXIT_CODE = 124;
 const KILL_ROUNDS = 5;
