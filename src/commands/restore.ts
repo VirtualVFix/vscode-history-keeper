@@ -2,6 +2,7 @@
 import { commands, Range, Uri, workspace, WorkspaceEdit, type QuickPickItem, type TextDocument } from 'vscode';
 import { COMMANDS } from '../constants';
 import type { HistoryEligibility } from '../contracts';
+import { parseArchiveFileName } from '../core/archive/names';
 import { decodeText, detectEncoding, encodingLabel, type TextEncoding } from '../core/rules/encoding';
 import { formatVersionTime } from '../core/rules/timeFormat';
 import { historyBlock, type HistoryBlock } from '../hooks/historyAllowed';
@@ -204,7 +205,21 @@ interface Answered {
  */
 async function versionNow(deps: CommandDeps, picked: Version): Promise<Version | undefined> {
   const fileName = fileNameOf(picked.versionPath);
-  return (await deps.store.listVersions(picked.sourcePath)).find((version) => version.time === picked.time && fileNameOf(version.versionPath) === fileName);
+  const versions = await deps.store.listVersions(picked.sourcePath);
+  // Whether a version's path runs through the archive of its own month: a segment named like `history-2026-12.zip` for
+  // a version of December 2026. A folder above the project with such a name, of another month, says nothing.
+  // The month comes from the version's name, as the store files it: a clock that changed zones since says nothing.
+  const isInArchive = (version: Version): boolean => {
+    const month = `${version.timestamp.slice(0, 4)}-${version.timestamp.slice(4, 6)}`;
+    return version.versionPath.split(/[\\/]/).some((segment) => parseArchiveFileName(segment)?.month === month);
+  };
+  // The exact path first: a plain and an archived version of one name and time may hold different bytes. Then the same
+  // time and name in the same form (both in an archive, or both plain files), which is what a moved folder leaves.
+  const archived = isInArchive(picked);
+  return (
+    versions.find((version) => version.versionPath === picked.versionPath) ??
+    versions.find((version) => version.time === picked.time && fileNameOf(version.versionPath) === fileName && isInArchive(version) === archived)
+  );
 }
 
 /**
