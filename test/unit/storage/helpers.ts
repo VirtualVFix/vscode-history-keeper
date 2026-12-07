@@ -7,6 +7,7 @@ import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
 import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import { DEFAULT_SETTINGS, type ProjectInfo, type Version, type VersionKind } from '../../../src/model';
 import { FakeFileSystem, RecordingLog, type FsCall } from './fakeFileSystem';
+import { FakeTimers } from './fakeTimers';
 
 export { utf8 } from './fakeFileSystem';
 
@@ -80,6 +81,8 @@ export interface Harness {
   projects: ProjectInfo[];
   /** What the core's clock returns. */
   now: number;
+  /** The core's timers. Only `timers.advanceTo` runs them, so a version window ends only when a test says so. */
+  readonly timers: FakeTimers;
 }
 
 /** What `harness` starts with. */
@@ -95,17 +98,20 @@ export interface HarnessOptions {
 
 /**
  * Builds a `HistoryCore` with posix paths, home `/home/u`, fallback folder `/gs/history`, projects alpha and beta,
- * the default settings and the clock at `NOW`. Call it inside a test, not in a hook, so each test fails on its own.
+ * the default settings with `mergeWindow` 0 (every save is written at once, as the tests written before the version
+ * window expect; a window test sets its own), fake timers and the clock at `NOW`. Call it inside a test, not in a
+ * hook, so each test fails on its own.
  */
 export function harness(options: HarnessOptions = {}): Harness {
   const fs = options.fs ?? new FakeFileSystem();
   const log = new RecordingLog();
   const changes: HistoryChange[] = [];
   const state = {
-    settings: { ...defaultStoreSettings(), ...options.settings },
+    settings: { ...defaultStoreSettings(), mergeWindow: 0, ...options.settings },
     projects: [...(options.projects ?? [ALPHA, BETA])],
     now: options.now ?? NOW,
   };
+  const timers = new FakeTimers(state);
   const core = new HistoryCore({
     fs,
     path: path.posix,
@@ -114,11 +120,13 @@ export function harness(options: HarnessOptions = {}): Harness {
     home: HOME,
     fallbackFolder: FALLBACK,
     now: () => state.now,
+    setTimer: timers.set,
+    clearTimer: timers.clear,
     log,
     notify: (change) => changes.push(change),
     ...(options.moveJournal === undefined ? {} : { moveJournal: options.moveJournal }),
   });
-  return Object.assign(state, { core, fs, log, changes });
+  return Object.assign(state, { core, fs, log, changes, timers });
 }
 
 /** The successful outcome of a save, or a failed assertion. */

@@ -57,3 +57,35 @@ describe('parseSettings', () => {
     assert.deepEqual(parse({ exclude: ['ok', 3] }).exclude, DEFAULT_SETTINGS.exclude);
   });
 });
+
+describe('parseSettings: mergeWindow', () => {
+  it('defaults to 5 seconds', () => {
+    assert.equal(DEFAULT_SETTINGS.mergeWindow, 5);
+  });
+
+  it('reads 5 when mergeWindow is not set', () => {
+    assert.equal(parse({}).mergeWindow, 5);
+  });
+
+  it('keeps 0, which keeps every change', () => {
+    assert.equal(parse({ mergeWindow: 0 }).mergeWindow, 0);
+  });
+
+  it("keeps a user's own whole number of seconds", () => {
+    for (const value of [1, 5, 60, 3600]) {
+      assert.equal(parse({ mergeWindow: value }).mergeWindow, value);
+    }
+  });
+
+  it('falls back to 5 for a negative, fractional or non-finite number', () => {
+    for (const value of [-1, 0.5, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal(parse({ mergeWindow: value }).mergeWindow, 5, String(value));
+    }
+  });
+
+  it('falls back to 5 for a value that is not a number', () => {
+    for (const value of ['5', true, null, [5], { seconds: 5 }]) {
+      assert.equal(parse({ mergeWindow: value }).mergeWindow, 5, JSON.stringify(value));
+    }
+  });
+});

@@ -66,12 +66,16 @@ describe('HistoryCore.saveVersion: sidecar reads on a file with many versions (H
     assert.ok(reads.length <= MAX_SIDECAR_READS, `read ${reads.length} sidecars`);
   });
 
-  it(`HK-29: a changed save inside the merge window reads at most ${MAX_SIDECAR_READS} of ${VERSIONS} sidecars`, async () => {
+  it(`HK-29: a held save written at the end of the window reads at most ${MAX_SIDECAR_READS} of ${VERSIONS} sidecars`, async () => {
     const h = harness({ settings: { daysLimit: 0, maxVersionsPerFile: 0, mergeWindow: 60 } });
     writeCheckpoints(h.fs, VERSIONS, 60 * SECOND, 10 * SECOND);
-    h.fs.writeOutside(SRC, 'changed text');
-    h.fs.clearCalls();
+    h.fs.writeOutside(SRC, 'first change');
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
+    h.now = NOW + 5 * SECOND;
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('changed text'), time: NOW + 5 * SECOND });
+    h.fs.clearCalls();
+    await h.timers.advanceTo(NOW + 60 * SECOND);
+    assert.equal(h.fs.text(mainAt(stampOf(NOW + 5 * SECOND))), 'changed text');
     const reads = sidecarReads(h);
     assert.ok(reads.length <= MAX_SIDECAR_READS, `read ${reads.length} sidecars`);
   });
@@ -104,15 +108,17 @@ describe('HistoryCore.saveVersion: what stays right with name-only retention (HK
     assert.deepEqual(JSON.parse(h.fs.text(`${newest}.meta.json`) ?? 'null'), { kind: 'checkpoint', note: noteOf(VERSIONS - 1) });
   });
 
-  it('HK-29: a save inside the merge window still replaces a newest plain save', async () => {
+  it("HK-29: the version written at the window's end keeps the plain save that opened the window", async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
     writeCheckpoints(h.fs, 3, 60 * SECOND, 120 * SECOND);
-    const plainSave = mainAt(stampOf(NOW - 10 * SECOND));
-    h.fs.writeOutside(plainSave, 'plain');
-    h.fs.writeOutside(SRC, 'changed text');
-    const outcome = savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
-    assert.equal(outcome.replaced?.versionPath, plainSave);
-    assert.equal(h.fs.isFile(plainSave), false);
+    h.now = NOW - 10 * SECOND;
+    h.fs.writeOutside(SRC, 'plain');
+    const first = savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
+    h.now = NOW;
+    assert.equal((await h.core.saveVersion(SRC, { kind: 'save', content: utf8('changed text'), time: NOW })).saved, false);
+    await h.timers.advanceTo(NOW + 60 * SECOND);
+    assert.equal(h.fs.text(first.version.versionPath), 'plain');
+    assert.equal(h.fs.text(mainAt(NOW_STAMP)), 'changed text');
   });
 
   it('HK-29: retention counts a version another program added between two saves', async () => {

@@ -1,27 +1,19 @@
 // Changes on disk: files that another program wrote get a `disk` version, once they have been quiet for a second.
-import {
-  RelativePattern,
-  TabInputNotebook,
-  TabInputText,
-  TabInputTextDiff,
-  window,
-  workspace,
-  type Disposable,
-  type FileStat,
-  type FileSystemWatcher,
-  type Uri,
-} from 'vscode';
+import { RelativePattern, workspace, type Disposable, type FileStat, type FileSystemWatcher, type Memento, type Uri } from 'vscode';
 import * as nodePath from 'node:path';
 import type { HistoryStore, Log } from '../contracts';
 import { burstGroupOf, BurstDetectors, type BurstGroup, type ChangeTimes } from '../core/rules/burst';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { QuietTimer } from '../core/rules/quietTimer';
-import { exceedsSizeLimit, sameBytes } from '../core/storage/rules';
-import type { Settings, Version } from '../model';
+import { TurnQueue } from '../core/rules/turnQueue';
+import { exceedsSizeLimit } from '../core/storage/rules';
+import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
 import { isFileStat, readBytes, statPath } from './fsAccess';
 import { historyAllowed } from './historyAllowed';
+import { isOpenInTab } from './openTabs';
+import { OutsideWatch } from './outsideWatch';
 
 /** How long a file must stay unchanged before its change is captured. */
 const QUIET_MS = 1000;
@@ -37,18 +29,24 @@ export interface DiskCaptureDeps {
   readonly store: HistoryStore;
   readonly log: Log;
   readonly expectedWrites: ExpectedWrites;
-  /** Makes `idle()` wait for `work`. */
+  /** Holds the recent list of outside files. */
+  readonly state: Memento;
+  /** Makes `idle()` wait for `work`, and nothing else. */
   track<T>(work: Promise<T>): Promise<T>;
+  /** Makes `idle()` and shutdown wait for `work`: captures write history. */
+  trackPersistence<T>(work: Promise<T>): Promise<T>;
 }
 
-/** One watcher per workspace folder, and the quiet timer and burst detector behind them. */
+/** One watcher per workspace folder, one per folder of the watched outside files, and the quiet timer and burst detector behind them. */
 export class DiskCapture implements Disposable {
   /** The first wait: no change of the path for `QUIET_MS`. Then its bytes are read and held for the burst window. */
   private readonly quiet = new QuietTimer<string>(QUIET_MS, (path) => {
-    void this.deps.track(this.capture(path));
+    void this.deps.trackPersistence(this.capture(path));
   });
   /** When each path waiting for its quiet time changed last and when that was reported, for the burst check at capture time. */
   private readonly lastChange = new Map<string, WaitingChange>();
+  /** The end of the line of captures of each path that has one: a capture saves after every earlier one of its path is done. */
+  private readonly turns = new TurnQueue();
   /** How many captures hold bytes they have read, or are reading them. Each one is independent of later changes. */
   private holding = 0;
   /** The pauses of the captures that hold bytes, so a burst of their group or `dispose` can end them. */
@@ -62,10 +60,39 @@ export class DiskCapture implements Disposable {
   private disposed = false;
   private watchers: FileSystemWatcher[] = [];
   private readonly foldersSubscription: Disposable;
+  /** The files outside the workspace folders that are watched. Their changes go through the same `onChange` as the folders'. */
+  private readonly outside: OutsideWatch;
+  /** Every watcher event, of the folders and of the outside files: shutdown waits for it, as a capture writes history. */
+  private readonly onWatcherEvent = (uri: Uri): void => {
+    void this.deps.trackPersistence(this.onChange(uri));
+  };
 
   constructor(private readonly deps: DiskCaptureDeps) {
     this.rebuildWatchers();
     this.foldersSubscription = workspace.onDidChangeWorkspaceFolders(() => this.rebuildWatchers());
+    this.outside = new OutsideWatch({
+      store: deps.store,
+      log: deps.log,
+      state: deps.state,
+      onChange: this.onWatcherEvent,
+      track: deps.track,
+      trackPersistence: deps.trackPersistence,
+    });
+  }
+
+  /** The outside files watched now, for tests. */
+  watchedOutsideFiles(): readonly string[] {
+    return this.outside.watchedFiles();
+  }
+
+  /** The recent list of outside files as `workspaceState` holds it, for tests. */
+  storedOutsideFiles(): unknown {
+    return this.outside.storedList();
+  }
+
+  /** A version of `path` was kept (by a save or by disk capture). An outside file is watched from then on. */
+  noteOutsideVersion(path: string): void {
+    this.outside.noteVersion(path);
   }
 
   /** Whether a change is waiting for its quiet time, or a capture holds bytes until its burst window closes. */
@@ -73,16 +100,13 @@ export class DiskCapture implements Disposable {
     return this.quiet.pending() > 0 || this.holding > 0;
   }
 
-  /** One watcher on every file of each folder. Files outside the folders are not watched. */
+  /** One watcher on every file of each folder. Files outside the folders are `outside`'s. */
   private rebuildWatchers(): void {
     this.disposeWatchers();
     for (const folder of workspace.workspaceFolders ?? []) {
       const watcher = workspace.createFileSystemWatcher(new RelativePattern(folder, '**/*'), false, false, true);
-      const onEvent = (uri: Uri): void => {
-        void this.deps.track(this.onChange(uri));
-      };
-      watcher.onDidCreate(onEvent);
-      watcher.onDidChange(onEvent);
+      watcher.onDidCreate(this.onWatcherEvent);
+      watcher.onDidChange(this.onWatcherEvent);
       this.watchers.push(watcher);
     }
   }
@@ -211,12 +235,15 @@ export class DiskCapture implements Disposable {
   /**
    * Keeps a `disk` version of `path` once it has been quiet: reads its bytes and takes the time then, holds them until
    * the burst detector's deadline (a rolling burst only shows itself with its 21st file, and a late event can show it
-   * later still, long after the first files were quiet), then saves them unless a burst includes the change or they are
-   * the newest version's. A later change of the file starts its own capture and leaves this one alone, so two changes a
-   * few seconds apart both keep.
+   * later still, long after the first files were quiet), then saves them unless a burst includes the change. A later
+   * change of the file starts its own capture and leaves this one alone, so two changes a few seconds apart both keep.
    */
   private async capture(path: string): Promise<void> {
     this.holding += 1;
+    // Taken before any await: the place in line is the order the captures started in. Every capture of one file is
+    // released at the same burst deadline and would reach the store in timer order, which the window's first and last
+    // state can't depend on. `release` must run when the capture is done, whatever happened, or the ones behind wait.
+    const turn = this.turns.take(path);
     try {
       const { store } = this.deps;
       const settings = readSettings();
@@ -256,15 +283,17 @@ export class DiskCapture implements Disposable {
         this.logDecision(path, times, 'dropped by the rules', deadline);
         return;
       }
-      const [newest] = await store.listVersions(path);
-      if (newest && (await sameAsVersion(store, newest, content))) {
-        return;
+      // The store decides whether the bytes equal the newest version, and whether the file's version window holds them back.
+      await turn.ready;
+      const outcome = await store.saveVersion(path, { kind: 'disk', content, time });
+      if (outcome.saved || outcome.reason === 'deferred') {
+        this.logDecision(path, times, outcome.saved ? 'kept' : 'kept for the end of the window', deadline);
+        this.outside.noteVersion(path);
       }
-      this.logDecision(path, times, 'kept', deadline);
-      await store.saveVersion(path, { kind: 'disk', content, time });
     } catch (error) {
       this.deps.log.error(`Couldn't keep a version of the change on disk in ${path}: ${errorText(error)}`);
     } finally {
+      turn.release();
       this.holding -= 1;
     }
   }
@@ -307,6 +336,7 @@ export class DiskCapture implements Disposable {
     this.endPauses(false);
     this.disposeWatchers();
     this.foldersSubscription.dispose();
+    this.outside.dispose();
   }
 }
 
@@ -327,29 +357,4 @@ async function statOrUndefined(path: string): Promise<FileStat | undefined> {
   } catch {
     return undefined;
   }
-}
-
-/** Whether `version` holds exactly `content`. A different size on disk settles it without reading the version. */
-async function sameAsVersion(store: HistoryStore, version: Version, content: Uint8Array): Promise<boolean> {
-  const stat = await statPath(version.versionPath);
-  if (isFileStat(stat) && stat.size !== content.byteLength) {
-    return false;
-  }
-  return sameBytes(content, await store.readVersion(version));
-}
-
-/** Whether a tab shows `path` as text, as one side of a diff, or as a notebook. */
-function isOpenInTab(path: string): boolean {
-  return window.tabGroups.all.some((group) =>
-    group.tabs.some((tab) => {
-      const input = tab.input;
-      if (input instanceof TabInputText || input instanceof TabInputNotebook) {
-        return input.uri.fsPath === path;
-      }
-      if (input instanceof TabInputTextDiff) {
-        return input.original.fsPath === path || input.modified.fsPath === path;
-      }
-      return false;
-    }),
-  );
 }

@@ -9,6 +9,13 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Changed `historyKeeper.mergeWindow`, now `5` seconds by default. While a file keeps changing, History Keeper keeps its first version at once and then the state at the end of each window, at most one version per window. 10 changes in 5 seconds usually give 2 versions. It applies to saves and to changes on disk. Checkpoints, originals, safety versions before a restore, versions with a note and agent versions are always kept at once, and a held version is written before them. A held version never replaces one of those made in the same second: it is skipped. `0` keeps every change.
+- Changed the meaning of an explicit `historyKeeper.mergeWindow`: a value you set keeps its number, but a save within the window no longer replaces the newest version.
+- Changed closing or reloading a window: it writes the versions held for the end of a window, within the 4 second wait.
+- Added `historyKeeper.watchOutsideFiles`, on by default. Files outside the workspace folders that are open in a tab, or got a version in this window, are watched, and their changes made outside VS Code are kept like the workspace's. `captureExternalChanges`, `exclude` and `enabled` apply. The window remembers up to 100 such files across reloads.
+- Added Output channel errors for a held version that couldn't be written, a window that couldn't end, and the list of outside files that couldn't be stored or updated.
+
 ## 0.1.2
 - Fixed a burst of changes in one workspace folder dropping the changes made on disk in the other folders. Bursts are now counted per folder, and the warning names it.
 - Fixed Restore Deleted File writing over a file that came back while you picked a version. It now writes only when the file is still absent, and says so when it isn't.

@@ -281,24 +281,34 @@ describe('HistoryCore.saveVersion: skipUnchanged', () => {
   });
 });
 
+// The window's rules one by one are in historyCore.window.test.ts. These are what a single save sees of it.
 describe('HistoryCore.saveVersion: mergeWindow', () => {
-  it('replaces the newest save inside the window', async () => {
+  it('defers a save inside the window and keeps the first version as it was', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
     h.fs.writeOutside(SRC, 'v1');
-    const first = savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
     h.now = NOW + 30 * SECOND;
-    h.fs.writeOutside(SRC, 'v2');
-    const second = savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
-    assert.equal(second.replaced?.versionPath, first.version.versionPath);
-    assert.deepEqual(h.fs.filePaths(DIR), [mainAt('20261204120030')]);
+    assert.deepEqual(plain(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('v2'), time: NOW + 30 * SECOND })), { saved: false, reason: 'deferred' });
+    assert.deepEqual(h.fs.filePaths(DIR), [V_NOW]);
+    assert.equal(h.fs.text(V_NOW), 'v1');
+  });
+
+  it('writes the deferred save at the end of the window beside the first version', async () => {
+    const h = harness({ settings: { mergeWindow: 60 } });
+    h.fs.writeOutside(SRC, 'v1');
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
+    h.now = NOW + 30 * SECOND;
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('v2'), time: NOW + 30 * SECOND });
+    await h.timers.advanceTo(NOW + 60 * SECOND);
+    assert.deepEqual(h.fs.filePaths(DIR), [V_NOW, mainAt('20261204120030')]);
     assert.equal(h.fs.text(mainAt('20261204120030')), 'v2');
   });
 
-  it('keeps both versions outside the window', async () => {
+  it('writes a save after the window at once', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
     h.fs.writeOutside(SRC, 'v1');
     await h.core.saveVersion(SRC, { kind: 'save' });
-    h.now = NOW + 60 * SECOND;
+    await h.timers.advanceTo(NOW + 60 * SECOND);
     h.fs.writeOutside(SRC, 'v2');
     const second = savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
     assert.equal(second.replaced, undefined);
@@ -315,19 +325,19 @@ describe('HistoryCore.saveVersion: mergeWindow', () => {
     assert.deepEqual(h.fs.filePaths(DIR), [V_NOW, mainAt('20261204120001')]);
   });
 
-  it('does not merge with force', async () => {
+  it('writes a forced save inside the window at once and replaces nothing', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
-    h.fs.writeOutside(V_NOW, 'v1');
+    h.fs.writeOutside(SRC, 'v1');
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
     h.now = NOW + 5 * SECOND;
     const outcome = savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('v2'), force: true }));
     assert.equal(outcome.replaced, undefined);
     assert.deepEqual(h.fs.filePaths(DIR), [V_NOW, mainAt('20261204120005')]);
   });
 
-  it('does not merge a save into a checkpoint', async () => {
+  it('writes a save right after a checkpoint at once and keeps the checkpoint', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
-    h.fs.writeOutside(V_NOW, 'checkpoint');
-    h.fs.writeOutside(`${V_NOW}.meta.json`, sidecarText({ kind: 'checkpoint' }));
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'checkpoint', content: utf8('checkpoint'), force: true }));
     h.now = NOW + 5 * SECOND;
     const outcome = savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('v2') }));
     assert.equal(outcome.replaced, undefined);
@@ -335,25 +345,27 @@ describe('HistoryCore.saveVersion: mergeWindow', () => {
     assert.equal(h.fs.isFile(`${V_NOW}.meta.json`), true);
   });
 
-  it('does not merge a save that has a note', async () => {
+  it('writes a save that has a note inside the window at once', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
-    h.fs.writeOutside(V_NOW, 'v1');
+    h.fs.writeOutside(SRC, 'v1');
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
     h.now = NOW + 5 * SECOND;
     const outcome = savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('v2'), note: 'kept' }));
     assert.equal(outcome.replaced, undefined);
     assert.equal(h.fs.text(V_NOW), 'v1');
   });
 
-  it('merges two disk versions and keeps only the new sidecar', async () => {
+  it('writes a deferred disk change at the end with its own sidecar, beside the first disk version', async () => {
     const h = harness({ settings: { mergeWindow: 60 } });
-    h.fs.writeOutside(V_NOW, 'disk 1');
-    h.fs.writeOutside(`${V_NOW}.meta.json`, sidecarText({ kind: 'disk' }));
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'disk', content: utf8('disk 1') }));
     h.now = NOW + 5 * SECOND;
-    const outcome = savedVersion(await h.core.saveVersion(SRC, { kind: 'disk', content: utf8('disk 2') }));
-    const merged = mainAt('20261204120005');
-    assert.equal(outcome.replaced?.versionPath, V_NOW);
-    assert.deepEqual(h.fs.filePaths(DIR), [merged, `${merged}.meta.json`]);
-    assert.equal(JSON.parse(h.fs.text(`${merged}.meta.json`) ?? 'null').kind, 'disk');
+    assert.equal((await h.core.saveVersion(SRC, { kind: 'disk', content: utf8('disk 2'), time: NOW + 5 * SECOND })).saved, false);
+    await h.timers.advanceTo(NOW + 60 * SECOND);
+    const second = mainAt('20261204120005');
+    assert.deepEqual(h.fs.filePaths(DIR), [V_NOW, `${V_NOW}.meta.json`, second, `${second}.meta.json`]);
+    assert.equal(h.fs.text(V_NOW), 'disk 1');
+    assert.equal(h.fs.text(second), 'disk 2');
+    assert.equal(JSON.parse(h.fs.text(`${second}.meta.json`) ?? 'null').kind, 'disk');
   });
 });
 

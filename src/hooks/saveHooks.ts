@@ -17,6 +17,8 @@ export interface SaveHooksDeps {
   readonly store: HistoryStore;
   readonly log: Log;
   readonly expectedWrites: ExpectedWrites;
+  /** Told when a version of a path was kept, so an outside file gets watched. */
+  noteOutsideVersion(path: string): void;
   /** Makes `idle()` wait for `work`. */
   track<T>(work: Promise<T>): Promise<T>;
 }
@@ -300,6 +302,7 @@ export class SaveHooks implements Disposable {
     const outcome = await store.saveVersion(path, { kind: 'original', content: snapshot.content, time: snapshot.mtime - 1000 });
     if (outcome.saved) {
       this.hasVersions.add(path);
+      this.deps.noteOutsideVersion(path);
     }
   }
 
@@ -320,8 +323,13 @@ export class SaveHooks implements Disposable {
       return;
     }
     const outcome = await store.saveVersion(path, { kind: 'save', content: revision.content, time: revision.time });
-    if (outcome.saved || outcome.reason === 'unchanged') {
+    // A deferred save is held for the end of the window, which only opens after a version of the file: it has history.
+    if (outcome.saved || outcome.reason === 'unchanged' || outcome.reason === 'deferred') {
       this.hasVersions.add(path);
+      // Only a version the store wrote or holds counts: an unchanged save kept nothing new.
+      if (outcome.saved || outcome.reason === 'deferred') {
+        this.deps.noteOutsideVersion(path);
+      }
     } else if (outcome.reason === 'tooLarge') {
       log.info(`${path} is bigger than the size limit, so no version was kept.`);
     }

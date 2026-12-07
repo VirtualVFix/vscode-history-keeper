@@ -67,7 +67,7 @@ describe('HistoryCore: links in a storage root that cannot be resolved (HK-08)',
     const core = new HistoryCore({
       fs: recording.fs,
       projects: () => [project],
-      settings: () => ({ ...defaultStoreSettings(), storageMode: 'project', ...settings }),
+      settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'project', ...settings }),
       home: tempDir,
       fallbackFolder: path.join(tempDir, 'global'),
       now: () => state.now,

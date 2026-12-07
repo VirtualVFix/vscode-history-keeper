@@ -666,12 +666,15 @@ describe('agents guide: the shell blocks and their markers', () => {
     assert.ok(!rule.includes('No refresh is needed.'), 'Rule 11 still says no refresh is needed, without the limit');
   });
 
-  it('says in scenario 4 step 3 that mergeWindow above 0 folds disk versions within the window', () => {
+  it('says in scenario 4 step 3 that mergeWindow keeps the first and the end state of a window, and a checkpoint keeps a step in between', () => {
     const start = GUIDE.indexOf('### 4. ');
     const end = GUIDE.indexOf('### 5. ', start);
     assert.ok(start >= 0 && end > start, 'no scenario 4');
     const step = /^3\. .*$/m.exec(GUIDE.slice(start, end))?.[0] ?? '';
     assert.ok(step.includes('mergeWindow'), `step 3 does not mention mergeWindow: ${step}`);
+    assert.match(step, /first state and its end state, not every step/, `step 3 does not say that a window gives the first and the end state: ${step}`);
+    assert.match(step, /checkpoint/, `step 3 does not name a checkpoint for the state in between: ${step}`);
+    assert.match(step, /`mergeWindow` to `0`/, `step 3 does not name mergeWindow 0 as the way to keep every change: ${step}`);
   });
 
   it('shows the example sidecar exactly as the code writes it', () => {
