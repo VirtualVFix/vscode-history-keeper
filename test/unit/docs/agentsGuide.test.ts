@@ -12,6 +12,7 @@ import {
   archiveChangingLines,
   damagedKeepText,
   entryLimitText,
+  quietText,
   sizeLimitText,
   unreadableArchiveNames,
 } from './archiveDocText';
@@ -524,6 +525,23 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
           missingPhrases(ruleProse(10), [/\bplain files?\b/i, /\barchive\b/i, /\b(History Keeper|the extension)\b/, /\b(moves?|sweeps?)\b/i]),
           [],
         );
+      });
+
+      // Round A3b: what A2b's sweep and migration do, checked against its code.
+      it(`Rule 10 says the extension moves a checkpoint once both files have been quiet for ${quietText()}, as QUIET_MS gives`, () => {
+        assert.deepEqual(missingPhrases(ruleProse(10), [/\bboth files\b/i, /\bquiet for\b/i, quietText()]), []);
+      });
+
+      it("Rule 10 says a checkpoint stays plain while storage.archive is off, and in a project's own .history the user hasn't trusted", () => {
+        assert.deepEqual(missingPhrases(ruleProse(10), [/\bstays plain\b/i, '`off`', /\bhasn't trusted\b/, /\bproject's own `\.history`/]), []);
+      });
+
+      it('Rule 18 says the extension moves plain versions into archives at every start and when storage.archive turns back to monthly', () => {
+        assert.deepEqual(missingPhrases(ruleProse(18), [/\bat every start\b/i, /\bback to `monthly`/, /\bplain versions\b/i]), []);
+      });
+
+      it("Rule 11 says that on 1.81 a storage root outside the workspace folders isn't watched after VS Code's watcher process restarts", () => {
+        assert.deepEqual(missingPhrases(ruleProse(11), [/\b1\.81\b/, /\bwatcher process\b/i, /\brestarts\b/i, /\boutside the workspace folders\b/i, /\bRefresh\b/]), []);
       });
 
       it('Rule 13 says to delete a checkpoint of yours only while it is a plain file, else to ask the user to delete it in the History view', () => {

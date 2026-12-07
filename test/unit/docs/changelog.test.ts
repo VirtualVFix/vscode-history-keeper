@@ -137,6 +137,17 @@ describe('CHANGELOG (CHANGELOG.md)', () => {
     );
   });
 
+  // Round A3b: several rounds wrote into one Unreleased section, so one change must not be listed twice.
+  it('lists each change once under ## Unreleased: no two items open with the same words before their first colon', () => {
+    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
+    const items = unreleased === undefined ? [] : proseBlocks(unreleased.body).filter((block) => /^[-*] /.test(block));
+    const leads = items.map((item) => item.split(':')[0] ?? item);
+    assert.deepEqual(
+      leads.filter((lead, index) => leads.indexOf(lead) !== index),
+      [],
+    );
+  });
+
   it('still follows the rule once the release script renames ## Unreleased to the next patch (skipped without ## Unreleased)', function () {
     const released = releasedChangelog(changelog());
     if (released === undefined) {

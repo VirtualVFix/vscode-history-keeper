@@ -26,6 +26,7 @@ import {
   compactRatioText,
   damagedKeepText,
   entryLimitText,
+  quietText,
   sizeLimitText,
   staleLockText,
   tempKeepText,
@@ -800,6 +801,32 @@ describe('README (README.md)', () => {
     it('says the continuous move of plain versions into the zip is for agent checkpoints only', () => {
       assert.ok(says([/\bagents?\b/i, /\bcheckpoints?\b/i, /\bonly\b/i, /\b(sweep|moves?)\b/i]));
     });
+
+    // Round A3b: what A2b built, checked against its code.
+    it(`says the sweep takes an agent checkpoint once it has been quiet for ${quietText()}, as QUIET_MS gives`, () => {
+      assert.ok(says([/\bsweep\b/i, /\bquiet for\b/i, quietText()]), `no paragraph says the sweep waits ${quietText()}`);
+    });
+
+    it('says the sweep runs only while storage.archive is monthly, so checkpoints stay plain under off', () => {
+      assert.ok(says([/\bsweep\b/i, /\bonly while\b/i, '`monthly`', '`off`', /\bstay plain\b/i]));
+    });
+
+    it("says the migration and the sweep leave a project's own .history alone until the workspace is trusted", () => {
+      assert.ok(says([/\bbackground\b/i, /\bhaven't trusted\b/, /\bproject's own `\.history`/]), 'the migration bullet');
+      assert.ok(says([/\bsweep\b/i, /\bhaven't trusted\b/, /\bproject's own `\.history`/]), 'the sweep bullet');
+    });
+
+    it('says the migration names in the Output channel how many versions moved in each storage root where any did', () => {
+      assert.ok(says([/\bbackground\b/i, /\bOutput channel\b/, /\bhow many\b/i, /\beach storage root\b/i]));
+    });
+
+    it('says a plain version whose name a zip holds with other bytes stays plain, named in the Output channel', () => {
+      assert.ok(says([/\bother bytes\b/i, /\bstays plain\b/i, /\bOutput channel\b/]));
+    });
+
+    it('says the off question comes only when the history holds zips', () => {
+      assert.ok(says(['Unpack archived history into plain files?', /\bholds zips\b/i]));
+    });
   });
 
   describe('More extensions', () => {
@@ -866,7 +893,34 @@ describe('README (README.md)', () => {
       ["an agent can't delete its checkpoint as a file once it is in the archive", [/\bagents?\b/i, /\bcheckpoints?\b/i, /\bdelete\b/i]],
       ["0.1.x doesn't read archives, so History: Unpack Archives comes first", [/\b0\.1\.x\b/, 'Unpack Archives']],
     ];
-    for (const [what, phrases] of ARCHIVE_LIMITS) {
+    // Round A3b: the five lines A2b's report asks for, and the 1.81 watcher restart.
+    const LIMITS_AFTER_MOVES: readonly (readonly [string, readonly Phrase[]])[] = [
+      [
+        'Unpack Archives names a version that stays with one Left line per run, which stays after a retry unpacks it',
+        ['Unpack Archives', '`Left', /\bonce per run\b/i, /\bretry\b/i],
+      ],
+      [
+        "in a workspace you haven't trusted, Unpack Archives leaves the zips of a project's .history and says why",
+        ['Unpack Archives', /\bhaven't trusted\b/, /\bproject's own `\.history`/, /\bOutput channel\b/, /\btrust the workspace\b/i],
+      ],
+      [
+        "in a workspace you haven't trusted, a storage move or Relocate Project that needs zips is refused, and a rename moves nothing",
+        [/\bhaven't trusted\b/, /\bstorage move\b/, 'Relocate Project', /\brefused before anything moves\b/i, /\brenam/i, /\bmoves none\b/i],
+      ],
+      [
+        'a storage move stops at a zip that another window holds locked, and the next start asks to finish it',
+        [/\banother window\b/i, /\block\b/i, /\bstorage move\b/i, /\bboth places\b/i, /\bnext start\b/i],
+      ],
+      [
+        'leftover .hk-tmp copies of a move into zips that stopped part way go only once the zip holds their bytes',
+        ['.hk-tmp', /\bstopped part way\b/i, /\bsame bytes\b/i, /\bfolder\b/i],
+      ],
+      [
+        "on VS Code 1.81, files outside the workspace folders aren't watched after the watcher process restarts, until a reload",
+        [/\b1\.81\b/, /\bwatcher process\b/i, /\brestarts\b/i, /\boutside the workspace folders\b/i, /\breloads?\b/i, /\bworkspace files\b/i],
+      ],
+    ];
+    for (const [what, phrases] of [...ARCHIVE_LIMITS, ...LIMITS_AFTER_MOVES]) {
       it(`says ${what}`, () => {
         assert.ok(limits().some((block) => hasPhrases(block, phrases)), `no Limits bullet holds ${phrases.map(String).join(', ')}`);
       });
