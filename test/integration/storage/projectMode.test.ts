@@ -1,7 +1,7 @@
 // Saving in `project` mode: where versions land on disk and the rules saveVersion applies.
 import * as assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PROJECT_HISTORY_FOLDER } from '../../../src/model';
 import {
   cleanupStorage,
@@ -12,6 +12,7 @@ import {
   timestampOf,
   track,
   unique,
+  waitFor,
   wholeSecond,
   writeSource,
   type StorageEnv,
@@ -132,6 +133,8 @@ describe('storage: saving in project mode', () => {
   });
 
   it('replaces the version of the same second, keeping one file with the new bytes', async () => {
+    // Without a version window: the second save would be held for the window's end.
+    await setSetting('mergeWindow', 0);
     const source = alphaFile(`first ${id}\n`);
     const second = wholeSecond(3);
     const first = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: second }));
@@ -144,17 +147,18 @@ describe('storage: saving in project mode', () => {
     assert.equal(readFileSync(version.versionPath, 'utf8'), `second ${id}\n`);
   });
 
-  it('replaces the newest save within mergeWindow', async () => {
+  it('holds a save within mergeWindow and writes it at the end of the window, beside the first version', async () => {
     await setSetting('mergeWindow', 60);
     const source = alphaFile(`first ${id}\n`);
-    const first = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(30) }));
-    writeSource(source, `second ${id}\n`);
-    const outcome = await env.store.saveVersion(source, { kind: 'save', time: wholeSecond() });
-    const version = savedVersion(outcome);
-    assert.ok(outcome.saved);
-    assert.equal(outcome.replaced?.versionPath, first.versionPath);
-    assert.ok(!existsSync(first.versionPath), 'the merged version is still on disk');
-    assert.deepEqual(versionFilesOf(`hk-save-${id}`), [`hk-save-${id}_${version.timestamp}.ts`]);
+    // The window of a version 57 s old ends 3 s from now.
+    const first = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(57) }));
+    const heldTime = wholeSecond();
+    const outcome = await env.store.saveVersion(source, { kind: 'save', time: heldTime, content: new TextEncoder().encode(`second ${id}\n`) });
+    assert.deepEqual(outcome, { saved: false, reason: 'deferred' });
+    assert.ok(existsSync(first.versionPath), 'the first version of the window is gone');
+    await waitFor(() => !env.store.isHolding(), 8000, 'the held save to be written at the end of the window');
+    assert.deepEqual(versionFilesOf(`hk-save-${id}`).sort(), [`hk-save-${id}_${first.timestamp}.ts`, `hk-save-${id}_${timestampOf(heldTime)}.ts`].sort());
+    assert.equal(readFileSync(join(dirname(first.versionPath), `hk-save-${id}_${timestampOf(heldTime)}.ts`), 'utf8'), `second ${id}\n`);
   });
 
   it('keeps a checkpoint within mergeWindow beside the newest save', async () => {

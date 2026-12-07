@@ -1,27 +1,18 @@
 // Changes on disk: files that another program wrote get a `disk` version, once they have been quiet for a second.
-import {
-  RelativePattern,
-  TabInputNotebook,
-  TabInputText,
-  TabInputTextDiff,
-  window,
-  workspace,
-  type Disposable,
-  type FileStat,
-  type FileSystemWatcher,
-  type Uri,
-} from 'vscode';
+import { RelativePattern, workspace, type Disposable, type FileStat, type FileSystemWatcher, type Uri } from 'vscode';
 import * as nodePath from 'node:path';
 import type { HistoryStore, Log } from '../contracts';
 import { burstGroupOf, BurstDetectors, type BurstGroup, type ChangeTimes } from '../core/rules/burst';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { QuietTimer } from '../core/rules/quietTimer';
-import { exceedsSizeLimit, sameBytes } from '../core/storage/rules';
-import type { Settings, Version } from '../model';
+import { TurnQueue } from '../core/rules/turnQueue';
+import { exceedsSizeLimit } from '../core/storage/rules';
+import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
 import { isFileStat, readBytes, statPath } from './fsAccess';
 import { historyAllowed } from './historyAllowed';
+import { isOpenInTab } from './openTabs';
 
 /** How long a file must stay unchanged before its change is captured. */
 const QUIET_MS = 1000;
@@ -49,6 +40,8 @@ export class DiskCapture implements Disposable {
   });
   /** When each path waiting for its quiet time changed last and when that was reported, for the burst check at capture time. */
   private readonly lastChange = new Map<string, WaitingChange>();
+  /** The end of the line of captures of each path that has one: a capture saves after every earlier one of its path is done. */
+  private readonly turns = new TurnQueue();
   /** How many captures hold bytes they have read, or are reading them. Each one is independent of later changes. */
   private holding = 0;
   /** The pauses of the captures that hold bytes, so a burst of their group or `dispose` can end them. */
@@ -211,12 +204,15 @@ export class DiskCapture implements Disposable {
   /**
    * Keeps a `disk` version of `path` once it has been quiet: reads its bytes and takes the time then, holds them until
    * the burst detector's deadline (a rolling burst only shows itself with its 21st file, and a late event can show it
-   * later still, long after the first files were quiet), then saves them unless a burst includes the change or they are
-   * the newest version's. A later change of the file starts its own capture and leaves this one alone, so two changes a
-   * few seconds apart both keep.
+   * later still, long after the first files were quiet), then saves them unless a burst includes the change. A later
+   * change of the file starts its own capture and leaves this one alone, so two changes a few seconds apart both keep.
    */
   private async capture(path: string): Promise<void> {
     this.holding += 1;
+    // Taken before any await: the place in line is the order the captures started in. Every capture of one file is
+    // released at the same burst deadline and would reach the store in timer order, which the window's first and last
+    // state can't depend on. `release` must run when the capture is done, whatever happened, or the ones behind wait.
+    const turn = this.turns.take(path);
     try {
       const { store } = this.deps;
       const settings = readSettings();
@@ -256,15 +252,16 @@ export class DiskCapture implements Disposable {
         this.logDecision(path, times, 'dropped by the rules', deadline);
         return;
       }
-      const [newest] = await store.listVersions(path);
-      if (newest && (await sameAsVersion(store, newest, content))) {
-        return;
+      // The store decides whether the bytes equal the newest version, and whether the file's version window holds them back.
+      await turn.ready;
+      const outcome = await store.saveVersion(path, { kind: 'disk', content, time });
+      if (outcome.saved || outcome.reason === 'deferred') {
+        this.logDecision(path, times, outcome.saved ? 'kept' : 'kept for the end of the window', deadline);
       }
-      this.logDecision(path, times, 'kept', deadline);
-      await store.saveVersion(path, { kind: 'disk', content, time });
     } catch (error) {
       this.deps.log.error(`Couldn't keep a version of the change on disk in ${path}: ${errorText(error)}`);
     } finally {
+      turn.release();
       this.holding -= 1;
     }
   }
@@ -327,29 +324,4 @@ async function statOrUndefined(path: string): Promise<FileStat | undefined> {
   } catch {
     return undefined;
   }
-}
-
-/** Whether `version` holds exactly `content`. A different size on disk settles it without reading the version. */
-async function sameAsVersion(store: HistoryStore, version: Version, content: Uint8Array): Promise<boolean> {
-  const stat = await statPath(version.versionPath);
-  if (isFileStat(stat) && stat.size !== content.byteLength) {
-    return false;
-  }
-  return sameBytes(content, await store.readVersion(version));
-}
-
-/** Whether a tab shows `path` as text, as one side of a diff, or as a notebook. */
-function isOpenInTab(path: string): boolean {
-  return window.tabGroups.all.some((group) =>
-    group.tabs.some((tab) => {
-      const input = tab.input;
-      if (input instanceof TabInputText || input instanceof TabInputNotebook) {
-        return input.uri.fsPath === path;
-      }
-      if (input instanceof TabInputTextDiff) {
-        return input.original.fsPath === path || input.modified.fsPath === path;
-      }
-      return false;
-    }),
-  );
 }

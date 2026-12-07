@@ -35,7 +35,7 @@ export interface SaveRequest {
   readonly source?: VersionSource;
   /** Milliseconds since the epoch for the name. Omitted: now. An `original` passes the file's modification time minus 1 s. */
   readonly time?: number;
-  /** Keep it even when `skipUnchanged` or `mergeWindow` would not: safety versions and checkpoints. */
+  /** Keep it at once even when `skipUnchanged` would not or `mergeWindow` would hold it back: safety versions and checkpoints. */
   readonly force?: boolean;
   /**
    * The version folder the user was told the version goes to. When the file's version folder is another one at write
@@ -69,14 +69,16 @@ export type SkipReason =
   /** `versionDir` was given and the file's version folder is another one now. */
   | 'moved'
   /** `eligibility` was given and the file's eligibility is another one now. */
-  | 'eligibilityChanged';
+  | 'eligibilityChanged'
+  /** Held until the end of `mergeWindow`, then written. */
+  | 'deferred';
 
 /** What `saveVersion` did. */
 export type SaveOutcome =
   | {
       readonly saved: true;
       readonly version: Version;
-      /** The version this one replaced: the newest within `mergeWindow`, or one with the same timestamp. */
+      /** The version this one replaced: the one with the same timestamp. */
       readonly replaced?: Version;
       /** How many old versions of this file the purge after the save deleted. */
       readonly purged: number;
@@ -131,12 +133,18 @@ export interface HistoryStore extends Disposable {
   /** The versions of `sourcePath`, newest first. Reads only that file's version folder. */
   listVersions(sourcePath: string): Promise<readonly Version[]>;
   /**
-   * Keeps a version of `sourcePath`: checks the size, `skipUnchanged` and `mergeWindow` (unless `force`), replaces a
-   * version with the same timestamp, writes a temp file then renames it, writes the sidecar when needed, then purges
-   * this file's old versions by `daysLimit` and `maxVersionsPerFile`, never the one just written. Doesn't check
-   * `enabled` or `exclude`: callers do.
+   * Keeps a version of `sourcePath`: checks the size and `skipUnchanged` (unless `force`; a `disk` request is also
+   * skipped when equal to the newest version), replaces a version with the same timestamp, writes a temp file then
+   * renames it, writes the sidecar when needed, then purges this file's old versions by `daysLimit` and
+   * `maxVersionsPerFile`, never the one just written. A plain `save` or `disk` request (no note, no `source`, not
+   * `force`) inside an open `mergeWindow` is held instead and answered `deferred`: the last one held is written at the
+   * window's end. Doesn't check `enabled` or `exclude`: callers do.
    */
   saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome>;
+  /** Writes every request held for the end of its window now. A failed write is logged by the store, not thrown. */
+  flushHeld(): Promise<void>;
+  /** True while any request is held for the end of its window. */
+  isHolding(): boolean;
   /** The bytes of a version. */
   readVersion(version: Version): Promise<Uint8Array>;
   /** Deletes versions and their sidecars. Missing ones are skipped. */

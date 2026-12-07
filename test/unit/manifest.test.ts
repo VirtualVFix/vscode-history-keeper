@@ -252,6 +252,25 @@ describe('package.json', () => {
     assert.equal(contributes.configuration.properties['historyKeeper.storage.folder']?.scope, 'machine');
   });
 
+  describe('historyKeeper.mergeWindow', () => {
+    const property = contributes.configuration.properties['historyKeeper.mergeWindow'] as
+      | { type?: unknown; minimum?: unknown; default?: unknown; markdownDescription?: unknown }
+      | undefined;
+
+    it('is a whole number of seconds from 0, 5 by default', () => {
+      assert.equal(property?.type, 'integer');
+      assert.equal(property?.minimum, 0);
+      assert.equal(property?.default, 5);
+    });
+
+    it('describes the window: the first and the end state, what is always kept, and 0', () => {
+      assert.equal(
+        property?.markdownDescription,
+        'Seconds. While a file keeps changing, at most one version per window is kept, plus the first: the state at the end of each window. Applies to saves and to changes on disk. Checkpoints, originals, safety versions, notes and agent versions are always kept. `0` keeps every change.',
+      );
+    });
+  });
+
   it('pins @types/vscode to the engines floor', () => {
     assert.equal(manifest.engines.vscode, '^1.81.0');
     assert.equal(manifest.devDependencies['@types/vscode'], '~1.81.0');

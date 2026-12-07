@@ -102,6 +102,14 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.saveVersion(sourcePath, request);
   }
 
+  flushHeld(): Promise<void> {
+    return this.core.flushHeld();
+  }
+
+  isHolding(): boolean {
+    return this.core.isHolding();
+  }
+
   readVersion(version: Version): Promise<Uint8Array> {
     return this.core.readVersion(version);
   }
@@ -158,6 +166,7 @@ export class VscodeHistoryStore implements HistoryStore {
   dispose(): void {
     this.disposed = true;
     this.generation += 1;
+    this.core.dispose();
     this.listeners.splice(0).forEach((listener) => listener.dispose());
     this.disposeWatchers();
     this.batcher.dispose();

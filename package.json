@@ -525,8 +525,8 @@
         "historyKeeper.mergeWindow": {
           "type": "integer",
           "minimum": 0,
-          "default": 0,
-          "markdownDescription": "Seconds. A save within this time of the newest version replaces that version. `0` keeps every save."
+          "default": 5,
+          "markdownDescription": "Seconds. While a file keeps changing, at most one version per window is kept, plus the first: the state at the end of each window. Applies to saves and to changes on disk. Checkpoints, originals, safety versions, notes and agent versions are always kept. `0` keeps every change."
         },
         "historyKeeper.skipUnchanged": {
           "type": "boolean",

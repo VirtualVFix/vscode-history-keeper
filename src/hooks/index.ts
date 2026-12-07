@@ -104,6 +104,8 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
   });
   inflight.addBusyCheck(() => diskCapture.isPending());
   inflight.addBusyCheck(() => storageSwitch.isBusy());
+  // A version held for the end of its window is work that is still to be done.
+  inflight.addBusyCheck(() => store.isHolding());
 
   context.subscriptions.push(
     compareSelection,
@@ -127,7 +129,12 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     }),
   );
 
-  const whenPersisted = (): Promise<void> => persistence.idle();
+  // Held versions are written first: the store's timers don't survive the shutdown. A failed write is logged by the
+  // store, so the error is not needed here.
+  const whenPersisted = async (): Promise<void> => {
+    await store.flushHeld().catch(() => undefined);
+    await persistence.idle();
+  };
   if (!inTest) {
     return { whenPersisted };
   }

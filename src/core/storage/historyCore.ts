@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
-import type { HistoryChange, HistoryEligibility, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget } from '../../contracts';
+import type { HistoryChange, HistoryEligibility, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, SkipReason, StorageTarget } from '../../contracts';
 import {
   EXTERNAL_FOLDER,
   META_SUFFIX,
@@ -17,6 +17,7 @@ import {
   type VersionMeta,
 } from '../../model';
 import { historyVerdict } from '../rules/historyRules';
+import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, type OpenWindow } from '../rules/versionWindow';
 import { BoundaryFileSystem } from './boundary';
 import { eligibilityOfVerdict } from './eligibility';
 import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
@@ -62,7 +63,7 @@ import {
   type ParsedVersionName,
 } from './names';
 import { readProjectFile, writeProjectFile } from './projectFile';
-import { exceedsSizeLimit, mergeTarget, newestFirst, sameBytes, selectPurge } from './rules';
+import { exceedsSizeLimit, newestFirst, sameBytes, selectPurge } from './rules';
 import { deleteIfFile } from './safeDelete';
 import { needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
@@ -89,6 +90,10 @@ export interface HistoryCoreDeps {
   readonly fallbackFolder: string;
   /** Milliseconds since the epoch. Default: `Date.now`. */
   now?(): number;
+  /** Starts a timer that calls `fn` after `ms` milliseconds and returns its handle. Default: `setTimeout`. */
+  setTimer?(ms: number, fn: () => void): unknown;
+  /** Stops a timer `setTimer` started. Default: `clearTimeout`. */
+  clearTimer?(handle: unknown): void;
   readonly log: Log;
   /** Called after every change the core makes, before the call that made it resolves. */
   notify(change: HistoryChange): void;
@@ -97,6 +102,23 @@ export interface HistoryCoreDeps {
    * memory, and a reload forgets it.
    */
   readonly moveJournal?: MoveJournalPort;
+}
+
+/** The longest delay `setTimeout` takes; a longer window re-arms its timer when it fires early. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** A plain request held until the end of its file's window: what to write, and the file's eligibility when it was held. */
+interface HeldRequest {
+  /** Its `time` is always set, so the version is named after when the request came in. */
+  readonly request: SaveRequest;
+  readonly eligibility: HistoryEligibility;
+}
+
+/** The open window of one file, with the timer that ends it. `serial` tells a timer that was replaced from the current one. */
+interface FileWindow {
+  readonly state: OpenWindow<HeldRequest>;
+  readonly timer: unknown;
+  readonly serial: number;
 }
 
 /** The versions of a folder read from names alone, and the names of the sidecars next to them. */
@@ -139,6 +161,11 @@ export class HistoryCore {
   private readonly boundary: BoundaryFileSystem;
   private readonly folderDeps: FolderDeps;
   private readonly queue = new WriteQueue();
+  /** The version window of each source file that has one open. A file that isn't here is idle. */
+  private readonly windows = new Map<string, FileWindow>();
+  private windowSerial = 0;
+  /** Set by `dispose`: no window opens any more, and every plain request is written at once. */
+  private disposed = false;
   private readonly warnedFolders = new Set<string>();
   /** Storage roots whose `project.json` a folder of history blocks, warned about once each. */
   private readonly warnedIdentities = new Set<string>();
@@ -278,7 +305,33 @@ export class HistoryCore {
   }
 
   async saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
-    return this.runQueued(() => this.save(sourcePath, request));
+    // The window decides inside the queue too, so a request, a timer's end and a move never see each other half done.
+    return this.runQueued(() => this.saveInWindow(sourcePath, request));
+  }
+
+  /** Writes every held request now and leaves every file idle. Resolves when the writes are done; a failed write is logged. */
+  async flushHeld(): Promise<void> {
+    await this.runQueued(() => this.flushWindows());
+  }
+
+  /** Whether a request is held until the end of its file's window. */
+  isHolding(): boolean {
+    return [...this.windows.values()].some((window) => window.state.held !== undefined);
+  }
+
+  /**
+   * Stops the window timers and opens no window from now on: a plain request is written at once, after the held request
+   * of its file. Held requests are kept, not dropped: VS Code disposes the store right after `deactivate` started its
+   * `flushHeld`, and a flush that is queued or comes later still writes them.
+   */
+  dispose(): void {
+    this.disposed = true;
+    for (const [sourcePath, window] of [...this.windows]) {
+      this.clearTimer(window.timer);
+      if (window.state.held === undefined) {
+        this.windows.delete(sourcePath);
+      }
+    }
   }
 
   async readVersion(version: Version): Promise<Uint8Array> {
@@ -305,6 +358,8 @@ export class HistoryCore {
       return 0;
     }
     return this.runQueued(async () => {
+      // A held version of this file is part of its history: it goes first, so it is deleted with the rest.
+      await this.flushWindows((windowPath) => sameSourcePath(windowPath, sourcePath, this.path));
       const versions = await this.versionsOf(this.locate(sourcePath));
       if (versions.length === 0) {
         return 0;
@@ -365,6 +420,10 @@ export class HistoryCore {
       return;
     }
     await this.runQueued(async () => {
+      // A held version belongs to the old name: it is written there first, and moves with the rest. The files that the move
+      // overwrites (at the new name, or under a new folder name) are flushed too, so their held versions land before the
+      // moved history is merged in. Files elsewhere stay held.
+      await this.flushWindows((windowPath) => isInside(windowPath, oldPath, this.path) || isInside(windowPath, newPath, this.path));
       // What is at the new path says whether a file or a folder moved. With nothing there, try both.
       const type = (await this.fs.stat(newPath))?.type;
       let folderMoved = false;
@@ -425,6 +484,8 @@ export class HistoryCore {
 
   async applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport> {
     return this.runQueued(async () => {
+      // Held versions land where the history is now, before it moves or the target changes.
+      await this.flushWindows();
       const destination = to ?? this.targetFromSettings();
       const left: string[] = [];
       try {
@@ -626,6 +687,7 @@ export class HistoryCore {
 
   async relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport> {
     return this.runQueued(async () => {
+      await this.flushWindows();
       if ((await this.orphanRootAt(oldRoot)) === undefined) {
         throw new Error(
           `Can't relocate ${oldRoot}: it is not the root of a project that is closed, directly in the storage folder ${this.currentTarget.folder} (folder mode).`,
@@ -776,30 +838,204 @@ export class HistoryCore {
     );
   }
 
-  private async save(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
+  // The version window. Every method here runs inside the write queue.
+
+  private clearTimer(handle: unknown): void {
+    if (this.deps.clearTimer !== undefined) {
+      this.deps.clearTimer(handle);
+    } else {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    }
+  }
+
+  /** Starts the timer that ends `sourcePath`'s window with `serial` at `end`. */
+  private startTimer(sourcePath: string, end: number, serial: number): unknown {
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, end - this.now()));
+    const fire = (): void => {
+      this.runQueued(() => this.endWindow(sourcePath, serial, true)).catch((error: unknown) => {
+        this.deps.log.error(`Couldn't end the version window of ${sourcePath}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    };
+    return this.deps.setTimer === undefined ? setTimeout(fire, delay) : this.deps.setTimer(delay, fire);
+  }
+
+  /**
+   * Opens a window for `sourcePath` ending at `end`, with nothing held, in place of the one it had. `lastWritten` is the
+   * raw request time of the version that opens it. None after `dispose`.
+   */
+  private openWindow(sourcePath: string, end: number, lastWritten: number | undefined): void {
+    if (this.disposed) {
+      return;
+    }
+    this.closeWindow(sourcePath);
+    const serial = (this.windowSerial += 1);
+    const state: OpenWindow<HeldRequest> = { open: true, end, ...(lastWritten === undefined ? {} : { lastWritten }) };
+    this.windows.set(sourcePath, { state, timer: this.startTimer(sourcePath, end, serial), serial });
+  }
+
+  /** Makes `sourcePath` idle: its timer is stopped and its held request, if any, is dropped. */
+  private closeWindow(sourcePath: string): void {
+    const window = this.windows.get(sourcePath);
+    if (window !== undefined) {
+      this.clearTimer(window.timer);
+      this.windows.delete(sourcePath);
+    }
+  }
+
+  /**
+   * Handles a request in front of the write path. An idle file writes at once. In an open window a plain request is held
+   * (the last one wins) and the answer is `deferred`; anything else writes the held request first, and a request that
+   * comes at or after the end first runs the end it is late for.
+   */
+  private async saveInWindow(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
+    const plain = isPlainRequest(request);
+    for (;;) {
+      const window = this.windows.get(sourcePath);
+      if (window === undefined) {
+        return this.writeNow(sourcePath, request, plain, undefined);
+      }
+      if (this.disposed) {
+        // Nothing is held any more, as with a window of 0 seconds: the held request of the file goes first.
+        return this.writeNow(sourcePath, request, plain, window.state.held);
+      }
+      const settings = this.deps.settings();
+      const now = this.now();
+      const held: HeldRequest = { request: { ...request, time: request.time ?? now }, eligibility: this.eligibilityOf(sourcePath, settings) };
+      const step = onArrival(window.state, held, plain, now, settings.mergeWindow, held.request.time);
+      if (step.action === 'endFirst') {
+        await this.endWindow(sourcePath, window.serial, false);
+      } else if (step.action === 'write') {
+        return this.writeNow(sourcePath, request, plain, step.flush);
+      } else {
+        // A request that could not be written anyway is answered now, as it would be outside a window.
+        const rejected = this.rejection(sourcePath, request, settings);
+        if (rejected !== undefined) {
+          return { saved: false, reason: rejected };
+        }
+        this.windows.set(sourcePath, { ...window, state: step.state });
+        return { saved: false, reason: 'deferred' };
+      }
+    }
+  }
+
+  /** Writes `flush` (the held request) and then `request`, leaving the file idle or in the window the request opens. */
+  private async writeNow(sourcePath: string, request: SaveRequest, plain: boolean, flush: HeldRequest | undefined): Promise<SaveOutcome> {
+    await this.writeHeldAndClose(sourcePath, flush);
+    // The raw time, kept for the window: the version's own time is floored to the second.
+    const madeAt = request.time ?? this.now();
+    const outcome = await this.save(sourcePath, { ...request, time: madeAt });
+    // Window ends are anchored to the whole second of the version's name, and a version whose window is over by now (a
+    // disk capture that arrives late) opens none: the time it stands for has passed.
+    const next = afterWrite(plain, outcome.saved ? outcome.version.time : undefined, this.now(), this.deps.settings().mergeWindow);
+    if (next.open) {
+      this.openWindow(sourcePath, next.end, madeAt);
+    }
+    return outcome;
+  }
+
+  /**
+   * Writes a held request through the normal save, under its own time and with the eligibility it had when it was held,
+   * so a change of `enabled` or `exclude` since keeps it out. Never throws: the failure is logged, as it was nobody's
+   * call that asked for this write. Returns whether a version was written.
+   */
+  private async writeHeld(sourcePath: string, held: HeldRequest): Promise<boolean> {
+    try {
+      const outcome = await this.save(sourcePath, { ...held.request, eligibility: held.eligibility }, true);
+      if (!outcome.saved && outcome.reason === 'eligibilityChanged') {
+        this.deps.log.debug(`Dropped the held version of ${sourcePath}: its eligibility for history changed while it was held.`);
+      }
+      return outcome.saved;
+    } catch (error) {
+      this.deps.log.error(`Couldn't write the held version of ${sourcePath}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  /**
+   * The end of the window with `serial` on `sourcePath`: writes the held request, if any, and opens the next window from
+   * this end when it was written. `byTimer` is a timer's call, which a window that was replaced or closed since must not
+   * act on, and which is ignored when it comes early (a timer can fire a millisecond short, or a window can be longer
+   * than a timer holds).
+   */
+  private async endWindow(sourcePath: string, serial: number, byTimer: boolean): Promise<void> {
+    const window = this.windows.get(sourcePath);
+    if (window === undefined || window.serial !== serial) {
+      return;
+    }
+    // After `dispose` no timer starts, and the held request is written whenever this runs.
+    if (byTimer && !this.disposed && this.now() < window.state.end) {
+      this.windows.set(sourcePath, { ...window, timer: this.startTimer(sourcePath, window.state.end, serial) });
+      return;
+    }
+    const wrote = await this.writeHeldAndClose(sourcePath, window.state.held);
+    const next = afterEnd(window.state, wrote, this.deps.settings().mergeWindow);
+    if (next.open) {
+      this.openWindow(sourcePath, next.end, window.state.held?.request.time);
+    }
+  }
+
+  /**
+   * Writes the held request of every file with a window whose path `include` accepts (all by default), in the order the
+   * windows opened, and leaves those files idle. The windows of other files stay as they are.
+   */
+  private async flushWindows(include: (sourcePath: string) => boolean = () => true): Promise<void> {
+    for (const [sourcePath, window] of [...this.windows]) {
+      if (include(sourcePath)) {
+        await this.writeHeldAndClose(sourcePath, window.state.held);
+      }
+    }
+  }
+
+  /**
+   * Writes `held`, if there is one, and then makes `sourcePath` idle. In that order, so the window still stands during
+   * the write and `isHolding` stays true until the version is on disk. Returns whether a version was written.
+   */
+  private async writeHeldAndClose(sourcePath: string, held: HeldRequest | undefined): Promise<boolean> {
+    const wrote = held === undefined ? false : await this.writeHeld(sourcePath, held);
+    this.closeWindow(sourcePath);
+    return wrote;
+  }
+
+  /**
+   * The reason `request` can't be saved whatever the file holds, from what is known without reading it. What the caller
+   * was told when it asked the user is checked again here, inside the queue, because the save waited behind other
+   * writes. A project's root is a folder, so it reports `missing` like any folder: it has no versions, and `locate`
+   * would put them into the project itself or straight into the storage folder. A storage move that ran first took the
+   * folder away: keep nothing (`moved`). A change of `enabled` or `exclude` gave the file another eligibility: keep
+   * nothing (`eligibilityChanged`). In both cases the caller asks again about the new state. They run before the source
+   * is read, so they win over `missing` and `tooLarge` and cost no read, and `moved` wins over `eligibilityChanged`.
+   * `enabled` and `exclude` are live settings: this check is the last point before the save starts reading the source,
+   * and a setting changed after it applies to the next save.
+   */
+  private rejection(sourcePath: string, request: SaveRequest, settings: StoreSettings): SkipReason | undefined {
     if (this.isHistoryPath(sourcePath)) {
-      return { saved: false, reason: 'insideStorage' };
+      return 'insideStorage';
     }
-    // A project's root is a folder, so it reports `missing` like any folder. It has no versions, and `locate` would
-    // put them into the project itself or straight into the storage folder.
     if (this.isProjectRoot(sourcePath)) {
-      return { saved: false, reason: 'missing' };
+      return 'missing';
     }
-    const loc = this.locate(sourcePath);
-    // What the caller was told when it asked the user is checked again here, inside the queue, because the save waited
-    // behind other writes. A storage move that ran first took the folder away: keep nothing (`moved`). A change of
-    // `enabled` or `exclude` gave the file another eligibility: keep nothing (`eligibilityChanged`). In both cases the
-    // caller asks again about the new state. Both run before the source is read, so they win over `missing` and
-    // `tooLarge` and cost no read, and `moved` wins over `eligibilityChanged`. `loc` holds until the write, because
-    // only a queued move changes it. `enabled` and `exclude` are live settings: this check is the last point before the
-    // save starts reading the source, and a setting changed after it applies to the next save.
-    if (request.versionDir !== undefined && loc.versionDir !== request.versionDir) {
-      return { saved: false, reason: 'moved' };
+    if (request.versionDir !== undefined && this.locate(sourcePath).versionDir !== request.versionDir) {
+      return 'moved';
     }
-    const settings = this.deps.settings();
     if (request.eligibility !== undefined && request.eligibility !== this.eligibilityOf(sourcePath, settings)) {
-      return { saved: false, reason: 'eligibilityChanged' };
+      return 'eligibilityChanged';
     }
+    return undefined;
+  }
+
+  /**
+   * Writes a version. With `isHeld` (a request that waited for its window's end) a version of the same second that is
+   * not plain, such as a checkpoint, an original, a note or an agent's version, is never replaced: nothing is written and
+   * the debug log names that version. A request that was made at once keeps the same second rule it always had.
+   */
+  private async save(sourcePath: string, request: SaveRequest, isHeld = false): Promise<SaveOutcome> {
+    const settings = this.deps.settings();
+    const rejected = this.rejection(sourcePath, request, settings);
+    if (rejected !== undefined) {
+      return { saved: false, reason: rejected };
+    }
+    // `loc` holds until the write, because only a queued move changes it.
+    const loc = this.locate(sourcePath);
     const content = await this.contentToSave(sourcePath, request, settings.maxFileSizeMB);
     if (typeof content === 'string') {
       return { saved: false, reason: content };
@@ -815,7 +1051,9 @@ export class HistoryCore {
     const existing = listing.versions;
     const newest = existing[0];
     const force = request.force === true;
-    if (settings.skipUnchanged && !force && newest !== undefined && (await this.sameAsVersion(newest, content))) {
+    // A change seen on disk is skipped when it equals the newest version whatever `skipUnchanged` says: the file did
+    // not change, and the capture has no other way to tell.
+    if ((settings.skipUnchanged || request.kind === 'disk') && !force && newest !== undefined && (await this.sameAsVersion(newest, content))) {
       return { saved: false, reason: 'unchanged' };
     }
 
@@ -826,7 +1064,12 @@ export class HistoryCore {
       ...(request.source === undefined ? {} : { source: request.source }),
     };
     const sameSecond = existing.find((version) => version.versionPath === versionPath);
-    const replaced = sameSecond === undefined ? await this.mergeCandidate(listing, newest, request, note, time, settings.mergeWindow) : await this.withSidecar(listing, sameSecond);
+    const replaced = sameSecond === undefined ? undefined : await this.withSidecar(listing, sameSecond);
+    if (isHeld && replaced !== undefined && !isPlainRequest(replaced)) {
+      this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${replaced.versionPath} is not a plain version and the held one would have replaced it.`);
+      // The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
+      return { saved: false, reason: 'unchanged' };
+    }
 
     await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
     if (replaced !== undefined && replaced.versionPath !== versionPath) {
@@ -1009,29 +1252,6 @@ export class HistoryCore {
   private async withSidecar(listing: NameListing, version: Version): Promise<Version> {
     const sidecarName = this.path.basename(version.versionPath) + META_SUFFIX;
     return listing.sidecars.has(sidecarName) ? withMeta(version, await readMeta(this.folderDeps, version.versionPath + META_SUFFIX)) : version;
-  }
-
-  /**
-   * The version a new save folds into under `mergeWindow`, or undefined. The newest version's sidecar is read only
-   * when its name and time already allow a merge: the sidecar can only forbid one (a checkpoint, a note, an agent).
-   */
-  private async mergeCandidate(
-    listing: NameListing,
-    newest: Version | undefined,
-    request: SaveRequest,
-    note: string | undefined,
-    time: number,
-    mergeWindow: number,
-  ): Promise<Version | undefined> {
-    // An agent's version is never folded into a neighbour: the user should see it as it was written.
-    if (newest === undefined || request.force === true || request.source !== undefined) {
-      return undefined;
-    }
-    // The newest is given the request's own kind and no note, so only its time and the request decide here.
-    if (mergeTarget({ ...newest, kind: request.kind }, request.kind, note, time, mergeWindow) === undefined) {
-      return undefined;
-    }
-    return mergeTarget(await this.withSidecar(listing, newest), request.kind, note, time, mergeWindow);
   }
 
   /**

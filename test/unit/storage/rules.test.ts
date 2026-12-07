@@ -1,8 +1,8 @@
-// Save and purge rules: byte comparison, which versions a purge drops, which version a save merges into, and sorting.
+// Save and purge rules: byte comparison, which versions a purge drops, and sorting. The version window has its own
+// rules in `src/core/rules/versionWindow.ts`.
 import * as assert from 'node:assert/strict';
-import { mergeTarget, newestFirst, sameBytes, selectPurge, type PurgeLimits } from '../../../src/core/storage/rules';
-import { VERSION_KINDS } from '../../../src/model';
-import { DAY, NOW, SECOND, pathsOf, utf8, version } from './helpers';
+import { newestFirst, sameBytes, selectPurge, type PurgeLimits } from '../../../src/core/storage/rules';
+import { DAY, NOW, pathsOf, utf8, version } from './helpers';
 
 const NO_LIMITS: PurgeLimits = { daysLimit: 0, maxVersionsPerFile: 0 };
 
@@ -116,76 +116,6 @@ describe('storage rules: selectPurge', () => {
     const input = [fresh, old40, old1];
     selectPurge(input, NOW, { daysLimit: 30, maxVersionsPerFile: 1 });
     assert.deepEqual(pathsOf(input), [fresh.versionPath, old40.versionPath, old1.versionPath]);
-  });
-});
-
-describe('storage rules: mergeTarget', () => {
-  const newest = version('/h/main_a.ts', NOW);
-
-  it('is undefined without a newest version', () => {
-    assert.equal(mergeTarget(undefined, 'save', undefined, NOW + 5 * SECOND, 60), undefined);
-  });
-
-  it('is undefined when the window is 0', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW + 1 * SECOND, 0), undefined);
-  });
-
-  it('gives the newest for a save inside the window', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW + 30 * SECOND, 60), newest);
-  });
-
-  it('gives the newest for a save at the same time', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW, 60), newest);
-  });
-
-  it('gives the newest just before the window ends', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW + 60 * SECOND - 1, 60), newest);
-  });
-
-  it('is undefined exactly at the end of the window', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW + 60 * SECOND, 60), undefined);
-  });
-
-  it('is undefined outside the window', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW + 120 * SECOND, 60), undefined);
-  });
-
-  it('is undefined for a time before the newest', () => {
-    assert.equal(mergeTarget(newest, 'save', undefined, NOW - 1 * SECOND, 60), undefined);
-  });
-
-  it('folds a disk version into a disk version', () => {
-    const disk = version('/h/main_d.ts', NOW, 'disk');
-    assert.equal(mergeTarget(disk, 'disk', undefined, NOW + 5 * SECOND, 60), disk);
-  });
-
-  it('does not fold a save into a disk version', () => {
-    const disk = version('/h/main_d.ts', NOW, 'disk');
-    assert.equal(mergeTarget(disk, 'save', undefined, NOW + 5 * SECOND, 60), undefined);
-  });
-
-  it('does not fold a disk version into a save', () => {
-    assert.equal(mergeTarget(newest, 'disk', undefined, NOW + 5 * SECOND, 60), undefined);
-  });
-
-  for (const kind of VERSION_KINDS.filter((k) => k !== 'save' && k !== 'disk')) {
-    it(`never merges away a newest ${kind}`, () => {
-      const kept = version('/h/main_k.ts', NOW, kind);
-      assert.equal(mergeTarget(kept, 'save', undefined, NOW + 5 * SECOND, 60), undefined);
-    });
-
-    it(`never merges a new ${kind} into the newest save`, () => {
-      assert.equal(mergeTarget(newest, kind, undefined, NOW + 5 * SECOND, 60), undefined);
-    });
-  }
-
-  it('does not merge a save that has a note', () => {
-    assert.equal(mergeTarget(newest, 'save', 'kept by hand', NOW + 5 * SECOND, 60), undefined);
-  });
-
-  it('does not merge into a newest version that has a note', () => {
-    const noted = version('/h/main_n.ts', NOW, 'save', 'kept by hand');
-    assert.equal(mergeTarget(noted, 'save', undefined, NOW + 5 * SECOND, 60), undefined);
   });
 });
 

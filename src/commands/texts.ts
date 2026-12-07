@@ -34,5 +34,7 @@ export function notSavedText(reason: SkipReason, file: string): string {
       return `The history folder of ${file} changed, so no version was kept.`;
     case 'eligibilityChanged':
       return `Whether ${file} gets history changed, so no version was kept.`;
+    case 'deferred':
+      return `A version of ${file} will be kept at the end of the time window.`;
   }
 }

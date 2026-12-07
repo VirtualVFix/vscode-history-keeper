@@ -29,7 +29,7 @@ describe('HistoryCore on real folders with symbolic links', function () {
     return new HistoryCore({
       fs: new NodeFileSystem(),
       projects: () => [project],
-      settings: () => ({ ...defaultStoreSettings(), storageMode: 'folder', ...settings() }),
+      settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'folder', ...settings() }),
       home: tempDir,
       fallbackFolder: path.join(tempDir, 'global'),
       log: new RecordingLog(),
@@ -197,7 +197,7 @@ describe('HistoryCore on real folders with symbolic links', function () {
         const core = new HistoryCore({
           fs: new NodeFileSystem(),
           projects: () => [project],
-          settings: () => ({ ...defaultStoreSettings(), storageMode: mode, storageFolder: store }),
+          settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: mode, storageFolder: store }),
           home: tempDir,
           fallbackFolder: path.join(tempDir, 'global'),
           log: new RecordingLog(),

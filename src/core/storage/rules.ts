@@ -1,5 +1,5 @@
 // Save and purge rules, as pure functions over versions.
-import type { Version, VersionKind } from '../../model';
+import type { Version } from '../../model';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -45,24 +45,6 @@ export function selectPurge(versions: readonly Version[], now: number, limits: P
   const oldest = limits.daysLimit > 0 ? now - limits.daysLimit * DAY_MS : -Infinity;
   const dropped = others.filter((v, index) => v.time < oldest || index >= slots);
   return dropped.reverse();
-}
-
-/**
- * The version a new one replaces under `mergeWindow`: the newest, when the window is above 0, the new version comes
- * less than `mergeWindow` seconds after it (`0 <= time - newest.time < mergeWindow * 1000`), and both are plain
- * versions of the same kind (`save` or `disk`): no note, and the newest not written by an agent. Checkpoints,
- * originals and safety versions are never merged away. The caller skips this for an agent's own save.
- */
-export function mergeTarget(newest: Version | undefined, kind: VersionKind, note: string | undefined, time: number, mergeWindow: number): Version | undefined {
-  if (newest === undefined || mergeWindow <= 0 || (kind !== 'save' && kind !== 'disk') || newest.kind !== kind) {
-    return undefined;
-  }
-  const age = time - newest.time;
-  const plain = (text: string | undefined): boolean => text === undefined || text.trim() === '';
-  if (age < 0 || age >= mergeWindow * 1000 || !plain(note) || !plain(newest.note) || newest.source !== undefined) {
-    return undefined;
-  }
-  return newest;
 }
 
 /** Versions sorted newest first: by `time`, then by `versionPath` descending. Returns a new array. */

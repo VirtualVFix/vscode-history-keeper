@@ -2,7 +2,7 @@
 // version passed to `deleteVersions` stays, and pruning never takes a folder that gained an entry after it was listed.
 import * as assert from 'node:assert/strict';
 import { FakeFileSystem } from './fakeFileSystem';
-import { NOW_STAMP, harness, sidecarText, utf8 } from './helpers';
+import { NOW, NOW_STAMP, SECOND, harness, sidecarText, utf8 } from './helpers';
 
 const SRC = '/w/alpha/src/main.ts';
 const HIST = '/w/alpha/.history';
@@ -214,12 +214,13 @@ describe('HistoryCore.saveVersion: a folder at a sidecar path (HK-05)', () => {
     assert.equal(h.fs.text(inner), UNRELATED);
   });
 
-  it('HK-05: keeps a folder that sits at the sidecar path of a version the merge window replaces', async () => {
-    const h = harness({ settings: { mergeWindow: 60 } });
-    const older = mainAt('20261204115955');
-    h.fs.writeOutside(older, 'first');
-    const inner = folderWithFile(h.fs, `${older}.meta.json`);
-    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('second') }).catch(() => undefined);
+  it("HK-05: keeps a folder that sits at the sidecar path of a window's first version that the held version of the same second replaces", async () => {
+    const h = harness({ settings: { mergeWindow: 5 } });
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('first'), time: NOW + 100 });
+    const inner = folderWithFile(h.fs, `${V_NOW}.meta.json`);
+    h.now = NOW + 700;
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('second'), time: NOW + 700 }).catch(() => undefined);
+    await h.timers.advanceTo(NOW + 5 * SECOND);
     assert.equal(h.fs.text(inner), UNRELATED);
   });
 

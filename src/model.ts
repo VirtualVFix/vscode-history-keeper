@@ -101,7 +101,7 @@ export interface Settings {
   readonly maxVersionsPerFile: number;
   /** 0 means no limit. */
   readonly maxFileSizeMB: number;
-  /** Seconds. 0 keeps every save. */
+  /** Seconds of the version window: a file keeps its first version and the state at the end of each window. 0 keeps every change. */
   readonly mergeWindow: number;
   readonly skipUnchanged: boolean;
   readonly saveOriginal: boolean;
@@ -123,7 +123,7 @@ export const DEFAULT_SETTINGS: Settings = {
   daysLimit: 30,
   maxVersionsPerFile: 0,
   maxFileSizeMB: 5,
-  mergeWindow: 0,
+  mergeWindow: 5,
   skipUnchanged: true,
   saveOriginal: true,
   trackRenames: true,

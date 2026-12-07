@@ -63,7 +63,7 @@ describe('HistoryCore on the fixture .history', () => {
       fs: new NodeFileSystem(),
       path,
       projects: () => [project],
-      settings: () => ({ ...defaultStoreSettings(), storageMode: 'project', daysLimit: 0 }),
+      settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'project', daysLimit: 0 }),
       home: os.homedir(),
       fallbackFolder: path.join(tempDir, 'global-storage', 'history'),
       now: () => localTime(2026, 12, 4, 12, 0, 0),
