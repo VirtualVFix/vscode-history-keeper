@@ -1,12 +1,14 @@
 // What makes the History view refresh: a change the store reports (its own saves, an agent writing into a storage
 // root, a moved history), a file deleted or brought back in or outside VS Code, and the Refresh command for writes
-// nothing reported.
+// nothing reported, which first sweeps quiet agent checkpoints into their month's archive.
 import * as assert from 'node:assert/strict';
 import { existsSync, renameSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { commands, Uri, workspace, WorkspaceEdit, type QuickPickItem } from 'vscode';
 import { COMMANDS, TREE_ITEM_CONTEXT } from '../../../src/constants';
-import { PROJECT_HISTORY_FOLDER } from '../../../src/model';
+import { META_SUFFIX, PROJECT_HISTORY_FOLDER } from '../../../src/model';
+import { archivedAt, entryNamesIn } from '../storage/archiveHelpers';
+import { allGone, archivedPathOf, dateFiles, writeAgentCheckpoint } from '../storage/intakeHelpers';
 import {
   folderRoot,
   recordChanges,
@@ -17,7 +19,6 @@ import {
   unique,
   untilWatched,
   useFolderMode,
-  usePlainFiles,
   waitForChange,
   wholeSecond,
   writeLikeAgent,
@@ -62,16 +63,20 @@ describe('tree: refresh', function () {
       const root = folderRoot(folder, env.alpha);
       await untilWatched(env.store, root);
 
-      const versionPath = join(root, 'src', `main_${timestampOf(wholeSecond())}.ts`);
+      const timestamp = timestampOf(wholeSecond());
+      const versionPath = join(root, 'src', `main_${timestamp}.ts`);
       writeLikeAgent(versionPath, `agent ${unique()}\n`);
       writeLikeAgent(sidecarPath(versionPath), JSON.stringify({ kind: 'checkpoint', note: 'agent wrote this', source: 'agent' }));
 
+      // Once both files are quiet for 2 s the sweep moves the checkpoint into the month's archive: the row may show it
+      // at its plain path or at its path in the archive.
       await waitForRows(
         tree,
         (rows) =>
           versionRows(rows).some(
             (row) =>
-              row.node.version.versionPath === versionPath &&
+              [versionPath, archivedPathOf(root, versionPath)].includes(row.node.version.versionPath) &&
+              row.node.version.timestamp === timestamp &&
               row.node.version.kind === 'checkpoint' &&
               row.node.version.note === 'agent wrote this' &&
               row.item.contextValue === TREE_ITEM_CONTEXT.versionAgent,
@@ -183,8 +188,6 @@ describe('tree: refresh', function () {
 
     it('moves the rows under All to the new name when a renamed file has its history moved', async () => {
       const { tree } = env;
-      // History in archives doesn't move in this version: this test moves a plain version.
-      await usePlainFiles();
       const oldPath = freshSource(env.alpha.root, 'rename-from');
       await saveAt(env, oldPath, wholeSecond(60));
       await runFilter(tree, COMMANDS.filterAll);
@@ -229,6 +232,41 @@ describe('tree: refresh', function () {
       const file = fileRows(await tree.rows()).find((row) => row.node.sourcePath === source);
       assert.ok(file, `${source} is not listed after Refresh`);
       assert.equal(file.node.deleted, true);
+    });
+
+    it("moves a quiet agent checkpoint no watcher reported into its month's archive before it refreshes, and shows it from there", async () => {
+      const { tree } = env;
+      const source = freshSource(env.alpha.root, 'refresh-sweep');
+      const historyRoot = join(env.alpha.root, PROJECT_HISTORY_FOLDER);
+      // The store writes to another folder while the agent writes, so no watcher of alpha/.history sees the files and
+      // nothing but Refresh can sweep them.
+      const before = { ...env.store.target };
+      await env.store.applyStorageSettings(false, { mode: 'folder', folder: tempDir('refresh-sweep') });
+      const versionPath = join(historyRoot, 'src', `${basename(source, '.ts')}_${timestampOf(wholeSecond(30))}.ts`);
+      const written = writeAgentCheckpoint(versionPath, `agent ${unique()}\n`, 'Before the refresh');
+      written.forEach((path) => track(path));
+      // Quiet for longer than 2 s already.
+      dateFiles(written, -10);
+      await env.store.applyStorageSettings(false, before);
+      await showFile(tree, source);
+      assert.ok(existsSync(versionPath), 'setup: the checkpoint left its plain file before Refresh');
+
+      await commands.executeCommand(COMMANDS.refresh);
+
+      assert.ok(allGone(written), `the plain checkpoint is still there after Refresh: ${written.filter((path) => existsSync(path)).join(', ')}`);
+      const archived = archivedPathOf(historyRoot, versionPath);
+      const archive = archivedAt(archived);
+      assert.ok(archive, `no month's archive at ${archived}`);
+      assert.deepEqual(
+        (await entryNamesIn(archive.archivePath)).filter((name) => name.startsWith(archive.entryName)),
+        [archive.entryName, `${archive.entryName}${META_SUFFIX}`],
+      );
+      // No second refresh: the rows Refresh left behind show the version at its path in the archive.
+      const rows = versionRows(await tree.rows());
+      assert.deepEqual(
+        rows.map((row) => ({ versionPath: row.node.version.versionPath, kind: row.node.version.kind, source: row.node.version.source })),
+        [{ versionPath: archived, kind: 'checkpoint', source: 'agent' }],
+      );
     });
   });
 });

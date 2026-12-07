@@ -1,26 +1,38 @@
 // Monthly archives through the store in a real window: a save lands in `<storage root>/history-YYYY-MM.zip` and the
 // History view shows it, `storage.archive: off` writes plain files and still lists what is in an archive, a rename
-// leaves archived history under the old name and says so in the log, and a second process appending to the same
-// archive under the lock loses nothing, of its own entries or of the window's versions.
+// moves archived history to the new name, a storage move with Move takes a root's archives along (merging a month that
+// is at both places, leaving a clashing version where it was), and a second process appending to the same archive
+// under the lock loses nothing, of its own entries or of the window's versions.
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { Uri, workspace, WorkspaceEdit } from 'vscode';
 import type { HistoryStore } from '../../../src/contracts';
 import { archiveFileName } from '../../../src/core/archive/names';
 import { EXTERNAL_FOLDER, PROJECT_HISTORY_FOLDER, type Version } from '../../../src/model';
 import { childEntryName, childEntryText, type LockChildReport } from '../../unit/archive/lockChild';
 import { cleanupTree, freshSource, saveAt, setUpTree, showFile, versionPaths, waitForRows, type TreeEnv } from '../tree/helpers';
-import { archivedVersionPath, archiveReader, assertArchived, entryNamesIn, monthOf, storeLogLines } from './archiveHelpers';
+import {
+  archivedAt,
+  archivedVersionPath,
+  archiveFilesIn,
+  archiveReader,
+  assertArchived,
+  entryNamesIn,
+  monthOf,
+  type ArchivedAt,
+} from './archiveHelpers';
 import {
   cleanupStorage,
+  folderRoot,
   savedVersion,
   setSetting,
   setUpStorage,
   tempDir,
   track,
   unique,
+  useFolderMode,
   waitFor,
   wholeSecond,
   writeSource,
@@ -54,6 +66,13 @@ async function readBack(store: HistoryStore, sourcePath: string): Promise<ReadBa
 
 function encode(text: string): Uint8Array {
   return new TextEncoder().encode(text);
+}
+
+/** The archive `versionPath` runs through, failing with `what` when it is a plain path. */
+function archiveOf(versionPath: string, what: string): ArchivedAt {
+  const archived = archivedAt(versionPath);
+  assert.ok(archived, `${what} is not in a month's archive: ${versionPath}`);
+  return archived;
 }
 
 describe('storage: monthly archives', () => {
@@ -115,7 +134,7 @@ describe('storage: monthly archives', () => {
     ]);
   });
 
-  it('keeps the archived history of a file renamed in VS Code under the old name, every version and byte, and logs that it did not move it', async () => {
+  it('moves the archived history of a file renamed in VS Code to the new name, every version and byte, and leaves none under the old name', async () => {
     await setSetting('trackRenames', true);
     const source = alphaFile(`first ${id}\n`);
     assertArchived(savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Before the rename', time: wholeSecond(20) })), 'setup: the checkpoint');
@@ -129,10 +148,113 @@ describe('storage: monthly archives', () => {
     edit.renameFile(Uri.file(source), Uri.file(renamed));
     assert.equal(await workspace.applyEdit(edit), true, 'VS Code did not apply the rename');
 
-    const logged = `Didn't move the history of ${source}`;
-    await waitFor(() => storeLogLines(env.api).some((line) => line.includes(logged)), 10000, `the log line "${logged}..."`);
-    assert.deepEqual(await readBack(env.store, source), before, 'the history under the old name changed');
-    assert.deepEqual(await env.store.listVersions(renamed), [], 'versions showed up under the new name');
+    await waitFor(async () => (await env.store.listVersions(renamed)).length === before.length, 10000, `the two versions under ${renamed}`);
+    const after = await readBack(env.store, renamed);
+    // The same month's archive, under the new name: only the name part before `_<timestamp>` changes.
+    const renamedPath = (versionPath: string): string =>
+      join(dirname(versionPath), basename(versionPath).replace(`hk-archive-${id}_`, `hk-archive-${id}-renamed_`));
+    assert.deepEqual(
+      after,
+      before.map((version) => ({ ...version, versionPath: renamedPath(version.versionPath) })),
+    );
+    for (const version of after) {
+      archiveOf(version.versionPath,`the renamed ${version.kind}`);
+    }
+    assert.deepEqual(await env.store.listVersions(source), [], 'versions stayed under the old name');
+    const { archivePath } = archiveOf(after[0]?.versionPath ?? '', 'the renamed versions');
+    assert.deepEqual(
+      (await entryNamesIn(archivePath)).filter((name) => name.includes(`hk-archive-${id}_`)),
+      [],
+      `${archivePath} still holds entries under the old name`,
+    );
+  });
+});
+
+describe('storage: moving archived history to another storage folder', () => {
+  let env: StorageEnv;
+  let id: string;
+  const alphaHistory = (...parts: string[]): string => join(env.alpha.root, PROJECT_HISTORY_FOLDER, ...parts);
+
+  beforeEach(async () => {
+    env = await setUpStorage();
+    id = unique();
+  });
+  afterEach(cleanupStorage);
+
+  /** A new source file in alpha/src with two archived versions: a checkpoint with a note, then a save. */
+  async function twoArchivedVersions(): Promise<string> {
+    const source = writeSource(join(env.alpha.root, 'src', `hk-archive-move-${id}.ts`), `first ${id} ✓\n`);
+    assertArchived(savedVersion(await env.store.saveVersion(source, { kind: 'checkpoint', note: 'Before the move', time: wholeSecond(20) })), 'setup: the checkpoint');
+    writeSource(source, `second ${id}\n`);
+    assertArchived(savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(10) })), 'setup: the save');
+    return source;
+  }
+
+  it("moves alpha's archived versions into the folder root with Move, listed with their kinds, notes and bytes from the archive there", async () => {
+    const source = await twoArchivedVersions();
+    const before = await readBack(env.store, source);
+    const folder = tempDir('archive-move');
+
+    await useFolderMode(env.store, folder, true);
+
+    const root = folderRoot(folder, env.alpha);
+    const after = await readBack(env.store, source);
+    assert.deepEqual(
+      after,
+      before.map((version) => ({ ...version, versionPath: join(root, relative(alphaHistory(), version.versionPath)) })),
+    );
+    for (const version of after) {
+      assert.equal(dirname(archiveOf(version.versionPath,`the moved ${version.kind}`).archivePath), root);
+    }
+    assert.deepEqual(archiveFilesIn(alphaHistory()), [], 'an archive is still in alpha/.history');
+  });
+
+  it("merges alpha's archive of a month into the folder root's archive of that month, keeping the versions of both", async () => {
+    const folder = tempDir('archive-merge');
+    const source = writeSource(join(env.alpha.root, 'src', `hk-archive-merge-${id}.ts`), `in folder ${id}\n`);
+    await useFolderMode(env.store, folder, false);
+    const inFolder = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(20) }));
+    assertArchived(inFolder, 'setup: the version in the folder root');
+    await setSetting('storage.mode', 'project');
+    await env.store.applyStorageSettings(false);
+    writeSource(source, `in project ${id}\n`);
+    const inProject = savedVersion(await env.store.saveVersion(source, { kind: 'save', time: wholeSecond(10) }));
+    assertArchived(inProject, 'setup: the version in alpha/.history');
+    await setSetting('storage.mode', 'folder');
+
+    await env.store.applyStorageSettings(true);
+
+    const root = folderRoot(folder, env.alpha);
+    const after = await readBack(env.store, source);
+    assert.deepEqual(
+      after.map(({ versionPath, text }) => ({ versionPath, text })),
+      [
+        { versionPath: join(root, relative(alphaHistory(), inProject.versionPath)), text: `in project ${id}\n` },
+        { versionPath: inFolder.versionPath, text: `in folder ${id}\n` },
+      ],
+    );
+    assert.deepEqual(archiveFilesIn(alphaHistory()), [], 'an archive is still in alpha/.history');
+  });
+
+  it("leaves an archived version whose name the folder root's archive holds with other bytes in alpha/.history and reports it in left", async () => {
+    const folder = tempDir('archive-clash');
+    const source = writeSource(join(env.alpha.root, 'src', `hk-archive-clash-${id}.ts`), `unused ${id}\n`);
+    const time = wholeSecond(20);
+    await useFolderMode(env.store, folder, false);
+    const inFolder = savedVersion(await env.store.saveVersion(source, { kind: 'save', time, content: encode(`in folder ${id}\n`), force: true }));
+    await setSetting('storage.mode', 'project');
+    await env.store.applyStorageSettings(false);
+    const inProject = savedVersion(await env.store.saveVersion(source, { kind: 'save', time, content: encode(`in project ${id}\n`), force: true }));
+    const stays = assertArchived(inProject, 'setup: the version in alpha/.history');
+    await setSetting('storage.mode', 'folder');
+
+    const report = await env.store.applyStorageSettings(true);
+
+    assert.equal(report.left.length, 1, `left: ${JSON.stringify(report.left)}`);
+    assert.ok(report.left[0]?.includes(basename(inProject.versionPath)), `left does not name ${basename(inProject.versionPath)}: ${JSON.stringify(report.left)}`);
+    assert.equal(new TextDecoder().decode(await archiveReader().readEntry(stays.archivePath, stays.entryName)), `in project ${id}\n`, 'the version in alpha/.history changed');
+    const kept = assertArchived(inFolder, "the folder root's version");
+    assert.equal(new TextDecoder().decode(await archiveReader().readEntry(kept.archivePath, kept.entryName)), `in folder ${id}\n`, "the folder root's version was replaced");
   });
 });
 

@@ -3,7 +3,18 @@
 import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
-import type { HistoryChange, HistoryEligibility, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, SkipReason, StorageTarget } from '../../contracts';
+import type {
+  HistoryChange,
+  HistoryEligibility,
+  Log,
+  MoveReport,
+  PendingMove,
+  SaveOutcome,
+  SaveRequest,
+  SkipReason,
+  StorageTarget,
+  UnpackReport,
+} from '../../contracts';
 import {
   EXTERNAL_FOLDER,
   META_SUFFIX,
@@ -19,13 +30,15 @@ import {
 import { parseArchiveFileName } from '../archive/names';
 import { historyVerdict } from '../rules/historyRules';
 import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, type OpenWindow } from '../rules/versionWindow';
-import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, versionPathOfEntry } from './archivePaths';
+import { ArchiveIntake, batchesOf, INTAKE_CHUNK_SIZE, QUIET_MS, type IntakeKind, type PlainPair } from './archiveIntake';
+import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer } from './archiveMoves';
+import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
 import { eligibilityOfVerdict } from './eligibility';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
-import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot } from './historyMoves';
+import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
 import {
   externalRoot,
   externalSourceDir,
@@ -70,6 +83,7 @@ import { exceedsSizeLimit, newestFirst, sameBytes, selectPurge } from './rules';
 import { deleteIfFile } from './safeDelete';
 import { needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
+import { ArchiveUnpacker, emptyTally } from './unpack';
 import { foldFolder } from './volume';
 import { WriteQueue } from './writeQueue';
 
@@ -139,6 +153,30 @@ interface FileWindow {
   readonly serial: number;
 }
 
+/** The look the sweep has armed at one folder: its timer, when it is due, and the version files noted in the folder since. */
+interface SweepCheck {
+  readonly timer: unknown;
+  readonly due: number;
+  readonly versionPaths: Set<string>;
+}
+
+/** `items` in chunks of `INTAKE_CHUNK_SIZE`, each one queued task of an intake. */
+function chunksOf<T>(items: readonly T[]): T[][] {
+  return Array.from({ length: Math.ceil(items.length / INTAKE_CHUNK_SIZE) }, (_, n) => items.slice(n * INTAKE_CHUNK_SIZE, (n + 1) * INTAKE_CHUNK_SIZE));
+}
+
+/** Waits until `ready()` says so, looking again each time `waiters` are woken. */
+async function waitUntil(ready: () => boolean, waiters: (() => void)[]): Promise<void> {
+  while (!ready()) {
+    await new Promise<void>((resolve) => waiters.push(resolve));
+  }
+}
+
+/** Wakes every waiter in `waiters` and empties the list. */
+function wakeAll(waiters: (() => void)[]): void {
+  waiters.splice(0).forEach((wake) => wake());
+}
+
 /** The versions of one source file under some storage roots, plain and archived. */
 interface FileGroup {
   readonly sourcePath: string;
@@ -154,6 +192,26 @@ interface NameListing {
   readonly sidecars: ReadonlySet<string>;
   /** The archived ones among `versions`, by version path. */
   readonly archived: ReadonlyMap<string, ArchivedVersion>;
+}
+
+/** Whether a top-level entry of a storage root is an archive file or one the archive layer keeps beside it: the plain merge leaves it to the archive mover. */
+function isArchiveFile(name: string, type: ListedEntryType): boolean {
+  return type === 'file' && isArchiveRelatedName(name);
+}
+
+/** The archived versions a rename moves, as either the file's or the folder's: the rename reports the two kinds apart. */
+interface ArchivedSelection {
+  readonly kind: 'file' | 'folder';
+  readonly renamer: Renamer;
+}
+
+/**
+ * What makes two archived entries at two places of a root one entry: the name in its archive, the size and the CRC-32, and
+ * what its sidecar says (kind, note and source), so the same bytes with other labels stay two versions.
+ */
+function archivedKey(found: ArchivedVersion): string {
+  const { kind, note, source } = found.version;
+  return [found.entryName, found.entry.size, found.entry.crc32, kind, note ?? '', source ?? ''].join('\0');
 }
 
 /** The source path of a parsed version name when it names the file at `loc`, else undefined. */
@@ -191,12 +249,31 @@ export class HistoryCore {
   /** The monthly archives, when the host gave the core a port for them. */
   private readonly archiveStore: ArchiveStore | undefined;
   private readonly folderDeps: FolderDeps;
+  /** Moves archived history along with its files, when archives are on. */
+  private readonly mover: ArchiveMover | undefined;
+  /** The root a running relocate moves out of: the archive guard allows its archives while it runs. */
+  private relocating: readonly string[] = [];
   private readonly queue = new WriteQueue();
   /** The version window of each source file that has one open. A file that isn't here is idle. */
   private readonly windows = new Map<string, FileWindow>();
   private windowSerial = 0;
   /** Set by `dispose`: no window opens any more, and every plain request is written at once. */
   private disposed = false;
+  /** Moves plain pairs into archives (migration and sweep), when archives are on. */
+  private readonly intake: ArchiveIntake | undefined;
+  /** The sweep check armed for each folder with plain files that changed on disk, by folder. Cleared on `dispose`. */
+  private readonly sweepChecks = new Map<string, SweepCheck>();
+  /** The migrations asked for so far, one after the other: a second ask waits for the first instead of walking the same roots. */
+  private migration: Promise<void> = Promise.resolve();
+  /** How many migrations, sweeps, sweep checks and Unpacks run now, or wait for the one before them. See `whenIdle`. */
+  private activeWork = 0;
+  /** What `whenIdle` calls wait on: woken whenever work ends or a sweep check goes. */
+  private idleWaiters: (() => void)[] = [];
+  /** How many `flushHeld` calls are running: no migration batch starts meanwhile, so the drain waits for at most one batch. */
+  private flushing = 0;
+  /** How many intake passes (`intakeRoots`) are running, and who waits for one to end. A `flushHeld` waits for them, see there. */
+  private intakeRuns = 0;
+  private intakeEnded: (() => void)[] = [];
   private readonly warnedFolders = new Set<string>();
   /** Storage roots whose `project.json` a folder of history blocks, warned about once each. */
   private readonly warnedIdentities = new Set<string>();
@@ -242,6 +319,18 @@ export class HistoryCore {
       deps.archive === undefined
         ? undefined
         : new ArchiveStore({ config: deps.archive, fs: this.fs, rawFs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots() });
+    this.mover = this.archiveStore === undefined ? undefined : new ArchiveMover(this.archiveStore.moveKit(), this.folderDeps);
+    this.intake =
+      this.archiveStore === undefined
+        ? undefined
+        : new ArchiveIntake({
+            fs: this.fs,
+            path: this.path,
+            log: deps.log,
+            store: this.archiveStore,
+            now: () => this.now(),
+            stopped: () => this.disposed || this.flushing > 0,
+          });
     // A move that did not finish decides where the roots are: the settings may already name the place it was going to.
     this.journal = parseJournal(deps.moveJournal?.read(), this.path);
     this.currentTarget = this.journal?.previous ?? this.targetFromSettings();
@@ -393,7 +482,17 @@ export class HistoryCore {
 
   /** Writes every held request now and leaves every file idle. Resolves when the writes are done; a failed write is logged. */
   async flushHeld(): Promise<void> {
-    await this.runQueued(() => this.flushWindows());
+    // The drain must not wait behind a long migration: batches that haven't started yet don't, and the one running ends
+    // when it does (`dispose` follows and cuts its lock waits short).
+    this.flushing += 1;
+    try {
+      await this.runQueued(() => this.flushWindows());
+      // A pass that was running when the drain came in goes on to queue its next batch behind the flush: the guard stays up
+      // until it has seen it and ended, or the flush would be over and that batch would start.
+      await waitUntil(() => this.intakeRuns === 0, this.intakeEnded);
+    } finally {
+      this.flushing -= 1;
+    }
   }
 
   /** Whether a request is held until the end of its file's window. */
@@ -410,6 +509,9 @@ export class HistoryCore {
     this.disposed = true;
     // What is written from now on is within the shutdown budget: archive writes wait only briefly for a lock.
     this.archiveStore?.beginShutdown();
+    this.sweepChecks.forEach((check) => this.clearTimer(check.timer));
+    this.sweepChecks.clear();
+    this.wakeIdleWaiters();
     for (const [sourcePath, window] of [...this.windows]) {
       this.clearTimer(window.timer);
       if (window.state.held === undefined) {
@@ -503,6 +605,8 @@ export class HistoryCore {
   private async versionGroups(roots: readonly { root: string; sourceDirOf: (relativeDir: string) => string }[], withMeta: boolean): Promise<FileGroup[]> {
     const groups = new Map<string, FileGroup>();
     const store = this.archiveStore;
+    // The archived entries of the roots read so far: a root at two places holds an entry at both after a stopped move.
+    const seen = new Set<string>();
     for (const { root, sourceDirOf } of roots) {
       const rules = store === undefined ? undefined : await store.rulesOf(root);
       const groupOf = (sourcePath: string): FileGroup => {
@@ -514,9 +618,11 @@ export class HistoryCore {
       for (const [sourcePath, versions] of await walkVersions(this.folderDeps, root, sourceDirOf)) {
         groupOf(sourcePath).plain.push(...versions);
       }
-      for (const archived of store === undefined ? [] : await store.versionsIn(root, sourceDirOf, withMeta)) {
+      const here = store === undefined ? [] : await store.versionsIn(root, sourceDirOf, withMeta);
+      for (const archived of here.filter((found) => !seen.has(archivedKey(found)))) {
         groupOf(archived.version.sourcePath).archived.push(archived);
       }
+      here.forEach((found) => seen.add(archivedKey(found)));
     }
     return [...groups.values()];
   }
@@ -557,9 +663,11 @@ export class HistoryCore {
       await this.flushWindows((windowPath) => isInside(windowPath, oldPath, this.path) || isInside(windowPath, newPath, this.path));
       // What is at the new path says whether a file or a folder moved. With nothing there, try both.
       const type = (await this.fs.stat(newPath))?.type;
-      // History that is partly in archives can't be moved yet, and moving only the plain part would split it between two names.
-      if (await this.hasArchivedHistory(oldPath, type)) {
-        this.deps.log.warn(`Didn't move the history of ${oldPath}: part of it is in archives, which this version can't move yet. Every version stays where it was.`);
+      // History in archives that this window may not change can't move, and moving only the plain part would split it between two names.
+      if (await this.holdsUntrustedArchives(oldPath, newPath, type)) {
+        this.deps.log.warn(
+          `Didn't move the history of ${oldPath}: History Keeper doesn't change archives in a workspace you haven't trusted. Every version stays where it was.`,
+        );
         return;
       }
       let folderMoved = false;
@@ -567,6 +675,7 @@ export class HistoryCore {
       // While a root is split between two places, its history sits in each of them: every place moves to the same place
       // under the new name, so a rename never leaves part of the history under the old name.
       const seen = new Set<string>();
+      let failure: { readonly error: unknown } | undefined;
       for (const targets of this.targetsByPlace()) {
         const from = locate(oldPath, this.projects(), targets, this.path);
         const to = locate(newPath, this.projects(), targets, this.path);
@@ -575,74 +684,527 @@ export class HistoryCore {
           continue;
         }
         seen.add(key);
-        const folderHere = type !== 'file' && (await moveFolderVersions(this.folderDeps, from, to));
-        const fileHere = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.plainVersionsAt(from), from, to));
-        // A root that this move creates in a project without history yet must say whose it is, or Relocate Project can't
-        // find it after the project moves. Decided by this place's own mode: while a root is split (a paused move between
-        // folder and project mode), the mode of the place the root sits at now says nothing about this one.
-        if (
-          (folderHere || fileHere) &&
-          to.project !== undefined &&
-          targetOfRoot(targets, to.project).mode === 'folder' &&
-          (await this.fs.stat(to.storageRoot)) !== undefined
-        ) {
-          await this.ensureIdentity(to.storageRoot, to.project, false);
+        // What moved here so far: kept outside the `try`, so a failure part way still leaves what moved before it known.
+        const here = { folder: false, file: false };
+        try {
+          here.folder = type !== 'file' && (await moveFolderVersions(this.folderDeps, from, to));
+          here.file = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.plainVersionsAt(from), from, to));
+          // The plain versions moved first: they are the ones a rename can't lose, and the archived ones take their locks one by one.
+          await this.moveArchivedHistory(oldPath, newPath, type, from, to, here);
+        } catch (error) {
+          // A place that fails must not keep the others from moving: the history would sit under two names. The first
+          // failure is thrown once they are done.
+          failure ??= { error };
         }
-        folderMoved ||= folderHere;
-        fileMoved ||= fileHere;
+        try {
+          // A root that this move creates in a project without history yet must say whose it is, or Relocate Project can't
+          // find it after the project moves. Decided by this place's own mode: while a root is split (a paused move between
+          // folder and project mode), the mode of the place the root sits at now says nothing about this one.
+          if (
+            (here.folder || here.file) &&
+            to.project !== undefined &&
+            targetOfRoot(targets, to.project).mode === 'folder' &&
+            (await this.fs.stat(to.storageRoot)) !== undefined
+          ) {
+            await this.ensureIdentity(to.storageRoot, to.project, false);
+          }
+        } catch (error) {
+          failure ??= { error };
+        }
+        folderMoved ||= here.folder;
+        fileMoved ||= here.file;
       }
       if (folderMoved) {
         this.deps.notify({});
       } else if (fileMoved) {
         this.deps.notify({ sourcePaths: [oldPath, newPath] });
       }
+      if (failure !== undefined) {
+        throw failure.error;
+      }
+    });
+  }
+
+  // Plain versions into archives: the walks and batches are in `archiveIntake.ts`; this is the queueing around them.
+
+  /**
+   * Moves the plain versions of every storage root this window may write as archives into their months' archives, root
+   * by root, in batches that are each a task of the write queue, so saves run between them. Does nothing while
+   * `storage.archive` is `off`. An agent checkpoint that is not quiet yet is left to the sweep, which is timed for it here.
+   * Asked again while it runs, it starts after the run in progress.
+   */
+  migrate(): Promise<void> {
+    const previous = this.migration;
+    const run = this.tracked(async () => {
+      await previous;
+      await this.intakeRoots('all');
+    });
+    this.migration = run.catch(() => undefined);
+    return run;
+  }
+
+  /** See `HistoryStore.sweep`. */
+  sweep(): Promise<void> {
+    return this.tracked(() => this.intakeRoots('agent'));
+  }
+
+  /**
+   * Resolves once no migration (running or chained), sweep, sweep check (running or armed) or Unpack is left, and again
+   * for any that started meanwhile. For the integration tests: the activation and the setting changes start a migration in
+   * the background, which would otherwise race their setup and cleanup. After `dispose` no check stays armed, and the work
+   * that runs stops at its next step.
+   */
+  async whenIdle(): Promise<void> {
+    await waitUntil(() => this.activeWork === 0 && this.sweepChecks.size === 0, this.idleWaiters);
+  }
+
+  /** Runs `work` and counts it as running for `whenIdle`, from this call on. */
+  private async tracked<T>(work: () => Promise<T>): Promise<T> {
+    this.activeWork += 1;
+    try {
+      return await work();
+    } finally {
+      this.activeWork -= 1;
+      this.wakeIdleWaiters();
+    }
+  }
+
+  /** Tells the `whenIdle` calls that something ended: each looks again whether the core is idle now. */
+  private wakeIdleWaiters(): void {
+    wakeAll(this.idleWaiters);
+  }
+
+  /**
+   * Tells the sweep that a path in a storage root changed on disk. The folder gets one look `QUIET_MS` after its last
+   * change (events of one folder share that look): an agent checkpoint that has been quiet since is moved into its month's
+   * archive then, any other plain pair is left for the next migration. A path where no file is by then (a delete event, as
+   * for the files an intake claimed) is only a stat.
+   */
+  notePlainChange(changedPath: string): void {
+    if (this.archiveStore === undefined || this.disposed) {
+      return;
+    }
+    const split = this.splitStorage(changedPath);
+    // A path through an archive name is a source folder called so: the migration leaves those folders plain.
+    if (split === undefined || split.archive !== undefined || split.fileName.endsWith(TEMP_SUFFIX)) {
+      return;
+    }
+    const versionName = versionNameOfSidecar(split.fileName) ?? split.fileName;
+    if (parseVersionFileName(versionName) !== undefined && this.mayIntake(split.storageRoot)) {
+      this.armSweep(this.path.join(this.path.dirname(changedPath), versionName), QUIET_MS, true);
+    }
+  }
+
+  /**
+   * The archived version that the plain version file at `versionPath` became when an intake moved it: the entry of that
+   * name in the archives of that version's month, in the same storage root. Whether or not the plain file is still there.
+   */
+  async versionMovedFrom(versionPath: string): Promise<Version | undefined> {
+    this.beginOperation();
+    const plain = this.plainVersionAt(versionPath);
+    if (this.archiveStore === undefined || plain === undefined) {
+      return undefined;
+    }
+    return this.archiveStore.versionOfEntry(plain.storageRoot, plain.month, plain.entryName, plain.sourcePath);
+  }
+
+  /**
+   * What the plain version file at `versionPath` is in its storage root: the root, its source file, and where an intake puts
+   * it. Undefined when it isn't a version file, or sits under a folder named like an archive (a source folder's history,
+   * which stays plain).
+   */
+  private plainVersionAt(versionPath: string): { storageRoot: string; sourcePath: string; month: string; entryName: string } | undefined {
+    const split = this.splitStorage(versionPath);
+    const parsed = split === undefined ? undefined : parseVersionFileName(split.fileName);
+    if (split === undefined || parsed === undefined || split.archive !== undefined) {
+      return undefined;
+    }
+    return {
+      storageRoot: split.storageRoot,
+      sourcePath: this.path.join(split.sourceDir, parsed.name + parsed.ext),
+      month: monthOf(parsed.timestamp),
+      entryName: joinEntry(entryFolderOf(split.storageRoot, this.path.dirname(versionPath), this.path), split.fileName),
+    };
+  }
+
+  /**
+   * Whether an intake may write archives in `root` now: archives are on, the root may be written, the store isn't shutting
+   * down, and no `flushHeld` drain is waiting for the write queue.
+   */
+  private mayIntake(root: string): boolean {
+    return !this.disposed && this.flushing === 0 && this.archiveStore?.writable(root) === true && this.deps.settings().storageArchive === 'monthly';
+  }
+
+  /** One pass of `kind` over every root of this window, a root at a time. A root that fails is logged and the others go on. */
+  private async intakeRoots(kind: IntakeKind): Promise<void> {
+    this.intakeRuns += 1;
+    try {
+      for (const root of this.archiveRoots()) {
+        if (!this.mayIntake(root)) {
+          continue;
+        }
+        try {
+          await this.intakeRoot(root, kind);
+        } catch (error) {
+          this.deps.log.warn(`Couldn't move plain versions in ${root} into archives: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } finally {
+      this.intakeRuns -= 1;
+      wakeAll(this.intakeEnded);
+    }
+  }
+
+  /**
+   * Runs `task` as one task of the write queue, unless the store shut down, archives went off or the root may not be
+   * written by the time it is its turn: then it doesn't run and the answer is undefined.
+   */
+  private async runIntakeTask<T>(root: string, task: () => Promise<T>): Promise<{ readonly value: T } | undefined> {
+    return this.runQueued(async () => (this.mayIntake(root) ? { value: await task() } : undefined));
+  }
+
+  /**
+   * Takes the pairs of one root: the walk first (it only reads, so it isn't queued), then the leftovers, the batches and the
+   * pruning, each chunk one task of the write queue. Stops at the first task that doesn't run (the store shut down), and
+   * says what moved up to there.
+   */
+  private async intakeRoot(root: string, kind: IntakeKind): Promise<void> {
+    const intake = this.intake;
+    if (intake === undefined) {
+      return;
+    }
+    this.beginOperation();
+    const plan = await intake.collect(root, kind);
+    for (const { versionPath, waitMs } of plan.waiting) {
+      this.armSweep(versionPath, waitMs, false);
+    }
+    const leftoversDone = await this.runChunks(root, plan.leftovers, (chunk) => intake.removeLeftovers(root, chunk));
+    // The versions have other paths now: what shows them reads them again.
+    const done = leftoversDone ? await this.runBatches(root, plan.batches, () => this.deps.notify({})) : { moved: 0, stayed: 0, complete: false };
+    if (done.complete) {
+      await this.pruneFolders(root, plan.folders);
+    }
+    this.logIntake(root, kind, done.moved, done.stayed);
+  }
+
+  /** Runs `batches` of `root`, each one task of the write queue. `onMoved` gets the version paths each batch moved. */
+  private async runBatches(
+    root: string,
+    batches: readonly (readonly PlainPair[])[],
+    onMoved: (moved: readonly string[]) => void,
+  ): Promise<{ moved: number; stayed: number; complete: boolean }> {
+    const intake = this.intake;
+    let moved = 0;
+    let stayed = 0;
+    for (const batch of batches) {
+      const ran = intake === undefined ? undefined : await this.runIntakeTask(root, () => intake.runBatch(root, batch));
+      if (ran === undefined) {
+        return { moved, stayed, complete: false };
+      }
+      moved += ran.value.moved.length;
+      stayed += ran.value.stayed;
+      if (ran.value.moved.length > 0) {
+        onMoved(ran.value.moved);
+      }
+    }
+    return { moved, stayed, complete: true };
+  }
+
+  /** Deletes the empty ones of `folders` (and the parents they empty) in `root`, a chunk of folders per queued task, deepest first. */
+  private async pruneFolders(root: string, folders: readonly string[]): Promise<void> {
+    const intake = this.intake;
+    if (intake !== undefined) {
+      await this.runChunks(root, [...folders].sort((a, b) => b.length - a.length), (chunk) => intake.prune(root, chunk));
+    }
+  }
+
+  /** Runs `step` over `items` of `root`, a chunk per queued intake task. False when a task didn't run (the intake stopped): the rest is left. */
+  private async runChunks<T>(root: string, items: readonly T[], step: (chunk: readonly T[]) => Promise<void>): Promise<boolean> {
+    for (const chunk of chunksOf(items)) {
+      if ((await this.runIntakeTask(root, () => step(chunk))) === undefined) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Sums up a pass over `root`: a migration in the info log, a sweep (which runs often) in the debug log. */
+  private logIntake(root: string, kind: IntakeKind, moved: number, stayed: number): void {
+    if (moved > 0) {
+      const text = `Moved ${moved} plain versions in ${root} into archives.`;
+      if (kind === 'all') {
+        this.deps.log.info(text);
+      } else {
+        this.deps.log.debug(text);
+      }
+    }
+    if (stayed > 0 && kind === 'all') {
+      this.deps.log.info(`${stayed} plain versions in ${root} stayed plain.`);
+    }
+  }
+
+  /**
+   * Has the folder of `versionPath` looked at for the sweep in `delay` ms. The pairs of a folder share one look: with
+   * `restart` (a change in the folder) the look is `delay` from now whatever was armed; without it (a pair that is not quiet
+   * yet) an earlier look stays. None after `dispose`.
+   */
+  private armSweep(versionPath: string, delay: number, restart: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    const dir = this.path.dirname(versionPath);
+    const earlier = this.sweepChecks.get(dir);
+    const due = this.now() + delay;
+    if (earlier !== undefined && !restart && earlier.due <= due) {
+      earlier.versionPaths.add(versionPath);
+      return;
+    }
+    if (earlier !== undefined) {
+      this.clearTimer(earlier.timer);
+    }
+    const versionPaths = earlier?.versionPaths ?? new Set<string>();
+    versionPaths.add(versionPath);
+    const fire = (): void => this.runSweepCheck(dir);
+    this.sweepChecks.set(dir, { timer: this.deps.setTimer === undefined ? setTimeout(fire, delay) : this.deps.setTimer(delay, fire), due, versionPaths });
+  }
+
+  /** The timer of a sweep check ran: the look at its folder starts, counted as running before the check leaves `sweepChecks`. */
+  private runSweepCheck(dir: string): void {
+    const check = this.sweepChecks.get(dir);
+    if (check === undefined) {
+      return;
+    }
+    this.sweepChecks.delete(dir);
+    this.tracked(() => this.sweepFolder(dir, [...check.versionPaths])).catch((error: unknown) => {
+      this.deps.log.warn(`Couldn't move ${dir} into archives: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
 
   /**
-   * Whether an archive, in any place the roots of `oldPath` sit in, holds a version of the file at `oldPath` or of a file
-   * under the folder at `oldPath`. `type` is what is at the new path: a file or a folder moved, or undefined, when both
-   * are looked for.
+   * The sweep of the pairs noted in one folder. The look is not a task of the write queue, so a burst of events never holds
+   * up a save: a stat of each noted file (a delete event leaves nothing to look at), one listing of the folder, and only the
+   * agent pairs that are quiet queue a batch. A pair that is not quiet yet is timed again.
    */
-  private async hasArchivedHistory(oldPath: string, type: EntryType | undefined): Promise<boolean> {
+  private async sweepFolder(dir: string, versionPaths: readonly string[]): Promise<void> {
+    const intake = this.intake;
+    const [first] = versionPaths;
+    const root = first === undefined ? undefined : this.plainVersionAt(first)?.storageRoot;
+    if (intake === undefined || root === undefined || !this.mayIntake(root)) {
+      return;
+    }
+    this.beginOperation();
+    const present: string[] = [];
+    for (const versionPath of versionPaths) {
+      if ((await this.fs.stat(versionPath))?.type === 'file') {
+        present.push(versionPath);
+      } else {
+        intake.forgetGone(versionPath);
+      }
+    }
+    if (present.length === 0 || !this.mayIntake(root)) {
+      return;
+    }
+    const { take, waiting } = await intake.checkFolder(root, dir, present);
+    for (const { versionPath, waitMs } of waiting) {
+      this.armSweep(versionPath, waitMs, false);
+    }
+    const done = await this.runBatches(root, batchesOf(take), (moved) => {
+      this.deps.notify({ sourcePaths: [...new Set(moved.flatMap((versionPath) => this.plainVersionAt(versionPath)?.sourcePath ?? []))] });
+    });
+    if (done.complete && take.length > 0) {
+      await this.pruneFolders(root, [dir]);
+    }
+  }
+
+  /** See `HistoryStore.holdsArchives`. */
+  async holdsArchives(): Promise<boolean> {
     const store = this.archiveStore;
     if (store === undefined) {
+      return false;
+    }
+    // Read only, and an untrusted root counts: its archives are shown, so they are worth a question.
+    return this.runQueued(async () => {
+      for (const root of this.archiveRoots()) {
+        if ((await store.archivesIn(root)).length > 0) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  /** See `HistoryStore.unpackArchives`. */
+  unpack(): Promise<UnpackReport> {
+    return this.tracked(() => this.unpackAll());
+  }
+
+  /** The Unpack itself, counted as running by `unpack` for `whenIdle`. */
+  private async unpackAll(): Promise<UnpackReport> {
+    if (this.archiveStore === undefined) {
+      return { extracted: 0, left: [] };
+    }
+    const unpacker = new ArchiveUnpacker(this.archiveStore.moveKit(), this.folderDeps, () => this.disposed);
+    const tally = emptyTally();
+    // An archive is one task of the queue, so saves interleave with a long unpack. Dispose ends all three loops.
+    for (const root of this.archiveRoots()) {
+      if (this.disposed) {
+        break;
+      }
+      const archives = await this.runQueued(() => unpacker.archivesIn(root));
+      if (archives.length > 0 && !unpacker.mayChange(root)) {
+        unpacker.warnUntrusted(root);
+        continue;
+      }
+      for (const archivePath of archives) {
+        if (this.disposed) {
+          break;
+        }
+        await this.runQueued(() => unpacker.unpackArchive(root, archivePath, tally));
+      }
+    }
+    if (tally.extracted > 0) {
+      this.deps.notify({});
+    }
+    return { extracted: tally.extracted, left: tally.left };
+  }
+
+  /** The storage roots in use, each once, whose archives Unpack and the `off` question look at. */
+  private archiveRoots(): Set<string> {
+    return new Set(this.rootsWithSources().map((entry) => entry.root));
+  }
+
+  /**
+   * The archived versions of the file or folder at `oldPath` as one place of its root holds them, as renamers for a move to
+   * `newPath`. `type` is what is at the new path: a file or a folder moved, or undefined, when both are looked for.
+   */
+  private async archivedSelections(
+    oldPath: string,
+    newPath: string,
+    type: EntryType | undefined,
+    from: FileLocation,
+    to: FileLocation,
+    store: ArchiveStore,
+  ): Promise<ArchivedSelection[]> {
+    const rules = await store.rulesOf(from.storageRoot);
+    const selections: ArchivedSelection[] = [];
+    if (type !== 'directory') {
+      const source: EntryFile = { folder: entryFolderOf(from.storageRoot, from.versionDir, this.path), name: from.name, ext: from.ext };
+      const target: EntryFile = { folder: entryFolderOf(to.storageRoot, to.versionDir, this.path), name: to.name, ext: to.ext };
+      selections.push({ kind: 'file', renamer: fileRenamer(source, target, rules) });
+    }
+    if (type !== 'file') {
+      const source = entryFolderOf(from.storageRoot, this.path.join(from.versionDir, this.path.basename(oldPath)), this.path);
+      const target = entryFolderOf(to.storageRoot, this.path.join(to.versionDir, this.path.basename(newPath)), this.path);
+      selections.push({ kind: 'folder', renamer: folderRenamer(source, target, rules) });
+    }
+    return selections;
+  }
+
+  /**
+   * Whether an archive of a root this window may not change (an untrusted workspace's `.history`), in any place the roots of
+   * `oldPath` sit in, holds history of the file or folder at `oldPath`. The rename then moves nothing, so the history is
+   * never split between two names.
+   */
+  private async holdsUntrustedArchives(oldPath: string, newPath: string, type: EntryType | undefined): Promise<boolean> {
+    const { archiveStore: store, mover } = this;
+    if (store === undefined || mover === undefined) {
       return false;
     }
     const seen = new Set<string>();
     for (const targets of this.targetsByPlace()) {
       const from = locate(oldPath, this.projects(), targets, this.path);
-      if (seen.has(from.versionDir)) {
+      const to = locate(newPath, this.projects(), targets, this.path);
+      if (seen.has(from.versionDir) || mover.mayChange(from.storageRoot)) {
         continue;
       }
       seen.add(from.versionDir);
-      const folder = entryFolderOf(from.storageRoot, this.path.join(from.versionDir, this.path.basename(oldPath)), this.path);
-      if ((type !== 'directory' && (await store.versionsOf(from, false)).length > 0) || (type !== 'file' && (await store.holdsVersionsUnder(from.storageRoot, folder)))) {
-        return true;
+      for (const { renamer } of await this.archivedSelections(oldPath, newPath, type, from, to, store)) {
+        if (await mover.holds(from.storageRoot, renamer)) {
+          return true;
+        }
       }
     }
     return false;
   }
 
   /**
-   * Refuses a move of the roots in `roots` when one of them holds an archive file: this version can't move archives, and
-   * moving the rest would split the history. Logs each such root and throws for the first, before anything has changed.
+   * Moves the archived versions of the file or folder at `oldPath` that one place of its root holds: renamed in their
+   * archives when the new path is in the same storage root, else into the other root's archives, or into plain files where
+   * that root takes no archives (`storage.archive` off, or a root this window may not write). Records which kinds moved in
+   * `moved` as it goes, so a failure part way still says what moved before it.
    */
-  private async refuseRootsWithArchives(roots: readonly string[]): Promise<void> {
-    const store = this.archiveStore;
-    if (store === undefined) {
+  private async moveArchivedHistory(
+    oldPath: string,
+    newPath: string,
+    type: EntryType | undefined,
+    from: FileLocation,
+    to: FileLocation,
+    moved: { folder: boolean; file: boolean },
+  ): Promise<void> {
+    const { archiveStore: store, mover } = this;
+    if (store === undefined || mover === undefined) {
       return;
     }
+    const takesArchives = this.deps.settings().storageArchive === 'monthly' && mover.mayChange(to.storageRoot);
+    for (const { kind, renamer } of await this.archivedSelections(oldPath, newPath, type, from, to, store)) {
+      const count =
+        from.storageRoot === to.storageRoot
+          ? await mover.renameWithin(from.storageRoot, renamer)
+          : await mover.moveAcross(from.storageRoot, to.storageRoot, renamer, takesArchives);
+      moved[kind] ||= count > 0;
+    }
+  }
+
+  /**
+   * `moveStorageRoot`, then the archive files of the old root: the plain merge leaves them (and the files the archive layer
+   * keeps beside them) alone, and the archive mover moves each under its own lock. A root that holds archive files is never
+   * renamed as a whole: its archives would change folders without their locks, and another window's lock file with them.
+   */
+  private async moveRoot(move: RootMove): Promise<boolean> {
+    const { mover } = this;
+    if (mover === undefined) {
+      return moveStorageRoot(this.folderDeps, move);
+    }
+    const holdsArchiveFiles = (await this.fs.readDirectory(move.from)).some(([name, type]) => isArchiveFile(name, type));
+    const moved = await moveStorageRoot(this.folderDeps, { ...move, ctx: { ...move.ctx, skipTop: isArchiveFile, entryByEntry: holdsArchiveFiles } });
+    await mover.moveArchiveFiles(move.from, move.to, move.ctx.left);
+    return moved;
+  }
+
+  /**
+   * Refuses a move of roots when one of them holds archives that this window may not change (an untrusted workspace): moving
+   * only the plain part would split the history between two places. Logs each such root and throws for the first, before
+   * anything has changed. `moves` are the roots that would move, from where to where.
+   */
+  private async refuseUnwritableArchives(moves: readonly { from: string; to: string }[]): Promise<void> {
+    const { mover } = this;
+    if (mover === undefined) {
+      return;
+    }
+    // Listed through the raw port: the destination is part of what the guard allows only once the move is recorded.
+    const holdsArchives = async (root: string): Promise<boolean> =>
+      (await this.deps.fs.readDirectory(root)).some(([name, type]) => type === 'file' && parseArchiveFileName(name) !== undefined);
+    // A root that may not be written is refused when it holds archives, and a destination too when a source that holds
+    // archives moves into it: the archives would stay behind while the move is marked done.
+    const roots = new Set<string>();
+    for (const { from, to } of moves) {
+      if (await holdsArchives(from)) {
+        roots.add(from);
+        roots.add(to);
+      } else if (await holdsArchives(to)) {
+        roots.add(to);
+      }
+    }
     const refused: string[] = [];
-    for (const root of new Set(roots)) {
-      if ((await store.archivesIn(root)).length > 0) {
+    for (const root of roots) {
+      if (!mover.mayChange(root)) {
         refused.push(root);
-        this.deps.log.warn(`Didn't move the history in ${root}: it holds archives, which this version can't move yet. Every version stays where it was.`);
+        this.deps.log.warn(`Didn't move the history in ${root}: History Keeper doesn't change archives in a workspace you haven't trusted. Every version stays where it was.`);
       }
     }
     const [first] = refused;
     if (first !== undefined) {
-      throw new Error(`Didn't move the history in ${first}: it holds archives, which this version can't move yet. Every version stays where it was.`);
+      throw new Error(`Didn't move the history in ${first}: History Keeper doesn't change archives in a workspace you haven't trusted. Every version stays where it was.`);
     }
   }
 
@@ -701,8 +1263,10 @@ export class HistoryCore {
     // Where each root holds history now, where it sits first: a pending move may have put roots at `next`, and a root
     // that it began to move holds history at `next` too. All of it moves to `destination`, the place where it sits first.
     const sources = new Map(plan.map(({ id, project }) => [id, this.placesOf(project)]));
-    await this.refuseRootsWithArchives(
-      plan.flatMap(({ id, project }) => (sources.get(id) ?? []).map((place) => this.rootPath(project, place)).filter((from) => from !== this.rootPath(project, destination))),
+    await this.refuseUnwritableArchives(
+      plan.flatMap(({ id, project }) =>
+        (sources.get(id) ?? []).map((place) => ({ from: this.rootPath(project, place), to: this.rootPath(project, destination) })).filter(({ from, to }) => from !== to),
+      ),
     );
     // What the new journal says about them: where each root sits (`elsewhere`), what is left to read at the other places
     // (`leftover`), and the roots that already hold history at `destination` (`started`: a stopped move of the same
@@ -746,7 +1310,7 @@ export class HistoryCore {
           journal = markStarted(journal, id);
           await this.recordJournal(journal);
         }
-        const moved = await moveStorageRoot(this.folderDeps, { from, to, hasIdentity, dropIdentity: destination.mode === 'project', ctx });
+        const moved = await this.moveRoot({ from, to, hasIdentity, dropIdentity: destination.mode === 'project', ctx });
         if (moved && project !== undefined && destination.mode === 'folder') {
           await this.ensureIdentity(to, project, false);
         }
@@ -881,17 +1445,36 @@ export class HistoryCore {
       }
       const newRoot = this.currentRoot(project);
       const left: string[] = [];
+      let failure: { readonly error: unknown } | undefined;
       if (oldRoot !== newRoot) {
-        await this.refuseRootsWithArchives([oldRoot]);
-        // The old `project.json` is not history: it is never merged, and the new root's names the project.
-        const moved = await moveStorageRoot(this.folderDeps, { from: oldRoot, to: newRoot, hasIdentity: true, dropIdentity: false, ctx: { left } });
-        if (moved) {
-          await this.ensureIdentity(newRoot, project, true);
-          // Only once everything else moved: a root that keeps its `project.json` is still listed, for a retry.
-          await removeEmptiedRoot(this.folderDeps, oldRoot);
+        await this.refuseUnwritableArchives([{ from: oldRoot, to: newRoot }]);
+        this.relocating = [oldRoot];
+        try {
+          // The old `project.json` is not history: it is never merged, and the new root's names the project.
+          let moved = false;
+          try {
+            moved = await this.moveRoot({ from: oldRoot, to: newRoot, hasIdentity: true, dropIdentity: false, ctx: { left } });
+          } catch (error) {
+            // A move that stopped (an archive another window holds locked) still moved what came before it.
+            failure = { error };
+          }
+          if (moved || (failure !== undefined && (await this.fs.stat(newRoot)) !== undefined)) {
+            await this.ensureIdentity(newRoot, project, true);
+          }
+          if (moved) {
+            // Only once everything else moved: a root that keeps its `project.json` is still listed, for a retry.
+            await removeEmptiedRoot(this.folderDeps, oldRoot);
+          }
+        } finally {
+          this.relocating = [];
+          this.deps.notify({});
         }
+      } else {
+        this.deps.notify({});
       }
-      this.deps.notify({});
+      if (failure !== undefined) {
+        throw failure.error;
+      }
       return { left };
     });
   }
@@ -995,11 +1578,12 @@ export class HistoryCore {
    * The roots the boundary guard holds paths to: the storage roots in use, each where it sits now, the `.history` folder
    * of every open project in either mode, and the storage folder, which holds the roots of closed projects that a
    * relocate touches. A pending move adds the folders it moves between and each root's place in them, so the destination
-   * of a move is allowed, a root that is a link included.
+   * of a move is allowed, a root that is a link included. The root a relocate is moving is one too while it runs: its
+   * archives sit directly in it, which is where the archive guard looks.
    */
   private authorizedRoots(): readonly string[] {
     const historyFolders = this.projects().map((project) => this.path.join(project.root, PROJECT_HISTORY_FOLDER));
-    return [...new Set([...this.storageRoots(), ...historyFolders, this.currentTarget.folder, ...this.journalFolders(), ...this.journalRoots()])];
+    return [...new Set([...this.storageRoots(), ...historyFolders, this.currentTarget.folder, ...this.journalFolders(), ...this.journalRoots(), ...this.relocating])];
   }
 
   /**
@@ -1460,10 +2044,30 @@ export class HistoryCore {
 
   /**
    * The versions of the file at `loc`, newest first. For a root that holds history at more than one place (see
-   * `extraPlaces`), the versions at every place, merged: the same name in two places is listed twice, because both are
-   * real versions.
+   * `extraPlaces`), the versions at every place, merged: the same plain name in two places is listed twice, because both
+   * are real versions. An archived entry that an earlier place holds as well (same name, size, CRC-32 and labels) is listed
+   * once, as the earlier place's: a move that stopped after it published an archive and before it removed the source leaves
+   * it at both.
    */
   private async versionsOf(loc: FileLocation): Promise<Version[]> {
+    const locations = this.placesOfFile(loc);
+    if (locations.length === 1) {
+      return this.versionsAt(loc);
+    }
+    const found: Version[] = [];
+    const seen = new Set<string>();
+    for (const place of locations) {
+      const archived = this.archiveStore === undefined ? [] : await this.archiveStore.versionsOf(place, true);
+      const twins = new Set(archived.filter((entry) => seen.has(archivedKey(entry))).map((entry) => entry.version.versionPath));
+      archived.forEach((entry) => seen.add(archivedKey(entry)));
+      const shown = await this.shownVersions(await this.plainVersionsAt(place), archived);
+      found.push(...shown.filter((version) => !twins.has(version.versionPath)));
+    }
+    return newestFirst(found);
+  }
+
+  /** The locations of the file at `loc` in every place its root holds history now: `loc` first, each folder once. */
+  private placesOfFile(loc: FileLocation): FileLocation[] {
     const dirs = new Set([loc.versionDir]);
     const locations = [loc];
     for (const targets of this.targetsByPlace().slice(1)) {
@@ -1473,14 +2077,28 @@ export class HistoryCore {
         locations.push(other);
       }
     }
-    if (locations.length === 1) {
-      return this.versionsAt(loc);
+    return locations;
+  }
+
+  /**
+   * The archived entries at the other places of a started move that are the same version as one of `versions` (archived
+   * ones, by their paths): what deleting a version must remove too, or the twin shows again as the version's own row.
+   */
+  private async twinsAtOtherPlaces(store: ArchiveStore, versions: readonly Version[]): Promise<ArchivedVersion[]> {
+    const twins: ArchivedVersion[] = [];
+    for (const sourcePath of new Set(versions.map((version) => version.sourcePath))) {
+      const all: ArchivedVersion[] = [];
+      for (const place of this.placesOfFile(this.locate(sourcePath))) {
+        all.push(...(await store.versionsOf(place, true)));
+      }
+      for (const version of versions.filter((candidate) => candidate.sourcePath === sourcePath)) {
+        const shown = all.find((found) => found.version.versionPath === version.versionPath);
+        if (shown !== undefined) {
+          twins.push(...all.filter((found) => found.version.versionPath !== version.versionPath && archivedKey(found) === archivedKey(shown)));
+        }
+      }
     }
-    const found: Version[] = [];
-    for (const place of locations) {
-      found.push(...(await this.versionsAt(place)));
-    }
-    return newestFirst(found);
+    return twins;
   }
 
   /** The versions of the file at `loc`, plain and archived, newest first. */
@@ -1591,6 +2209,8 @@ export class HistoryCore {
     const dirs = new Set<string>();
     const store = this.archiveStore;
     const archived = new Map<string, Set<string>>();
+    /** The archived versions that go, for the entries of the same version at the other places of a started move. */
+    const archivedGoing: Version[] = [];
     /** The plain copies to delete with the entries of each archive, once the entries are gone. */
     const twins = new Map<string, string[]>();
     const listedTypes = new Map<string, Promise<ListedEntryType | undefined>>();
@@ -1618,6 +2238,7 @@ export class HistoryCore {
         continue;
       }
       archived.set(archive.archivePath, (archived.get(archive.archivePath) ?? new Set<string>()).add(archive.entryName));
+      archivedGoing.push(version);
       // The row of an archived version stands for a plain copy of the same bytes, which must go with it. Looked for
       // before the entry is gone, since its bytes are what the copy is compared with.
       const twin = await store.plainTwinOf(archive.archivePath, archive.entryName);
@@ -1628,11 +2249,25 @@ export class HistoryCore {
     if (skipped > 0) {
       this.deps.log.warn(`Skipped ${skipped} version(s) that are not versions of their file in a storage folder.`);
     }
+    // The same version at another place of a started move (an archive published there that the source still holds) goes
+    // too, or it would show again as the version's own row. It is not a version of its own: it adds nothing to the count.
+    // Only while it still holds what was listed: the check is made under the archive's lock.
+    const twinEntries = new Map<string, Map<string, { size: number; crc32: number }>>();
+    if (store !== undefined && archivedGoing.length > 0 && this.targetsByPlace().length > 1) {
+      for (const found of await this.twinsAtOtherPlaces(store, archivedGoing)) {
+        if (archived.get(found.archivePath)?.has(found.entryName) !== true) {
+          const names = twinEntries.get(found.archivePath) ?? new Map<string, { size: number; crc32: number }>();
+          twinEntries.set(found.archivePath, names.set(found.entryName, { size: found.entry.size, crc32: found.entry.crc32 }));
+        }
+      }
+    }
     // Only an archived version fills `archived`: without a store it is empty.
     if (store !== undefined) {
-      for (const [archivePath, entryNames] of archived) {
-        const result = await store.removeEntries(archivePath, [...entryNames], mode);
-        removed += result.removed;
+      for (const archivePath of new Set([...archived.keys(), ...twinEntries.keys()])) {
+        const listed = archived.get(archivePath) ?? new Set<string>();
+        const twinNames = twinEntries.get(archivePath);
+        const result = await store.removeEntries(archivePath, [...listed, ...(twinNames?.keys() ?? [])], mode, twinNames);
+        removed += Math.min(result.removed, listed.size);
         if (result.compact) {
           this.queueCompaction(store, archivePath);
         }

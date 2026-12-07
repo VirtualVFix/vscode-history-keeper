@@ -9,6 +9,7 @@ import { COMMANDS, TREE_ITEM_CONTEXT } from '../../../src/constants';
 import { META_SUFFIX, PROJECT_HISTORY_FOLDER } from '../../../src/model';
 import { Cleanup, closeAllEditors, editAndSave, sleep } from '../hooks/helpers';
 import { wholeSecond } from '../storage/helpers';
+import { archivedPathOf } from '../storage/intakeHelpers';
 import { descriptionText, fileRows, runFilter, showFile, tooltipText, versionRows, type TreeEnv, type VersionRow } from '../tree/helpers';
 import { cleanupE2e, freshFile, setUpE2e } from './helpers';
 import { classicName, localTimestamp, untilStoreWatches, writeByRename, writeClassicVersion, writeUntilSeen } from './steps';
@@ -74,7 +75,10 @@ describe('e2e: agent scenarios', function () {
       await showFile(env.tree, source);
       await untilStoreWatches(env.store, join(env.alpha.root, PROJECT_HISTORY_FOLDER));
       const versionPath = join(historySrc(env), classicName(source, localTimestamp(wholeSecond())));
-      const isCheckpointRow = (row: VersionRow): boolean => row.node.version.versionPath === versionPath && row.node.version.kind === 'checkpoint';
+      // Once both files are quiet for 2 s the sweep moves the checkpoint into the month's archive, so the row shows it at
+      // its plain path or at its path in the archive.
+      const shownAt = [versionPath, archivedPathOf(join(env.alpha.root, PROJECT_HISTORY_FOLDER), versionPath)];
+      const isCheckpointRow = (row: VersionRow): boolean => shownAt.includes(row.node.version.versionPath) && row.node.version.kind === 'checkpoint';
 
       // The sidecar first, then the version, each by temp name and rename, so the version never shows without its kind.
       await writeUntilSeen(
@@ -87,7 +91,7 @@ describe('e2e: agent scenarios', function () {
       );
 
       const rows = await env.tree.rows();
-      const row = versionRows(rows).find((candidate) => candidate.node.version.versionPath === versionPath);
+      const row = versionRows(rows).find(isCheckpointRow);
       assert.ok(row);
       assert.equal(row.node.version.note, note);
       assert.equal(row.node.version.source, 'agent');

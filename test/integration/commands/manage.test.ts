@@ -5,12 +5,15 @@ import * as nodePath from 'node:path';
 import { commands, Uri, window, workspace, type NotebookDocument } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
 import type { HistoryChange, HistoryStore } from '../../../src/contracts';
+import { archiveFileName } from '../../../src/core/archive/names';
 import { externalRelativeDir, folderRootName } from '../../../src/core/storage/layout';
 import type { HooksTestHooks } from '../../../src/hooks';
 import { EXTERNAL_FOLDER, META_SUFFIX, PROJECT_FILE, type Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
 import { Cleanup, closeAllEditors, folderRoot, hooksFixture, outsidePath, projectPath, recordMessages, versionText, type UiCall } from '../hooks/helpers';
 import { fixtureText } from '../hooks/scenario';
+import { archivedAt, archiveReader } from '../storage/archiveHelpers';
+import { writeArchive } from '../storage/intakeHelpers';
 import {
   addVersions,
   commandFile,
@@ -925,6 +928,91 @@ describe('manage commands', () => {
           ...scene.orphanFiles,
         });
         assert.equal(projectFileOf(scene.betaRoot).root, folderRoot('beta'));
+      });
+    });
+
+    describe('with history in month archives', () => {
+      /** What an archived relocate scene seeded. */
+      interface ArchivedScene {
+        readonly scene: RelocateScene;
+        /** gamma's archive in its old root, and beta's archive of the same month when there is a clash. */
+        readonly oldArchive: string;
+        readonly betaArchive: string;
+        /** The entry of gamma's newer version of `src/app.ts`, which clashes with beta's in the clash scene. */
+        readonly clashEntry: string;
+      }
+
+      /**
+       * The scene of `relocateScene` with no plain orphan files: gamma's old root holds its `project.json` and one month
+       * archive, written straight with the archive layer, with `src/app.ts` (an older checkpoint with a note and its
+       * sidecar entry, and a newer save) and a `README.md` version. With `clash`, beta's root holds an archive of the
+       * same month with a version of `src/app.ts` under the newer one's name and other bytes.
+       */
+      async function archivedScene(clash: boolean): Promise<ArchivedScene> {
+        const scene = await sceneInTempFolder({ orphan: false, strangers: false });
+        // Whole seconds of one month: the archive of a month holds only versions of that month.
+        const month = new Date();
+        const older = new Date(month.getFullYear(), month.getMonth(), 1, 9, 0, 0).getTime();
+        const newer = new Date(month.getFullYear(), month.getMonth(), 1, 10, 0, 0).getTime();
+        const monthName = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
+        const olderApp = `src/${versionFileName(CLASH_NAME, '.ts', older)}`;
+        const clashEntry = `src/${versionFileName(CLASH_NAME, '.ts', newer)}`;
+        writeFiles(scene.oldRoot, { [PROJECT_FILE]: projectFileText('gamma', scene.movedRoot) });
+        const oldArchive = nodePath.join(scene.oldRoot, archiveFileName(monthName));
+        await writeArchive(oldArchive, {
+          [olderApp]: 'gamma app, first\n',
+          [`${olderApp}${META_SUFFIX}`]: sidecarText('checkpoint', 'Before the move'),
+          [clashEntry]: 'gamma app, second\n',
+          [versionFileName('README', '.md', older)]: 'gamma readme\n',
+        });
+        const betaArchive = nodePath.join(scene.betaRoot, archiveFileName(monthName));
+        if (clash) {
+          await writeArchive(betaArchive, { [clashEntry]: 'beta app, different bytes\n' });
+        }
+        return { scene, oldArchive, betaArchive, clashEntry };
+      }
+
+      it("lists the moved project's archived versions, with their kinds, notes and bytes, as history of the picked project's files", async () => {
+        const { scene } = await archivedScene(false);
+        pickMovedThenBeta(scene);
+
+        await runRelocate();
+
+        const versions = await store.listVersions(projectPath('beta', 'src', `${CLASH_NAME}.ts`));
+        const listed: { text: string; kind: string; note: string | undefined }[] = [];
+        for (const version of versions) {
+          listed.push({ text: await versionText(store, version), kind: version.kind, note: version.note });
+        }
+        assert.deepEqual(listed, [
+          { text: 'gamma app, second\n', kind: 'save', note: undefined },
+          { text: 'gamma app, first\n', kind: 'checkpoint', note: 'Before the move' },
+        ]);
+        for (const version of versions) {
+          const archived = archivedAt(version.versionPath);
+          assert.ok(archived, `${version.versionPath} is not in a month's archive`);
+          assert.equal(nodePath.dirname(archived.archivePath), scene.betaRoot, `${version.versionPath} is not in beta's storage root`);
+        }
+      });
+
+      it('removes the old storage root once its archive moved', async () => {
+        const { scene } = await archivedScene(false);
+        pickMovedThenBeta(scene);
+
+        await runRelocate();
+
+        assert.ok(!fs.existsSync(scene.oldRoot), `${scene.oldRoot} is still there: ${JSON.stringify(Object.keys(readFiles(scene.oldRoot)))}`);
+      });
+
+      it("HK-13: keeps the old root's project.json and the clashing version in its archive while that version stays there", async () => {
+        const { scene, oldArchive, betaArchive, clashEntry } = await archivedScene(true);
+        pickMovedThenBeta(scene);
+
+        await runRelocate();
+
+        assert.equal(projectFileOf(scene.oldRoot).root, scene.movedRoot, "the old root's project.json is gone or names another root");
+        const reader = archiveReader();
+        assert.equal(new TextDecoder().decode(await reader.readEntry(oldArchive, clashEntry)), 'gamma app, second\n', "gamma's clashing version left the old root");
+        assert.equal(new TextDecoder().decode(await reader.readEntry(betaArchive, clashEntry)), 'beta app, different bytes\n', "beta's version was replaced");
       });
     });
   });

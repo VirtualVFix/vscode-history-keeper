@@ -1,6 +1,7 @@
 // The six History view commands: the four filters, Show More and Refresh. Each resolves after the refresh it caused.
 import { commands, type Disposable } from 'vscode';
 import { COMMANDS } from '../constants';
+import type { HistoryStore } from '../contracts';
 import type { ShowMoreNode } from '../core/tree/nodes';
 import type { HistoryTree } from './historyTree';
 import type { TreeUi } from './testHooks';
@@ -11,7 +12,7 @@ function isShowMoreNode(arg: unknown): arg is ShowMoreNode {
 }
 
 /** Registers the `TREE_COMMANDS`. `ui` is read at each call, so a test that replaces one of its prompts takes effect. */
-export function registerTreeCommands(tree: HistoryTree, ui: TreeUi): Disposable[] {
+export function registerTreeCommands(tree: HistoryTree, store: HistoryStore, ui: TreeUi): Disposable[] {
   return [
     commands.registerCommand(COMMANDS.filterCurrentFile, () => tree.setFilter({ kind: 'currentFile' })),
     commands.registerCommand(COMMANDS.filterAll, () => tree.setFilter({ kind: 'all' })),
@@ -26,6 +27,9 @@ export function registerTreeCommands(tree: HistoryTree, ui: TreeUi): Disposable[
     }),
     commands.registerCommand(COMMANDS.filterDeletedFiles, () => tree.setFilter({ kind: 'deletedFiles' })),
     commands.registerCommand(COMMANDS.showMore, (arg: unknown) => (isShowMoreNode(arg) ? tree.showMore(arg) : undefined)),
-    commands.registerCommand(COMMANDS.refresh, () => tree.refreshAll()),
+    commands.registerCommand(COMMANDS.refresh, async () => {
+      await store.sweep();
+      await tree.refreshAll();
+    }),
   ];
 }

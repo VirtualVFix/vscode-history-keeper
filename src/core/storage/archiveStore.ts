@@ -7,7 +7,7 @@ import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
 import { parseArchiveFileName } from '../archive/names';
-import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHost, type ArchiveTunables } from '../archive/ports';
+import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
 import { GuardedArchiveFiles } from './archiveBoundary';
 import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
@@ -55,7 +55,7 @@ export interface ArchiveRef {
 }
 
 /** What a storage root holds that is named like an archive. */
-interface RootLayout {
+export interface RootLayout {
   /** Archive files, oldest month first, then by part. */
   readonly archives: readonly ArchiveRef[];
   /** Names of folders called like an archive: history of a source folder with such a name, which stays plain. */
@@ -111,13 +111,80 @@ interface RemoveDone extends WriteDone {
 /** A removal that did nothing. */
 const NOTHING_REMOVED: Removal = { removed: 0, compact: false };
 
+/** One plain version, with its sidecar when it has one, to put into an archive: the bytes as they were read from disk. */
+export interface PairEntry {
+  /** The version's entry name. Its sidecar's is this plus `.meta.json`. */
+  readonly name: string;
+  readonly data: Uint8Array;
+  readonly sidecar: Uint8Array | undefined;
+  readonly mtimeMs: number;
+}
+
+/**
+ * What `appendPairs` did with one pair: `appended` (written now, into `archivePath`), `same` (the archives held this very
+ * version and sidecar already), `differs` (the name is taken by other bytes, so the pair stays plain) or `kept` (the
+ * archive couldn't be written; said in the log).
+ */
+export type PairResult = { readonly outcome: 'appended'; readonly archivePath: string } | { readonly outcome: 'same' | 'differs' | 'kept' };
+
+/** An entry this pass wrote, as the pass saw it: removed again only while the archive still holds exactly this. */
+export interface AppendedEntry {
+  readonly name: string;
+  readonly size: number;
+  readonly crc32: number;
+}
+
+/** A pair that an archive holds now, in the hold that is running: written by this call (`appended`), or found there with these bytes. */
+export interface HeldPair {
+  readonly pair: PairEntry;
+  readonly appended: boolean;
+}
+
+/**
+ * What an intake does for pairs an archive holds, while it still holds the archive's lock: claims their plain files. It
+ * answers with the entries to take out of the archive again, which only an appended pair whose version file was gone at its
+ * claim has (Rule 13: an agent deleted its checkpoint meanwhile). The entries leave in the same hold, in one rewrite.
+ */
+export type PairClaimer = (held: readonly HeldPair[]) => Promise<readonly AppendedEntry[]>;
+
+/** What `appendPairs` calls back: the claims, and whether the intake has to stop (the store shuts down). */
+export interface IntakeControl {
+  readonly claim: PairClaimer;
+  stopped(): boolean;
+}
+
+/** What `appendPairsUnder` did: `WriteDone`, the result of each pair, and the pairs the archive holds now, still to be claimed. */
+interface PairsDone extends WriteDone {
+  readonly outcomes: ReadonlyMap<string, 'appended' | 'same' | 'differs'>;
+  readonly held: readonly HeldPair[];
+}
+
+/**
+ * What the reruns of one `update` share. The task runs again after a conflict, and by then the archive holds what an earlier
+ * run appended (`same`), so the names written and the pairs already claimed are remembered here, not found again.
+ */
+interface IntakeMemory {
+  readonly appended: Set<string>;
+  readonly claimed: Set<string>;
+}
+
+/** The entries of an archive directory by name. */
+function entriesByName(entries: readonly ArchiveEntry[]): Map<string, ArchiveEntry> {
+  return new Map(entries.map((entry) => [entry.name, entry]));
+}
+
+/** Records each of `pairs` as `kept`: it stays plain. */
+function markKept(results: Map<string, PairResult>, pairs: readonly PairEntry[]): void {
+  pairs.forEach((pair) => results.set(pair.name, { outcome: 'kept' }));
+}
+
 /** The most parts of one month a save tries before it keeps a plain version. */
 const MAX_PARTS_TRIED = 64;
 
 /**
- * How long an archive write waits for a lock once the store is shutting down. The shutdown drain gives the whole store
- * 4 s (`SHUTDOWN_BUDGET_MS` in `src/core/rules/shutdown.ts`), and the default wait of 5 s would outlast it: a lock that is
- * still held then ends in a plain version, which a later window can move into the archive.
+ * How long an archive write waits for a lock once the store is shutting down, counted from `beginShutdown`. The shutdown
+ * drain gives the whole store 4 s (`SHUTDOWN_BUDGET_MS` in `src/core/rules/shutdown.ts`), and the default wait of 5 s would
+ * outlast it: a lock that is still held then ends in a plain version, which a later window can move into the archive.
  */
 const SHUTDOWN_LOCK_WAIT_MS = 500;
 
@@ -131,9 +198,7 @@ function signaturesOf(entries: readonly ArchiveEntry[]): Map<string, string> {
 /** The archives of the store's storage roots, read and written through the archive layer. */
 export class ArchiveStore {
   private readonly guard: GuardedArchiveFiles;
-  private readonly normal: Archives;
-  /** The same files with a short lock wait, used once `beginShutdown` ran. */
-  private readonly draining: Archives;
+  private readonly archives: Archives;
   private shuttingDown = false;
   /** The archives whose lock timed out after `beginShutdown`: no more waits on them in the drain. */
   private readonly lockedInDrain = new Set<string>();
@@ -150,10 +215,7 @@ export class ArchiveStore {
     const { config } = deps;
     this.tunables = { ...ARCHIVE_TUNABLES, ...config.tunables };
     this.guard = new GuardedArchiveFiles({ files: config.files, fs: deps.rawFs, path: deps.path, log: deps.log, roots: deps.roots });
-    const archivesWith = (tunables: Partial<ArchiveTunables> | undefined): Archives =>
-      new Archives({ files: this.guard, host: config.host, log: deps.log, ...(tunables === undefined ? {} : { tunables }) });
-    this.normal = archivesWith(config.tunables);
-    this.draining = archivesWith({ ...config.tunables, lockWaitMs: Math.min(this.tunables.lockWaitMs, SHUTDOWN_LOCK_WAIT_MS) });
+    this.archives = new Archives({ files: this.guard, host: config.host, log: deps.log, ...(config.tunables === undefined ? {} : { tunables: config.tunables }) });
     this.volumes = new VolumeCache({ fs: deps.rawFs, path: deps.path, ...(config.volumeOf === undefined ? {} : { volumeOf: config.volumeOf }) });
   }
 
@@ -162,14 +224,14 @@ export class ArchiveStore {
     this.guard.begin();
   }
 
-  /** From now on a write waits only `SHUTDOWN_LOCK_WAIT_MS` for a lock, so the store ends within the shutdown budget. */
+  /**
+   * Every lock wait, the ones already running and the ones to come, now ends within `SHUTDOWN_LOCK_WAIT_MS`, so the store
+   * ends within the shutdown budget. A write that is waiting when the store shuts down is the common case: a separate
+   * archive layer with a short wait would only have served the writes that start afterwards.
+   */
   beginShutdown(): void {
     this.shuttingDown = true;
-  }
-
-  /** The archive layer to call: the one with the configured lock wait, or the short one once the store shuts down. */
-  private get archives(): Archives {
-    return this.shuttingDown ? this.draining : this.normal;
+    this.archives.limitLockWaits(SHUTDOWN_LOCK_WAIT_MS);
   }
 
   /** Whether archives in `storageRoot` may be written. */
@@ -411,18 +473,8 @@ export class ArchiveStore {
     return entry !== undefined && this.entryHasBytes(archivePath, entry, content);
   }
 
-  private async entryHasBytes(archivePath: string, entry: ArchiveEntry, content: Uint8Array): Promise<boolean> {
-    if (entry.size !== content.byteLength || entry.crc32 !== crc32(content)) {
-      return false;
-    }
-    try {
-      return sameBytes(await this.readEntry(archivePath, entry.name), content);
-    } catch (error) {
-      if (error instanceof ArchiveError) {
-        return false;
-      }
-      throw error;
-    }
+  private entryHasBytes(archivePath: string, entry: ArchiveEntry, content: Uint8Array): Promise<boolean> {
+    return this.readHasBytes((name) => this.readEntry(archivePath, name), entry, content);
   }
 
   // Plain copies of archived versions
@@ -631,9 +683,16 @@ export class ArchiveStore {
    * second window's change since the listing is seen). The archive file goes when nothing else is left in it. In `drop`
    * mode the bytes stay in the file as dead entries; in `erase` mode the file is rewritten without them. Where the root
    * may not be written, nothing happens. A `drop` (retention, purge, an older part's copy) never fails its caller over the
-   * archive layer: an archive it can't reach keeps its versions until a later drop, with a line in the log.
+   * archive layer: an archive it can't reach keeps its versions until a later drop, with a line in the log. An entry named
+   * in `expected` is removed only while it still has that size and CRC-32 (looked at under the lock): one that was
+   * replaced since the caller listed it stays.
    */
-  async removeEntries(archivePath: string, entryNames: readonly string[], mode: RemoveMode): Promise<Removal> {
+  async removeEntries(
+    archivePath: string,
+    entryNames: readonly string[],
+    mode: RemoveMode,
+    expected?: ReadonlyMap<string, { readonly size: number; readonly crc32: number }>,
+  ): Promise<Removal> {
     if (!this.mayWrite(this.deps.path.dirname(archivePath))) {
       // A user's delete must not pass silently; what retention and purge leave in place is not worth a line.
       if (mode === 'erase') {
@@ -644,7 +703,7 @@ export class ArchiveStore {
       return NOTHING_REMOVED;
     }
     try {
-      const done = await this.archives.update(archivePath, (writer) => this.removeUnderLock(writer, entryNames, mode));
+      const done = await this.archives.update(archivePath, (writer) => this.removeUnderLock(writer, entryNames, mode, expected));
       this.advanceBaseline(archivePath, done.entries, done.touched);
       return { removed: done.removed, compact: done.compact };
     } catch (error) {
@@ -657,9 +716,20 @@ export class ArchiveStore {
   }
 
   /** The task of a removal: what to drop is decided by the entries the archive holds now. */
-  private async removeUnderLock(writer: ArchiveWriter, entryNames: readonly string[], mode: RemoveMode): Promise<RemoveDone> {
+  private async removeUnderLock(
+    writer: ArchiveWriter,
+    entryNames: readonly string[],
+    mode: RemoveMode,
+    expected?: ReadonlyMap<string, { readonly size: number; readonly crc32: number }>,
+  ): Promise<RemoveDone> {
     const live = new Set(writer.directory.entries.map((entry) => entry.name));
-    const versions = [...new Set(entryNames)].filter((name) => live.has(name));
+    const entryOf = new Map(writer.directory.entries.map((entry) => [entry.name, entry] as const));
+    const unchanged = (name: string): boolean => {
+      const wanted = expected?.get(name);
+      const now = entryOf.get(name);
+      return wanted === undefined || (now !== undefined && now.size === wanted.size && now.crc32 === wanted.crc32);
+    };
+    const versions = [...new Set(entryNames)].filter((name) => live.has(name) && unchanged(name));
     const names = versions.flatMap((name) => [name, name + META_SUFFIX]).filter((name) => live.has(name));
     if (names.length === 0) {
       return { entries: writer.directory.entries, touched: [], compact: false, removed: 0 };
@@ -708,6 +778,344 @@ export class ArchiveStore {
     });
   }
 
+  // Intake of plain versions
+
+  /** Whether this window may write archives in `storageRoot`. */
+  writable(storageRoot: string): boolean {
+    return this.mayWrite(storageRoot);
+  }
+
+  /**
+   * Puts plain pairs of one month into that month's archives, in one write when they fit: the latest part first, the next
+   * part when it is full. A pair whose name an archive of the month holds already is not written: the same version and
+   * sidecar bytes are `same`, any other `differs`. A batch the archive layer can't take (a lock that times out, an
+   * unreadable file) is `kept`, with one warning per archive and reason; a name the archive refuses (a folder where the
+   * entry would go) keeps only that pair. The plain files are claimed through `control.claim` while the lock of the archive
+   * that holds the pairs is still held, so no other window can claim or replace them between the write and the claim.
+   * Nothing runs after `control.stopped()` says so: the pairs left stay plain.
+   */
+  async appendPairs(storageRoot: string, month: string, pairs: readonly PairEntry[], control: IntakeControl): Promise<Map<string, PairResult>> {
+    const results = new Map<string, PairResult>();
+    if (!this.mayWrite(storageRoot) || control.stopped()) {
+      markKept(results, pairs);
+      return results;
+    }
+    const layout = await this.layoutOf(storageRoot);
+    const ofMonth = layout.archives.filter((ref) => ref.month === month);
+    const todo = await this.settleInHeldParts(ofMonth, pairs, results, control);
+    let part = Math.max(1, ...ofMonth.map((ref) => ref.part));
+    for (let tried = 0; tried < MAX_PARTS_TRIED && todo.length > 0 && !control.stopped(); tried += 1) {
+      const archivePath = archivePathOf(storageRoot, month, part, this.deps.path);
+      if (layout.folders.has(this.deps.path.basename(archivePath))) {
+        this.warnOnce(`folder ${archivePath}`, () => this.deps.log.warn(`${archivePath} is a folder of history, so ${month} stays in plain files.`));
+        break;
+      }
+      if (await this.stillUnrebuildable(archivePath)) {
+        this.keptBatch(archivePath, 'broken', todo.length);
+        break;
+      }
+      try {
+        await this.ensureRoot(storageRoot);
+        // The claims run in the step after the write landed: a write the path check refuses claims nothing.
+        const memory: IntakeMemory = { appended: new Set(), claimed: new Set() };
+        const done = await this.archives.update(
+          archivePath,
+          (writer) => this.appendPairsUnder(writer, todo),
+          (written, writer) => this.claimLanded(writer, written, control, memory),
+        );
+        this.advanceBaseline(archivePath, done.entries, done.touched);
+        for (const [name, outcome] of done.outcomes) {
+          results.set(name, outcome === 'appended' ? { outcome, archivePath } : { outcome });
+        }
+        return results;
+      } catch (error) {
+        if (!(error instanceof ArchiveError)) {
+          throw error;
+        }
+        if (error.kind === 'full') {
+          part += 1;
+          continue;
+        }
+        if (todo.length > 1 && (error.kind === 'nameTaken' || error.kind === 'badName' || error.kind === 'tooLarge')) {
+          // The archive says no to one name in the batch, before it wrote anything: the others go one by one.
+          for (const pair of todo) {
+            for (const [name, result] of await this.appendPairs(storageRoot, month, [pair], control)) {
+              results.set(name, result);
+            }
+          }
+          break;
+        }
+        this.keptBatch(archivePath, error.kind, todo.length);
+        break;
+      }
+    }
+    markKept(results, todo.filter((pair) => !results.has(pair.name)));
+    return results;
+  }
+
+  /** Says once per archive and reason that `count` plain versions couldn't go into it and stay plain. */
+  private keptBatch(archivePath: string, kind: string, count: number): void {
+    this.warnOnce(`batch ${archivePath} ${kind}`, () => this.deps.log.warn(`Kept ${count} plain versions: couldn't write to ${archivePath} (${kind}).`));
+  }
+
+  /**
+   * Sets the result of each pair that some archive of the month holds already (looked at without the lock) and returns the
+   * pairs that are left to write. A pair an archive holds with these very bytes is claimed under that archive's lock, after
+   * the lock holder has looked again, so the claim is made under the lock of the part that holds it.
+   */
+  private async settleInHeldParts(
+    ofMonth: readonly ArchiveRef[],
+    pairs: readonly PairEntry[],
+    results: Map<string, PairResult>,
+    control: IntakeControl,
+  ): Promise<PairEntry[]> {
+    let todo = [...pairs];
+    for (const { archivePath } of ofMonth) {
+      const directory = todo.length === 0 ? undefined : await this.directoryOf(archivePath);
+      if (directory === undefined) {
+        continue;
+      }
+      const byName = entriesByName(directory.entries);
+      const open: PairEntry[] = [];
+      const same: PairEntry[] = [];
+      for (const pair of todo) {
+        const state = await this.pairState(byName, (name) => this.archives.readEntry(archivePath, name), pair);
+        if (state === 'free') {
+          open.push(pair);
+        } else if (state === 'same') {
+          same.push(pair);
+        } else {
+          results.set(pair.name, { outcome: state });
+        }
+      }
+      todo = open;
+      if (same.length > 0) {
+        await this.claimHeld(archivePath, same, results, control);
+      }
+    }
+    return todo;
+  }
+
+  /** Claims the plain files of `pairs` under the lock of `archivePath`, which held them with these bytes when it was last looked at. */
+  private async claimHeld(archivePath: string, pairs: readonly PairEntry[], results: Map<string, PairResult>, control: IntakeControl): Promise<void> {
+    if (control.stopped()) {
+      markKept(results, pairs);
+      return;
+    }
+    try {
+      await this.archives.update(
+        archivePath,
+        async (writer) => {
+          const byName = entriesByName(writer.directory.entries);
+          const confirmed: HeldPair[] = [];
+          for (const pair of pairs) {
+            // Decided again with the lock: another window may have changed the archive since the look without it.
+            const state = await this.pairState(byName, (name) => writer.readEntry(name), pair);
+            results.set(pair.name, { outcome: state === 'free' ? 'kept' : state });
+            if (state === 'same') {
+              confirmed.push({ pair, appended: false });
+            }
+          }
+          return confirmed;
+        },
+        // This hold wrote nothing, but the path check still runs first: a swapped archive may not hold the pairs any more.
+        async (confirmed) => {
+          if (confirmed.length > 0 && !control.stopped()) {
+            await control.claim(confirmed);
+          }
+          return confirmed;
+        },
+      );
+    } catch (error) {
+      if (!(error instanceof ArchiveError)) {
+        throw error;
+      }
+      markKept(results, pairs);
+      this.keptBatch(archivePath, error.kind, pairs.length);
+    }
+  }
+
+  /**
+   * The step after an append landed (the archive layer checked that the path leads to the file written): the plain files of
+   * the pairs the archive holds are claimed, still under the lock, and the entries of pairs whose version file was gone leave
+   * again in one rewrite. A pair the archive held before this call (`same`) is not removed, unless an earlier run of this step
+   * found it written by the write that landed. Pairs a run of this step claimed already are not claimed again.
+   */
+  private async claimLanded(writer: ArchiveWriter, written: PairsDone, control: IntakeControl, memory: IntakeMemory): Promise<PairsDone> {
+    // Recorded here, after the path check: only a write that landed is ours. A run whose write was refused leaves nothing in
+    // the memory, so an entry another window wrote at the same name before the rerun is never taken for this pass's own.
+    written.held.filter(({ appended }) => appended).forEach(({ pair }) => memory.appended.add(pair.name));
+    const held = written.held
+      .filter(({ pair }) => !memory.claimed.has(pair.name))
+      .map(({ pair, appended }): HeldPair => ({ pair, appended: appended || memory.appended.has(pair.name) }));
+    if (held.length === 0 || control.stopped()) {
+      return written;
+    }
+    const gone = await control.claim(held);
+    const goneNames = new Set(gone.map((entry) => entry.name));
+    held.filter(({ pair }) => !goneNames.has(pair.name)).forEach(({ pair }) => memory.claimed.add(pair.name));
+    const dropped = await this.dropEntries(writer, gone);
+    return dropped.length === 0 ? written : { ...written, entries: writer.directory.entries, touched: [...written.touched, ...dropped] };
+  }
+
+  /**
+   * The task of an append: each pair whose name is free goes in, in one write; the rest is judged by what the archive holds
+   * now. The pairs the archive holds are answered for the claims that follow in `claimLanded`.
+   */
+  private async appendPairsUnder(writer: ArchiveWriter, pairs: readonly PairEntry[]): Promise<PairsDone> {
+    const byName = entriesByName(writer.directory.entries);
+    const outcomes = new Map<string, 'appended' | 'same' | 'differs'>();
+    const items: NewEntry[] = [];
+    const fresh: string[] = [];
+    for (const pair of pairs) {
+      const state = await this.pairState(byName, (name) => writer.readEntry(name), pair);
+      if (state !== 'free') {
+        outcomes.set(pair.name, state);
+        continue;
+      }
+      items.push({ name: pair.name, data: pair.data, mtimeMs: pair.mtimeMs });
+      if (pair.sidecar !== undefined) {
+        items.push({ name: pair.name + META_SUFFIX, data: pair.sidecar, mtimeMs: pair.mtimeMs });
+      }
+      fresh.push(pair.name);
+    }
+    // `fail`: a name that appeared since the check is somebody's, and the write stops before it writes anything.
+    await writer.append(items, 'fail');
+    fresh.forEach((name) => outcomes.set(name, 'appended'));
+    const held = pairs.flatMap((pair): HeldPair[] => {
+      const outcome = outcomes.get(pair.name);
+      return outcome === 'appended' || outcome === 'same' ? [{ pair, appended: outcome === 'appended' }] : [];
+    });
+    return { entries: writer.directory.entries, touched: items.map((item) => item.name), compact: false, outcomes, held };
+  }
+
+  /**
+   * Takes `entries` out of the archive in one rewrite (or deletes the archive when they are all it holds), each only while
+   * its size and CRC-32 are still what the caller wrote. Returns the names that left.
+   */
+  private async dropEntries(writer: ArchiveWriter, entries: readonly AppendedEntry[]): Promise<string[]> {
+    const live = entriesByName(writer.directory.entries);
+    const names = entries
+      .filter((wanted) => {
+        const entry = live.get(wanted.name);
+        return entry !== undefined && entry.size === wanted.size && entry.crc32 === wanted.crc32;
+      })
+      .map((wanted) => wanted.name);
+    if (names.length === 0) {
+      return [];
+    }
+    if (names.length === writer.directory.records.length) {
+      await writer.deleteArchive();
+    } else {
+      await writer.rewrite({ drop: names });
+    }
+    return names;
+  }
+
+  /**
+   * Whether the archive holds nothing at the pair's names (`free`), exactly the pair (`same`: the version's bytes, and the
+   * sidecar's bytes or no sidecar on both sides), or something else (`differs`, also for a sidecar entry without a version).
+   */
+  private async pairState(
+    byName: ReadonlyMap<string, ArchiveEntry>,
+    read: (name: string) => Promise<Uint8Array>,
+    pair: PairEntry,
+  ): Promise<'free' | 'same' | 'differs'> {
+    const versionEntry = byName.get(pair.name);
+    const sidecarEntry = byName.get(pair.name + META_SUFFIX);
+    if (versionEntry === undefined && sidecarEntry === undefined) {
+      return 'free';
+    }
+    if (versionEntry === undefined || !(await this.readHasBytes(read, versionEntry, pair.data))) {
+      return 'differs';
+    }
+    if (pair.sidecar === undefined) {
+      return sidecarEntry === undefined ? 'same' : 'differs';
+    }
+    return sidecarEntry !== undefined && (await this.readHasBytes(read, sidecarEntry, pair.sidecar)) ? 'same' : 'differs';
+  }
+
+  /**
+   * Whether `entry`, read through `read` (the reader of a write in progress, or of the archive without a lock), holds
+   * exactly `content`: size and CRC-32 first, so most entries are not read. An entry that can't be read doesn't.
+   */
+  private async readHasBytes(read: (name: string) => Promise<Uint8Array>, entry: ArchiveEntry, content: Uint8Array): Promise<boolean> {
+    if (entry.size !== content.byteLength || entry.crc32 !== crc32(content)) {
+      return false;
+    }
+    try {
+      return sameBytes(await read(entry.name), content);
+    } catch (error) {
+      if (error instanceof ArchiveError) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Runs `act` under the lock of the archive part of `month` in `storageRoot` that holds an entry called `entryName` with
+   * exactly the bytes `content`, after the archive layer checked the path and the lock holder looked at the entry again.
+   * Claims only run under that lock, so a plain file that equals the entry and is no pair's claim in progress is a leftover.
+   * True when `act` ran. A part that can't be locked is an error of the archive layer, as in `appendPairs`.
+   */
+  async actOnHeldEntry(storageRoot: string, month: string, entryName: string, content: Uint8Array, act: () => Promise<void>): Promise<boolean> {
+    for (const { archivePath } of await this.archivesOfMonth(storageRoot, month)) {
+      if (!(await this.hasBytes(archivePath, entryName, content))) {
+        continue;
+      }
+      const ran = await this.archives.update(
+        archivePath,
+        async (writer) => {
+          const entry = entriesByName(writer.directory.entries).get(entryName);
+          return entry !== undefined && (await this.readHasBytes((name) => writer.readEntry(name), entry, content));
+        },
+        async (holds) => {
+          if (holds) {
+            await act();
+          }
+          return holds;
+        },
+      );
+      if (ran) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The version at `entryName` in the first archive of `month` in `storageRoot` that holds it, as a version of `sourcePath`. */
+  async versionOfEntry(storageRoot: string, month: string, entryName: string, sourcePath: string): Promise<Version | undefined> {
+    for (const { archivePath } of await this.archivesOfMonth(storageRoot, month)) {
+      if ((await this.directoryOf(archivePath))?.entries.some((entry) => entry.name === entryName) === true) {
+        return this.versionAt(archivePath, entryName, sourcePath);
+      }
+    }
+    return undefined;
+  }
+
+  /** The archives of `month` in `storageRoot`, by part. */
+  private async archivesOfMonth(storageRoot: string, month: string): Promise<ArchiveRef[]> {
+    return (await this.layoutOf(storageRoot)).archives.filter((ref) => ref.month === month);
+  }
+
+  // Moves
+
+  /** What the movers (`archiveMoves.ts`) work with: this store's one archive layer and guarded port, so every lock they take is a lock of the store. */
+  moveKit(): MoveKit {
+    return {
+      archives: this.archives,
+      files: this.guard,
+      token: () => this.deps.config.host.token(),
+      mayWrite: (storageRoot) => this.mayWrite(storageRoot),
+      rulesOf: (storageRoot) => this.rulesOf(storageRoot),
+      layoutOf: (storageRoot) => this.layoutOf(storageRoot),
+      directoryOf: (archivePath) => this.directoryOf(archivePath),
+      // The raw port: a storage root's own stamp is a look at a folder the guard has no root above.
+      folderStamp: (folder) => this.deps.config.files.stamp(folder),
+    };
+  }
+
   // Warnings
 
   private warnOnce(key: string, warn: () => void): void {
@@ -721,4 +1129,27 @@ export class ArchiveStore {
   private keptPlain(sourcePath: string, archivePath: string, kind: string): void {
     this.warnOnce(`kept ${archivePath} ${kind}`, () => this.deps.log.warn(`Kept a plain version of ${sourcePath}: couldn't write to ${archivePath} (${kind}).`));
   }
+}
+
+/** What the movers get from the store: its archive layer, its guarded file port, and what it knows of roots and archives. */
+export interface MoveKit {
+  /** The store's one archive layer: its lock waits and its queue are the store's. */
+  readonly archives: Archives;
+  /** The archive port behind the boundary guard. */
+  readonly files: ArchiveFiles;
+  /** A fresh random token, for staged names. */
+  token(): string;
+  /** Whether archives in `storageRoot` may be written. */
+  mayWrite(storageRoot: string): boolean;
+  /** How the volume of `storageRoot` compares names, so entry folders match as the files they stand for. */
+  rulesOf(storageRoot: string): Promise<VolumeRules>;
+  /** The archive files at the top of `storageRoot`, and the folders there named like one. */
+  layoutOf(storageRoot: string): Promise<RootLayout>;
+  /** The directory of an archive, read without a lock; undefined when it is missing or can't be listed. */
+  directoryOf(archivePath: string): Promise<ArchiveDirectory | undefined>;
+  /**
+   * The device, inode and so on of `folder`, undefined when there is none. The port's stamp doesn't follow a link at the
+   * end of the path, so pass a real path. Two folders with one device and a nonzero inode are one folder.
+   */
+  folderStamp(folder: string): Promise<FileStamp | undefined>;
 }

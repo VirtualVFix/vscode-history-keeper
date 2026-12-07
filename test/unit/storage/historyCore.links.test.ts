@@ -1,7 +1,11 @@
 // HistoryCore with symbolic links in the storage folders: a folder reached under two paths, and links inside a root.
+// With archives, a move between two paths of one folder must never remove an archive's entries as "moved" (C1).
 import * as assert from 'node:assert/strict';
-import { FakeFileSystem } from './fakeFileSystem';
-import { ALPHA, ALPHA_HASH, harness, sidecarText, type Harness } from './helpers';
+import * as path from 'node:path';
+import { ArchiveMover } from '../../../src/core/storage/archiveMoves';
+import { ArchiveStore } from '../../../src/core/storage/archiveStore';
+import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
+import { ALPHA, ALPHA_HASH, harness, sidecarText, type ArchiveHarness, type Harness } from './helpers';
 
 const T1 = '20261201090000';
 const T2 = '20261202090000';
@@ -287,5 +291,182 @@ describe('FakeFileSystem: a link whose target is missing', () => {
       (await fs.readDirectory('/p')).filter(([name]) => name === 'dead'),
       [['dead', 'symlink']],
     );
+  });
+});
+
+/** December's archive of alpha: an agent checkpoint of main.ts, its label, and a version of util.ts. */
+const ARCHIVE_NAME = 'history-2026-12.zip';
+const ARCHIVED = [
+  { name: `src/main_${T2}.ts`, data: 'archived main' },
+  { name: `src/main_${T2}.ts.meta.json`, data: sidecarText({ kind: 'checkpoint', note: 'agent step', source: 'agent' }) },
+  { name: `src/util_${T2}.ts`, data: 'archived util' },
+] as const;
+const ARCHIVED_NAMES = ARCHIVED.map((item) => item.name).sort();
+
+/** The live entry names of an archive, sorted; undefined when there is no archive. */
+async function namesIn(h: ArchiveHarness, archivePath: string): Promise<string[] | undefined> {
+  return (await h.archive.names(archivePath))?.sort();
+}
+
+/** Asserts that the archive at `archivePath` is there with every entry of `ARCHIVED` and its bytes. */
+async function assertArchiveWhole(h: ArchiveHarness, archivePath: string): Promise<void> {
+  assert.deepEqual(await namesIn(h, archivePath), ARCHIVED_NAMES, `${archivePath} lost entries`);
+  for (const item of ARCHIVED) {
+    assert.equal(await h.archive.text(archivePath, item.name), item.data, item.name);
+  }
+}
+
+describe('HistoryCore archives: a storage move between two paths of one folder (C1)', () => {
+  it('C1 keeps every archived entry when the storage folder is switched to a link to itself', async () => {
+    const h = harness({ settings: { storageMode: 'folder', storageFolder: '/real' }, archive: true });
+    h.fs.writeOutside(`${ALPHA_ROOT}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+    h.fs.writeOutside(`${ALPHA_ROOT}/src/main_${T1}.ts`, 'alpha main');
+    h.archive.plant(`${ALPHA_ROOT}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink('/link', '/real');
+    h.settings = { ...h.settings, storageFolder: '/link' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${ALPHA_ROOT}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 keeps every archived entry when the link is the folder it came from', async () => {
+    const h = harness({ settings: { storageMode: 'folder', storageFolder: '/link' }, archive: true });
+    h.archive.plant(`${ALPHA_ROOT}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink('/link', '/real');
+    h.settings = { ...h.settings, storageFolder: '/real' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${ALPHA_ROOT}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 keeps every archived entry when the project .history is a link to the new storage folder root', async () => {
+    const h = harness({ archive: true });
+    const newRoot = `/store/alpha-${ALPHA_HASH}`;
+    h.archive.plant(`${newRoot}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink(HIST, newRoot);
+    h.settings = { ...h.settings, storageMode: 'folder', storageFolder: '/store' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${newRoot}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 keeps every archived entry when the new storage folder is a link to the project .history', async () => {
+    const h = harness({ archive: true });
+    h.archive.plant(`${HIST}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink('/store', HIST);
+    h.settings = { ...h.settings, storageMode: 'folder', storageFolder: '/store' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${HIST}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 keeps every archived entry when storage.folder is retyped in another case on a disk that folds case', async () => {
+    const fs = new FakeFileSystem({ caseInsensitive: true });
+    const h = harness({ fs, settings: { storageMode: 'folder', storageFolder: '/data' }, archive: true });
+    const root = `/data/alpha-${ALPHA_HASH}`;
+    h.fs.writeOutside(`${root}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+    h.archive.plant(`${root}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.settings = { ...h.settings, storageFolder: '/DATA' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${root}/${ARCHIVE_NAME}`);
+  });
+});
+
+describe('HistoryCore archives: moveHistory between two open project paths that reach one folder (C1)', () => {
+  const LINKED = { name: 'linked', root: '/w/link' };
+
+  /** Alpha's archive, and a second open project whose root is a link to alpha's. */
+  function linkedHarness(): ArchiveHarness {
+    const h = harness({ projects: [ALPHA, LINKED], archive: true });
+    h.archive.plant(`${HIST}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink('/w/link', '/w/alpha');
+    return h;
+  }
+
+  it('C1 keeps every archived entry of a file moved to its own path through the link', async () => {
+    const h = linkedHarness();
+    await h.core.moveHistory('/w/alpha/src/main.ts', '/w/link/src/main.ts');
+    await assertArchiveWhole(h, `${HIST}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 keeps every archived entry of a folder moved to its own path through the link', async () => {
+    const h = linkedHarness();
+    await h.core.moveHistory('/w/alpha/src', '/w/link/src');
+    await assertArchiveWhole(h, `${HIST}/${ARCHIVE_NAME}`);
+  });
+});
+
+describe('ArchiveMover: a source and a destination that are one archive file (C1)', () => {
+  const REAL_ROOT = `/real/alpha-${ALPHA_HASH}`;
+  const LINK_ROOT = `/link/alpha-${ALPHA_HASH}`;
+
+  /** An archive store and mover over a fake disk where /link is a link to /real, with alpha's archive in /real. */
+  function linkedMover(): { h: ArchiveHarness; mover: ArchiveMover } {
+    const h = harness({ archive: true });
+    h.archive.plant(`${REAL_ROOT}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.symlink('/link', '/real');
+    const log = new RecordingLog();
+    const store = new ArchiveStore({ config: h.archive.deps({}), fs: h.fs, rawFs: h.fs, path: path.posix, log, roots: () => [REAL_ROOT, LINK_ROOT] });
+    return { h, mover: new ArchiveMover(store.moveKit(), { fs: h.fs, path: path.posix, log }) };
+  }
+
+  it('C1 the setup reaches one file under both names, with one stamp', async () => {
+    const { h } = linkedMover();
+    assert.deepEqual(await h.archive.files.stamp(`${LINK_ROOT}/${ARCHIVE_NAME}`), await h.archive.files.stamp(`${REAL_ROOT}/${ARCHIVE_NAME}`));
+  });
+
+  it('C1 moving the archive files of a root onto itself through a link removes nothing', async () => {
+    const { h, mover } = linkedMover();
+    await mover.moveArchiveFiles(REAL_ROOT, LINK_ROOT, []).catch(() => undefined);
+    await assertArchiveWhole(h, `${REAL_ROOT}/${ARCHIVE_NAME}`);
+  });
+
+  it('C1 moving entries into the same archive through a link removes nothing', async () => {
+    const { h, mover } = linkedMover();
+    await mover.moveAcross(REAL_ROOT, LINK_ROOT, (entryName) => entryName, true).catch(() => undefined);
+    await assertArchiveWhole(h, `${REAL_ROOT}/${ARCHIVE_NAME}`);
+  });
+});
+
+describe('ArchiveMover: a destination root that cannot be resolved', () => {
+  it("throws \"Can't tell where\" and leaves the archive whole", async () => {
+    const root = `/real/alpha-${ALPHA_HASH}`;
+    const h = harness({ archive: true });
+    h.archive.plant(`${root}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.unresolvable('/gone');
+    const store = new ArchiveStore({ config: h.archive.deps({}), fs: h.fs, rawFs: h.fs, path: path.posix, log: new RecordingLog(), roots: () => [root, `/gone/alpha-${ALPHA_HASH}`] });
+    const mover = new ArchiveMover(store.moveKit(), { fs: h.fs, path: path.posix, log: new RecordingLog() });
+    await assert.rejects(mover.moveArchiveFiles(root, `/gone/alpha-${ALPHA_HASH}`, []), /Can't tell where/);
+    await assertArchiveWhole(h, `${root}/${ARCHIVE_NAME}`);
+  });
+});
+
+describe('HistoryCore archives: two roots that are one folder by inode but not by real path (N2)', () => {
+  it('N2 keeps every archived entry when the storage folder is switched to a bind mount of itself', async () => {
+    const h = harness({ settings: { storageMode: 'folder', storageFolder: '/data' }, archive: true });
+    const root = `/data/alpha-${ALPHA_HASH}`;
+    h.fs.writeOutside(`${root}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+    h.archive.plant(`${root}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.bind('/mnt', '/data');
+    h.settings = { ...h.settings, storageFolder: '/mnt' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${root}/${ARCHIVE_NAME}`);
+  });
+
+  it('N2 keeps every archived entry when the project .history is a link to a bind mount of the old root', async () => {
+    // The link's own stamp is not the folder's: the roots are told apart by the folder the link leads to.
+    const h = harness({ archive: true, settings: { storageMode: 'folder', storageFolder: '/data' } });
+    const root = `/data/alpha-${ALPHA_HASH}`;
+    h.fs.writeOutside(`${root}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+    h.archive.plant(`${root}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.bind('/mnt', '/data');
+    h.fs.symlink(HIST, `/mnt/alpha-${ALPHA_HASH}`);
+    h.settings = { ...h.settings, storageMode: 'project' };
+    await h.core.applyStorageSettings(true).catch(() => undefined);
+    await assertArchiveWhole(h, `${root}/${ARCHIVE_NAME}`);
+  });
+
+  it('N2 keeps every archived entry of a file moved to its own path through a bind mount', async () => {
+    const h = harness({ projects: [ALPHA, { name: 'mounted', root: '/w/mounted' }], archive: true });
+    h.archive.plant(`${HIST}/${ARCHIVE_NAME}`, ARCHIVED);
+    h.fs.bind('/w/mounted', '/w/alpha');
+    await h.core.moveHistory('/w/alpha/src/main.ts', '/w/mounted/src/main.ts');
+    await assertArchiveWhole(h, `${HIST}/${ARCHIVE_NAME}`);
   });
 });

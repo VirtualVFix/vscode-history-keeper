@@ -70,19 +70,8 @@ describe('e2e: storage modes', function () {
     return versionFilesIn(join(root, 'src'), source).map((file) => readFileSync(file.path, 'utf8'));
   }
 
-  /**
-   * Plain versions (`storage.archive` off): these tests read version files on disk, and a storage move refuses roots
-   * that hold archives in this version.
-   */
+  /** Plain versions (`storage.archive` off): the folder mode tests read version files on disk. */
   const PLAIN: Readonly<Record<string, unknown>> = { 'storage.archive': 'off' };
-
-  /**
-   * Switches to an empty storage folder of the test's own in project mode with Keep Both, so a later Move takes no
-   * `_external` along from the window's default folder, which may hold the archive other tests' outside saves filled.
-   */
-  async function startFromEmptyStorageFolder(e: TreeEnv): Promise<void> {
-    await switchStorage(e, 'Keep Both', 'project', tempDir('e2e-move-base'));
-  }
 
   describe('folder mode', () => {
     it('keeps the saves of alpha and beta under <folder>/<name>-<hash>/src in the one storage folder', async () => {
@@ -113,10 +102,10 @@ describe('e2e: storage modes', function () {
     });
   });
 
+  // The saves go into month archives (the default), and Move takes them along with the classic fixture files.
   describe('switching modes with Move', () => {
     it('keeps every version of both projects, the classic fixture ones included, when moving to folder mode', async () => {
-      env = await setUpE2e(PLAIN);
-      await startFromEmptyStorageFolder(env);
+      env = await setUpE2e();
       await saveInBothProjects(env);
       const before = await allVersions(env);
       assert.ok(before.some((key) => key.includes(join('src', 'main.ts'))), 'setup: the fixture versions of src/main.ts are not listed');
@@ -130,8 +119,7 @@ describe('e2e: storage modes', function () {
     });
 
     it('shows the fixture versions of src/main.ts from the folder root in Current File after moving to folder mode', async () => {
-      env = await setUpE2e(PLAIN);
-      await startFromEmptyStorageFolder(env);
+      env = await setUpE2e();
       const folder = tempDir('e2e-move-tree');
       await switchStorage(env, 'Move', 'folder', folder);
 
@@ -143,8 +131,7 @@ describe('e2e: storage modes', function () {
     });
 
     it('keeps every version of both projects when moving back from folder mode to project mode', async () => {
-      env = await setUpE2e(PLAIN);
-      await startFromEmptyStorageFolder(env);
+      env = await setUpE2e();
       await saveInBothProjects(env);
       const before = await allVersions(env);
       const folder = tempDir('e2e-move-back');

@@ -97,6 +97,11 @@
         "category": "History"
       },
       {
+        "command": "historyKeeper.unpackArchives",
+        "title": "Unpack Archives",
+        "category": "History"
+      },
+      {
         "command": "historyKeeper.saveCheckpoint",
         "title": "Save Checkpoint...",
         "category": "History",

@@ -4,6 +4,7 @@
 import type { Log } from '../../contracts';
 import type { NewEntry } from './format';
 import { ArchiveLock } from './lock';
+import type { LockWaitLimit } from './lock';
 import { ArchiveError } from './ports';
 import type { ArchiveErrorKind, ArchiveFiles, ArchiveHandle, ArchiveHost, ArchiveTunables, FileStamp } from './ports';
 import { emptyArchive, readArchive, readEntryData } from './reader';
@@ -164,6 +165,8 @@ export interface HoldEnv {
   readonly log: Log;
   readonly tunables: ArchiveTunables;
   readonly cache: DirectoryCache;
+  /** The shared end of every lock wait of the `Archives`, which its owner can bring forward while waits run. */
+  readonly lockLimit: LockWaitLimit;
   /** Logs a recovery and tells `onRecovered`. */
   announce(report: RecoveryReport): void;
 }
@@ -186,10 +189,10 @@ export class Hold implements ArchiveWriter {
     this.current = asDirectory(emptyArchive(), NO_STAMP, env.tunables);
   }
 
-  /** Takes the lock. Throws `lockTimeout` when it can't. */
+  /** Takes the lock. Throws `lockTimeout` when it can't, by `lockWaitMs` or where the env's `lockLimit` ends. */
   static async begin(env: HoldEnv, archivePath: string): Promise<Hold> {
-    const { files, host, tunables, log } = env;
-    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log }, archivePath));
+    const { files, host, tunables, log, lockLimit } = env;
+    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log }, archivePath, lockLimit));
     return new Hold(env, archivePath, lock);
   }
 

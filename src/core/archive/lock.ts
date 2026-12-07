@@ -117,6 +117,105 @@ async function putBack(deps: LockDeps, stagedPath: string, lockPath: string): Pr
   await deps.files.unlink(stagedPath);
 }
 
+/**
+ * A shared end for every lock wait of one `Archives`, set from outside while waits run (the store's shutdown). It is
+ * shared state, not a tunable, because a wait that already runs must feel it too.
+ */
+export class LockWaitLimit {
+  private endMs = Number.POSITIVE_INFINITY;
+  /** What each pause in progress runs to end itself early. A pause removes its entry when it is over. */
+  private readonly wakers = new Set<() => void>();
+
+  constructor(private readonly host: ArchiveHost) {}
+
+  /** The clock time no wait goes past, or infinity while no limit is set. */
+  get end(): number {
+    return this.endMs;
+  }
+
+  /** Ends every wait `ms` from now at the latest, and wakes the pauses in progress. A later end than the current one changes nothing. */
+  limit(ms: number): void {
+    const end = this.host.now() + ms;
+    if (end >= this.endMs) {
+      return;
+    }
+    this.endMs = end;
+    for (const wake of this.wakers) {
+      wake();
+    }
+  }
+
+  /** Whether the end of the limit has come: false while no limit is set. */
+  get expired(): boolean {
+    return this.host.now() >= this.endMs;
+  }
+
+  /**
+   * A promise that resolves once the end of the limit has come, also when a call brings the end forward. It waits through
+   * `host.sleep` (no polling) and waits for good while no limit is set. `cancel` ends the watch: a caller that no longer
+   * cares must call it, or the watch stays registered.
+   */
+  untilEnd(): { readonly ended: Promise<void>; readonly cancel: () => void } {
+    let cancelled = false;
+    let recheck = (): void => undefined;
+    const onMove = (): void => recheck();
+    const ended = new Promise<void>((resolve) => {
+      const watch = async (): Promise<void> => {
+        while (!cancelled) {
+          const room = this.endMs - this.host.now();
+          if (room <= 0) {
+            resolve();
+            return;
+          }
+          await new Promise<void>((next) => {
+            recheck = next;
+            if (Number.isFinite(room)) {
+              // The port can't cancel a sleep: after `cancel` it runs out on its own (at most the shutdown wait) and does nothing.
+              void this.host.sleep(room).then(next);
+            }
+          });
+        }
+      };
+      this.wakers.add(onMove);
+      void watch();
+    });
+    return {
+      ended,
+      cancel: () => {
+        cancelled = true;
+        this.wakers.delete(onMove);
+        recheck();
+      },
+    };
+  }
+
+  /**
+   * Pauses for `ms`, but never past the end of the limit and not beyond a call that moves it. True when the whole of `ms`
+   * passed, false when the pause was cut short and the caller should look again now.
+   */
+  async pause(ms: number): Promise<boolean> {
+    const room = Math.max(0, this.endMs - this.host.now());
+    if (room === 0 && ms > 0) {
+      return false;
+    }
+    const capped = Math.min(ms, room);
+    // The executor runs at once, so `wake` is set before it is registered.
+    let wake = (): void => undefined;
+    const woken = new Promise<false>((resolve) => {
+      wake = () => resolve(false);
+    });
+    this.wakers.add(wake);
+    try {
+      // A pause that is woken leaves its sleep to run out on its own: the port can't cancel one, and it does nothing then.
+      const slept = await Promise.race([this.host.sleep(capped).then(() => true), woken]);
+      return slept && capped === ms;
+    } finally {
+      // Dropped when the pause is over: a limit that is never set must not collect one waker per pause.
+      this.wakers.delete(wake);
+    }
+  }
+}
+
 type BreakOutcome = 'taken' | 'again' | 'wait';
 
 /** Moves the lock we judged stale aside, checks it is the one we judged, and deletes it. Puts anything else back. */
@@ -152,9 +251,10 @@ async function breakStale(
 
 /**
  * Looks at a lock that blocks us and breaks it when stale, else says to wait. A lock of a live process on this host takes
- * a second look two heartbeats later.
+ * a second look two heartbeats later; when the limit cuts that pause short, the look is not a second look and the answer is
+ * to wait, so a lock whose holder had less than two beats to touch it is never broken.
  */
-async function breakIfStale(deps: LockDeps, lockPath: string, archivePath: string, owner: LockOwner): Promise<BreakOutcome> {
+async function breakIfStale(deps: LockDeps, lockPath: string, archivePath: string, owner: LockOwner, limit: LockWaitLimit): Promise<BreakOutcome> {
   const seen = await readLock(deps.files, lockPath);
   if (seen === undefined) {
     return 'again';
@@ -165,7 +265,9 @@ async function breakIfStale(deps: LockDeps, lockPath: string, archivePath: strin
   if (heldOnThisHost(seen.owner, deps.host) && deps.host.isAlive(seen.owner.pid)) {
     // Stale by age only, though its holder runs on this machine: after a system sleep every process froze and the heartbeat
     // is late, by up to a whole interval after it wakes. Give it two beats, and break the lock only when its mtime didn't move.
-    await deps.host.sleep(2 * deps.tunables.heartbeatMs);
+    if (!(await limit.pause(2 * deps.tunables.heartbeatMs))) {
+      return 'wait';
+    }
     const secondLook = await readLock(deps.files, lockPath);
     if (secondLook === undefined) {
       return 'again';
@@ -199,25 +301,29 @@ export class ArchiveLock {
    * tries) and breaking a stale lock on the way. Throws `lockTimeout`, which can come up to `2 * heartbeatMs` (the second
    * look at a lock) plus one poll pause past `lockWaitMs`: the deadline is checked after a try, so a pause that started
    * just before it, and then one more try with its second look, still run. Starts the heartbeat.
+   *
+   * With a `limit` the wait also ends where the limit does, which can move while the wait runs: its pauses never go past
+   * that end, and wake when it moves, so the wait looks again at once instead of sleeping out a pause it no longer has
+   * time for.
    */
-  static async acquire(deps: LockDeps, archivePath: string): Promise<ArchiveLock> {
+  static async acquire(deps: LockDeps, archivePath: string, limit: LockWaitLimit = new LockWaitLimit(deps.host)): Promise<ArchiveLock> {
     const { host, tunables } = deps;
     const lockPath = lockPathOf(archivePath);
     const owner: LockOwner = { pid: host.pid, host: host.host, token: host.token(), time: host.now() };
-    const deadline = host.now() + tunables.lockWaitMs;
+    const waitEnd = host.now() + tunables.lockWaitMs;
     for (;;) {
       if (await createLock(deps.files, lockPath, owner)) {
         return new ArchiveLock(deps, archivePath, owner);
       }
-      const outcome = await breakIfStale(deps, lockPath, archivePath, owner);
+      const outcome = await breakIfStale(deps, lockPath, archivePath, owner, limit);
       if (outcome === 'taken') {
         return new ArchiveLock(deps, archivePath, owner);
       }
-      if (host.now() >= deadline) {
+      if (host.now() >= Math.min(waitEnd, limit.end)) {
         throw new ArchiveError('lockTimeout', archivePath, `Could not lock ${archivePath} within ${tunables.lockWaitMs} ms.`);
       }
       if (outcome === 'wait') {
-        await host.sleep(tunables.lockPollMs + Math.random() * tunables.lockPollMs);
+        await limit.pause(tunables.lockPollMs + Math.random() * tunables.lockPollMs);
       }
     }
   }

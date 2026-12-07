@@ -1,6 +1,7 @@
 // Section B's entry point: save hooks, changes on disk, renames, the two questions, the history documents and the commands.
 import { env, ExtensionMode } from 'vscode';
 import { registerCommands } from '../commands';
+import { ArchiveOffQuestion } from '../commands/archiveOffQuestion';
 import type { ActivateHooks, Log, SectionActivation, VersionSelection } from '../contracts';
 import { ExpectedWrites } from '../core/rules/expectedWrites';
 import { resolveLocale } from '../core/rules/timeFormat';
@@ -116,8 +117,10 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     noteProjectsWithoutHistory: () => (inTest ? Promise.resolve() : ignoreQuestion.noteProjectsWithoutStorage()),
     track,
   });
+  const archiveOff = new ArchiveOffQuestion({ store, ui, log: recordingLog, track, persist: trackPersistence });
   inflight.addBusyCheck(() => diskCapture.isPending());
   inflight.addBusyCheck(() => storageSwitch.isBusy());
+  inflight.addBusyCheck(() => archiveOff.isBusy());
   // A version held for the end of its window is work that is still to be done.
   inflight.addBusyCheck(() => store.isHolding());
 
@@ -129,6 +132,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     diskCapture,
     new Renames({ store, log: recordingLog, expectedWrites, track: trackPersistence }),
     storageSwitch,
+    archiveOff,
     ...registerCommands({
       store,
       selection: hooksSelection,
@@ -140,6 +144,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
       track,
       persist: trackPersistence,
       locale: () => resolveLocale(readSettings().dateLocale, env.language),
+      archiveOff,
     }),
   );
 

@@ -6,6 +6,8 @@ import { VscodeHistoryStore } from './store';
 /** What the integration tests read of the storage section: every line the store logged. */
 export interface StorageTestHooks {
   readonly logged: readonly string[];
+  /** Resolves when the store has no migration, intake, sweep or unpack running or waiting. */
+  idle(): Promise<void>;
 }
 
 /** Creates the history store and disposes it with the extension. */
@@ -27,6 +29,6 @@ export const activateStorage: ActivateStorage = (context, log) => {
   const recordingLog: Log = { debug: forward('debug'), info: forward('info'), warn: forward('warn'), error: forward('error') };
   const store = new VscodeHistoryStore(context, recordingLog);
   context.subscriptions.push(store);
-  const testHooks: StorageTestHooks = { logged };
+  const testHooks: StorageTestHooks = { logged, idle: () => store.whenIdle() };
   return { store, ...(inTest ? { testHooks } : {}) };
 };

@@ -17,6 +17,16 @@ export interface MergeContext {
   readonly left: string[];
   /** A source path the merge never moves: the `project.json` of a storage root, which names a project and is no history. */
   readonly skip?: string;
+  /**
+   * Entries of the folder the merge starts in (not of the folders below it) that it never moves. A storage root's archives
+   * and the files the archive layer keeps beside them are moved under their own lock, by the archive mover.
+   */
+  readonly skipTop?: (name: string, type: ListedEntryType) => boolean;
+  /**
+   * The folder the merge starts in is never renamed as a whole, even when `to` doesn't exist: `to` is created and the
+   * entries move one by one. For a root that holds archive files, whose locks belong to other windows.
+   */
+  readonly entryByEntry?: boolean;
 }
 
 /** What is known about the destination of a version before it moves, so a folder merge reads each folder only once. */
@@ -67,10 +77,14 @@ export async function mergeMove(deps: FolderDeps, from: string, to: string, ctx:
     deps.log.warn(`Left ${from} where it is: ${to} reaches it through a link, so the history already sits there.`);
     return false;
   }
-  const existing = (await fs.stat(to))?.type;
+  let existing = (await fs.stat(to))?.type;
   if (source.type === 'directory' && (await isLinkEntry(deps, from))) {
     await moveLinkedFolder(deps, from, to, existing, ctx);
     return true;
+  }
+  if (ctx.entryByEntry === true && source.type === 'directory' && existing === undefined) {
+    await fs.createDirectory(to);
+    existing = 'directory';
   }
   await moveEntry(deps, from, to, source.type, existing, ctx);
   return true;
@@ -118,7 +132,7 @@ export async function moveFile(deps: FolderDeps, from: string, to: string): Prom
  * Returns 'taken', with nothing changed at `to`, when something is there after the failure; any other failure is
  * rethrown.
  */
-async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise<'placed' | 'taken'> {
+export async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise<'placed' | 'taken'> {
   const { fs, path } = deps;
   const staged = path.join(path.dirname(to), tempFileName(path.basename(to), randomBytes(4).toString('hex')));
   try {
@@ -155,7 +169,7 @@ async function placeNew(deps: FolderDeps, to: string, data: Uint8Array): Promise
  *
  * Best effort: the caller is already reporting a failure or a clash.
  */
-async function takeBackLabelCopy(deps: FolderDeps, label: string, written: Uint8Array): Promise<void> {
+export async function takeBackLabelCopy(deps: FolderDeps, label: string, written: Uint8Array): Promise<void> {
   const { fs, path } = deps;
   // A label that is not our copy is someone's: leave it be rather than claim it. A look that fails goes on to the claim,
   // which decides.
@@ -522,12 +536,15 @@ function describeType(type: ListedEntryType): string {
  */
 async function mergeFolder(deps: FolderDeps, from: string, to: string, ctx: MergeContext): Promise<void> {
   const { fs, path } = deps;
+  // `skipTop` and `entryByEntry` are for the folder the merge starts in. The folders below merge everything, as they are
+  // renamed whole when free: a folder that is named like an archive is history of a source folder.
+  const { skipTop, entryByEntry: _entryByEntry, ...inner } = ctx;
   const listed = await fs.readDirectory(from);
   const types = new Map(listed);
   const existing = new Map(await fs.readDirectory(to));
   for (const [name, type] of listed) {
     const source = path.join(from, name);
-    if (source === ctx.skip || isPairedSidecar(name, types)) {
+    if (source === ctx.skip || isPairedSidecar(name, types) || skipTop?.(name, type) === true) {
       continue;
     }
     const target = path.join(to, name);
@@ -537,9 +554,9 @@ async function mergeFolder(deps: FolderDeps, from: string, to: string, ctx: Merg
         existingSidecar: await existingAt(deps, existing, target + META_SUFFIX),
         hasSidecar: types.get(name + META_SUFFIX) === 'file',
       };
-      await moveVersionPair(deps, source, target, hints, ctx);
+      await moveVersionPair(deps, source, target, hints, inner);
     } else {
-      await moveEntry(deps, source, target, type, await existingAt(deps, existing, target), ctx);
+      await moveEntry(deps, source, target, type, await existingAt(deps, existing, target), inner);
     }
   }
   if (await isEmptyFolder(deps, from)) {
