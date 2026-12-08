@@ -809,7 +809,7 @@ for (const shell of shells()) {
         assert.ok(stdout.startsWith(listed), `expected the lists first:\n${stdout}\nexpected:\n${listed}`);
         assert.ok(withText[0]);
         const newestWithText = layoutPath(fx.store, withText[0]);
-        assert.ok(stdout.slice(listed.length).startsWith(`--- ${newestWithText}`), `expected the diff of ${newestWithText}:\n${stdout}`);
+        assert.ok(stdout.slice(listed.length).startsWith(`--- ${newestWithText}\n+++ ${fx.file}\n`), `expected the diff of ${newestWithText}:\n${stdout}`);
         assert.equal(unview(result, vars(result)['v'] ?? ''), newestWithText);
       });
 
