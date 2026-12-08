@@ -3,12 +3,17 @@
 // either setting changes while the save waits, so the file's eligibility at write time is another one than the one the
 // user was asked about, the save keeps nothing and says `eligibilityChanged`, without reading the source. Saves without
 // `eligibility`, or with the one the file still has, are kept as before.
+//
+// HK-40 adds the automatic requests: an original, a save and a disk capture name `allowed`, the verdict the hooks
+// checked. A change of `enabled` or `exclude` while such a request waits in the write queue, or while it is held for
+// the end of its version window, keeps nothing of it. A held request keeps the verdict it arrived with: the window never
+// takes the file's state at arrival as the verdict to match.
 import * as assert from 'node:assert/strict';
 import type { HistoryEligibility, SaveOutcome, SaveRequest } from '../../../src/contracts';
 import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import type { EntryStat } from '../../../src/core/storage/fileSystem';
 import { FakeFileSystem } from './fakeFileSystem';
-import { FALLBACK, NOW_STAMP, harness, plain, savedVersion, utf8, type Harness } from './helpers';
+import { FALLBACK, NOW, NOW_STAMP, SECOND, harness, plain, savedVersion, stamp, utf8, type Harness } from './helpers';
 
 const T1 = '20261201090000';
 const FILE = '/w/alpha/src/main.ts';
@@ -265,5 +270,175 @@ describe('HistoryCore.saveVersion: the eligibility of a file outside every proje
     assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
     assert.deepEqual(h.fs.filePaths(`${FALLBACK}/_external`), [], 'a version of the outside file was kept');
     assert.deepEqual(tempFiles(h), [], 'a temp file was left');
+  });
+});
+
+/** The kinds of request the hooks make on their own, each checked against the rules first. */
+type AutomaticKind = 'original' | 'save' | 'disk';
+
+/** An automatic request of FILE: `kind` holding `text`, made at NOW plus `seconds`, naming `eligibility` when given. */
+function automatic(kind: AutomaticKind, text: string, eligibility?: HistoryEligibility, seconds = 0): SaveRequest {
+  return { kind, content: utf8(text), time: NOW + seconds * SECOND, ...(eligibility === undefined ? {} : { eligibility }) };
+}
+
+describe('HistoryCore.saveVersion: automatic requests that waited in the write queue (HK-40)', () => {
+  it('HK-40: a save asked as allowed keeps nothing and says eligibilityChanged when exclude gains the file while it waits', async () => {
+    const { h, fs } = window();
+
+    const outcome = await saveWhileSettingsChange(h, fs, automatic('save', 'saved ✓\n', 'allowed'), excludeFile);
+
+    assertNothingKept(h, outcome, 'eligibilityChanged');
+  });
+
+  it('HK-40: a save asked as allowed keeps nothing and says eligibilityChanged when enabled turns to never while it waits', async () => {
+    const { h, fs } = window();
+
+    const outcome = await saveWhileSettingsChange(h, fs, automatic('save', 'saved ✓\n', 'allowed'), disableHistory);
+
+    assertNothingKept(h, outcome, 'eligibilityChanged');
+  });
+
+  it('HK-40: an original asked as allowed keeps nothing and says eligibilityChanged when exclude gains the file while it waits', async () => {
+    const { h, fs } = window();
+
+    const outcome = await saveWhileSettingsChange(h, fs, automatic('original', 'before the first save\n', 'allowed'), excludeFile);
+
+    assertNothingKept(h, outcome, 'eligibilityChanged');
+  });
+
+  it('HK-40: a disk capture asked as allowed keeps nothing and says eligibilityChanged when enabled turns to never while it waits', async () => {
+    const { h, fs } = window();
+
+    const outcome = await saveWhileSettingsChange(h, fs, automatic('disk', 'changed on disk\n', 'allowed'), disableHistory);
+
+    assertNothingKept(h, outcome, 'eligibilityChanged');
+  });
+
+  it('HK-40: a checkpoint, which names no eligibility, is still kept when exclude gains the file while it waits', async () => {
+    const { h, fs } = window();
+    const checkpoint: SaveRequest = { kind: 'checkpoint', force: true, content: utf8('checkpoint ✓\n') };
+
+    const saved = savedVersion(await saveWhileSettingsChange(h, fs, checkpoint, excludeFile));
+
+    assert.equal(saved.version.versionPath, SAFETY_VERSION);
+    assert.equal(saved.version.kind, 'checkpoint');
+    assert.equal(h.fs.text(SAFETY_VERSION), 'checkpoint ✓\n');
+  });
+});
+
+describe('HistoryCore.saveVersion: automatic requests and the version window (HK-40)', () => {
+  /** The window of these tests, in seconds. */
+  const WINDOW_S = 5;
+  /** When the window that the first save opens ends. */
+  const WINDOW_END = NOW + WINDOW_S * SECOND;
+
+  /** The version path of FILE at NOW plus `seconds` (under a minute). */
+  function mainAt(seconds: number): string {
+    return `${HIST_DIR}/main_${stamp(2026, 12, 4, 12, 0, seconds)}.ts`;
+  }
+
+  /** Moves the clock to NOW plus `seconds` and asks for `request` of FILE. */
+  function arrive(h: Harness, seconds: number, request: SaveRequest): Promise<SaveOutcome> {
+    h.now = NOW + seconds * SECOND;
+    return h.core.saveVersion(FILE, request);
+  }
+
+  /** A window with `mergeWindow` on, whose first save of FILE (asked as allowed) is written at NOW and opens the window. */
+  async function openWindow(): Promise<Harness> {
+    const { h } = window({ mergeWindow: WINDOW_S });
+    const first = savedVersion(await arrive(h, 0, automatic('save', 'first\n', 'allowed')));
+    assert.equal(first.version.versionPath, mainAt(0), 'setup: the first save was not written at NOW');
+    return h;
+  }
+
+  /** Asks for `request` of FILE at NOW plus `seconds` and fails unless the window holds it. */
+  async function hold(h: Harness, seconds: number, request: SaveRequest): Promise<void> {
+    assert.deepEqual(plain(await arrive(h, seconds, request)), { saved: false, reason: 'deferred' }, 'setup: the request was not held');
+    assert.equal(h.core.isHolding(), true, 'setup: nothing is held');
+  }
+
+  /** The files in FILE's version folder: the setup's version at T1 and the first save's, unless a test adds more. */
+  function folderFiles(h: Harness): string[] {
+    return h.fs.relativeFiles(HIST_DIR);
+  }
+
+  /** What the folder holds when nothing but the first save was written. */
+  const ONLY_FIRST = [`main_${T1}.ts`, `main_${NOW_STAMP}.ts`];
+
+  it('HK-40: a save asked as allowed that reaches an open window after exclude gained the file is not held and says eligibilityChanged', async () => {
+    const h = await openWindow();
+    excludeFile(h);
+
+    const outcome = await arrive(h, 2, automatic('save', 'second\n', 'allowed', 2));
+
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
+    assert.equal(h.core.isHolding(), false, 'the save is held for the end of the window');
+  });
+
+  it("HK-40: a disk capture asked as allowed that reaches an open window after enabled turned to never leaves nothing to write at the window's end", async () => {
+    const h = await openWindow();
+    disableHistory(h);
+
+    await arrive(h, 2, automatic('disk', 'changed on disk\n', 'allowed', 2));
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.deepEqual(folderFiles(h), ONLY_FIRST);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it("HK-40: a save held as allowed writes nothing at the window's end when exclude gained the file meanwhile", async () => {
+    const h = await openWindow();
+    await hold(h, 2, automatic('save', 'second\n', 'allowed', 2));
+    excludeFile(h);
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.deepEqual(folderFiles(h), ONLY_FIRST);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it("HK-40: a disk capture held as allowed writes nothing at the window's end when enabled turned to never meanwhile", async () => {
+    const h = await openWindow();
+    await hold(h, 2, automatic('disk', 'changed on disk\n', 'allowed', 2));
+    disableHistory(h);
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.deepEqual(folderFiles(h), ONLY_FIRST);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it('HK-40: a save held as allowed writes nothing when a checkpoint ends the window after exclude gained the file, and the checkpoint is kept', async () => {
+    const h = await openWindow();
+    await hold(h, 2, automatic('save', 'second\n', 'allowed', 2));
+    excludeFile(h);
+
+    savedVersion(await arrive(h, 3, { kind: 'checkpoint', force: true, content: utf8('checkpoint\n'), time: NOW + 3 * SECOND }));
+
+    assert.equal(h.fs.text(mainAt(2)), undefined, 'the held save was written');
+    assert.equal(h.fs.text(mainAt(3)), 'checkpoint\n');
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it('HK-40: flushHeld writes nothing of a save held as allowed after exclude gained the file', async () => {
+    const h = await openWindow();
+    await hold(h, 2, automatic('save', 'second\n', 'allowed', 2));
+    excludeFile(h);
+
+    await h.core.flushHeld();
+
+    assert.deepEqual(folderFiles(h), ONLY_FIRST);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it("HK-40: a save held as allowed is written at the window's end when the file still gets history", async () => {
+    const h = await openWindow();
+    await hold(h, 2, automatic('save', 'second ✓\n', 'allowed', 2));
+    // Another pattern comes; FILE still gets history.
+    h.settings = { ...h.settings, exclude: [...h.settings.exclude, '**/*.md'] };
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.equal(h.fs.text(mainAt(2)), 'second ✓\n');
   });
 });

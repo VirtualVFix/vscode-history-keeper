@@ -2,15 +2,19 @@
 // quiet agent checkpoints (`notePlainChange` with fake timers, and `sweep`). Both crossed with name clashes, a migration
 // stopped after each step, batches, a checkpoint deleted before its claim, and the HK-06 host gap on the claim.
 import * as assert from 'node:assert/strict';
+import * as path from 'node:path';
 import { lockPathOf } from '../../../src/core/archive/names';
 import { ArchiveError } from '../../../src/core/archive/ports';
 import type { SaveOutcome } from '../../../src/contracts';
+import { ArchiveIntake } from '../../../src/core/storage/archiveIntake';
+import { ArchiveStore } from '../../../src/core/storage/archiveStore';
 import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import { track, until } from '../archive/lockTestKit';
-import type { FsCall } from './fakeFileSystem';
+import { FakeFileSystem, RecordingLog, type FsCall } from './fakeFileSystem';
 import { settle } from './fakeTimers';
 import {
   ALPHA,
+  ArchiveKit,
   ALPHA_HASH,
   DATA,
   DAY,
@@ -1729,5 +1733,333 @@ describe('HistoryCore.migrate: flushHeld and dispose while a pass waits on a loc
     const waited = h.archive.clock.time - started;
     assert.ok(waited <= 800, `the pass waited ${waited} ms of the archive clock after dispose`);
     assertPlainKept(h, [MAIN_DEC]);
+  });
+});
+
+// HK-37: the migration's batches are bounded by bytes, not only by count.
+
+/** The batch byte budget the HK-37 tests give the intake: three small pairs fit, the oversized version alone doesn't. */
+const BATCH_BUDGET = 1000;
+
+/** An intake on its own store over a fake disk, with the batch byte budget set, as `HistoryCore` would build it. */
+interface IntakeRig {
+  readonly fs: FakeFileSystem;
+  readonly kit: ArchiveKit;
+  readonly store: ArchiveStore;
+  readonly intake: ArchiveIntake;
+}
+
+/**
+ * The rig for the alpha root. The budget goes in as the intake's own tunables, `tunables: { maxBatchBytes }` on its deps
+ * (the HK-37 seam). The deps are built as a variable rather than a literal, so this file compiles before the field exists.
+ */
+function intakeRig(): IntakeRig {
+  const fs = new FakeFileSystem();
+  const log = new RecordingLog();
+  const kit = new ArchiveKit(fs, {});
+  const store = new ArchiveStore({ config: kit.deps({}), fs, rawFs: fs, path: path.posix, log, roots: () => [ROOT] });
+  const deps = { fs, path: path.posix, log, store, now: () => NOW, stopped: () => false, tunables: { maxBatchBytes: BATCH_BUDGET } };
+  return { fs, kit, store, intake: new ArchiveIntake(deps) };
+}
+
+/** A migration of the alpha root through the rig, as `HistoryCore` runs one: the walk, then each batch. */
+async function migrateRig(rig: IntakeRig): Promise<void> {
+  const plan = await rig.intake.collect(ROOT, 'all');
+  for (const batch of plan.batches) {
+    await rig.intake.runBatch(ROOT, batch);
+  }
+}
+
+/** What the rig's migration held in memory: the most bytes read between two appends, and the bytes each append got. */
+interface BatchBytes {
+  peakLoaded: number;
+  readonly appended: number[];
+}
+
+/**
+ * Records the bytes the intake reads from plain files outside an append (the pairs it loads for the next one), and the
+ * bytes of the pairs each append of the store gets. Reads during an append (the claims' checks) don't count.
+ */
+function recordBatchBytes(rig: IntakeRig): BatchBytes {
+  const record: BatchBytes = { peakLoaded: 0, appended: [] };
+  let loaded = 0;
+  let appending = 0;
+  const readFile = rig.fs.readFile.bind(rig.fs);
+  rig.fs.readFile = async (filePath: string): Promise<Uint8Array> => {
+    const data = await readFile(filePath);
+    if (appending === 0) {
+      loaded += data.byteLength;
+      record.peakLoaded = Math.max(record.peakLoaded, loaded);
+    }
+    return data;
+  };
+  const appendPairs = rig.store.appendPairs.bind(rig.store);
+  rig.store.appendPairs = async (root, month, pairs, control) => {
+    record.appended.push(pairs.reduce((sum, pair) => sum + pair.data.byteLength + (pair.sidecar?.byteLength ?? 0), 0));
+    appending += 1;
+    try {
+      return await appendPairs(root, month, pairs, control);
+    } finally {
+      appending -= 1;
+      loaded = 0;
+    }
+  };
+  return record;
+}
+
+describe('HK-37: a migration batch is bounded by bytes', () => {
+  /** A version of 1,500 bytes, over the budget on its own. */
+  const BIG = `${DIR}/big_${T1}.ts`;
+  const BIG_ENTRY = `src/big_${T1}.ts`;
+  /** Six labeled pairs of about 300 bytes each: three fit the budget. */
+  const NEIGHBORS = Array.from({ length: 6 }, (_, i) => ({
+    plain: `${DIR}/n${i}_${T1}.ts`,
+    entry: `src/n${i}_${T1}.ts`,
+    text: `neighbor ${i} `.padEnd(250, '.'),
+    sidecar: sidecarText({ kind: 'checkpoint', note: `neighbor ${i}` }),
+  }));
+
+  /** The rig with the oversized version and its six neighbors as plain files. */
+  function seeded(): IntakeRig {
+    const rig = intakeRig();
+    rig.fs.writeOutside(BIG, 'x'.repeat(1500));
+    for (const neighbor of NEIGHBORS) {
+      rig.fs.writeOutside(neighbor.plain + META, neighbor.sidecar);
+      rig.fs.writeOutside(neighbor.plain, neighbor.text);
+    }
+    return rig;
+  }
+
+  it('HK-37: never reads a version larger than the batch byte budget', async () => {
+    const rig = seeded();
+    await migrateRig(rig);
+    assert.deepEqual(
+      rig.fs.callsOf('readFile').filter((call) => call.path === BIG),
+      [],
+    );
+  });
+
+  it('HK-37: leaves a version larger than the batch byte budget plain and out of the archive', async () => {
+    const rig = seeded();
+    await migrateRig(rig);
+    assert.equal(rig.fs.text(BIG), 'x'.repeat(1500));
+    assert.deepEqual(
+      ((await rig.kit.names(ARCHIVE)) ?? []).filter((name) => name.startsWith(BIG_ENTRY)),
+      [],
+    );
+  });
+
+  it('HK-37: moves every pair next to an oversized version into the archive', async () => {
+    const rig = seeded();
+    await migrateRig(rig);
+    const names = (await rig.kit.names(ARCHIVE)) ?? [];
+    assert.deepEqual(
+      NEIGHBORS.flatMap((neighbor) => [neighbor.entry, neighbor.entry + META]).filter((name) => !names.includes(name)),
+      [],
+    );
+    assert.deepEqual(
+      NEIGHBORS.flatMap((neighbor) => [neighbor.plain, neighbor.plain + META]).filter((filePath) => rig.fs.isFile(filePath)),
+      [],
+    );
+  });
+
+  it('HK-37: loads at most the batch byte budget of plain files before each append', async () => {
+    const rig = seeded();
+    const record = recordBatchBytes(rig);
+    await migrateRig(rig);
+    assert.ok(record.appended.length > 0, 'setup: the migration never appended');
+    assert.ok(record.peakLoaded <= BATCH_BUDGET, `the migration loaded ${record.peakLoaded} bytes before one append`);
+  });
+
+  it('HK-37: hands each append pairs of at most the batch byte budget, sidecars counted', async () => {
+    const rig = seeded();
+    const record = recordBatchBytes(rig);
+    await migrateRig(rig);
+    assert.ok(record.appended.length > 0, 'setup: the migration never appended');
+    assert.deepEqual(
+      record.appended.filter((bytes) => bytes > BATCH_BUDGET),
+      [],
+    );
+  });
+});
+
+describe('HK-37: a batch that no empty part can hold whole', () => {
+  /** Part capacity: two of the versions fit one part, three don't. */
+  const CAPACITY = 5000;
+  /** Bytes of each version: random, so they are stored as they are. */
+  const SIZE = 2000;
+  const VERSIONS = ['p0', 'p1', 'p2'].map((name) => ({ plain: `${DIR}/${name}_${T1}.ts`, entry: `src/${name}_${T1}.ts` }));
+  /** The parts a split batch may need, and a spare one. */
+  const USABLE_PARTS = [ARCHIVE, PART_2, `${ROOT}/history-2026-12.3.zip`];
+
+  /** `size` bytes that don't deflate: an LCG from `seed`. */
+  function noise(seed: number, size: number): Uint8Array {
+    const bytes = new Uint8Array(size);
+    let state = seed;
+    for (let i = 0; i < size; i += 1) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      bytes[i] = state >>> 24;
+    }
+    return bytes;
+  }
+
+  /** A harness with a small part capacity and the three versions as plain files. */
+  function seeded(): ArchiveHarness {
+    const h = archived({}, { tunables: { maxBytes: CAPACITY } });
+    VERSIONS.forEach((version, i) => writePlain(h, version.plain, noise(i + 1, SIZE)));
+    return h;
+  }
+
+  it('HK-37: moves every version of the batch into the parts of its month, split across them', async () => {
+    const h = seeded();
+    await h.core.migrate();
+    const names: string[] = [];
+    for (const part of USABLE_PARTS) {
+      names.push(...((await h.archive.names(part)) ?? []));
+    }
+    assert.deepEqual(names.sort(), VERSIONS.map((version) => version.entry).sort());
+    assert.deepEqual(
+      VERSIONS.map((version) => version.plain).filter((filePath) => h.fs.isFile(filePath)),
+      [],
+    );
+  });
+
+  it('HK-37: takes the lock of no part past the third for a batch that no empty part can hold whole', async () => {
+    const h = seeded();
+    await h.core.migrate();
+    const laterLocks = new Set(Array.from({ length: 61 }, (_, n) => lockPathOf(`${ROOT}/history-2026-12.${n + 4}.zip`)));
+    assert.deepEqual(
+      h.archive.files.callsOf('createExclusive').filter((call) => laterLocks.has(call.path)),
+      [],
+    );
+  });
+
+  it('HK-37: keeps every part it writes within the part capacity', async () => {
+    const h = seeded();
+    await h.core.migrate();
+    for (const part of USABLE_PARTS) {
+      const size = h.fs.bytes(part)?.byteLength ?? 0;
+      assert.ok(size <= CAPACITY, `${part} has ${size} bytes`);
+    }
+  });
+});
+
+// HK-47: the sweep admits a pair only as it still is when its bytes are loaded.
+
+/**
+ * Runs `action` once, between the sweep's selection of the pair at `versionPath` and the load of its bytes: right before
+ * the first look at either of its files after the selection read its sidecar. The look then sees the disk as `action`
+ * left it.
+ */
+function betweenSelectionAndLoad(h: ArchiveHarness, versionPath: string, action: () => void): { readonly ran: () => boolean } {
+  let selected = false;
+  let ran = false;
+  h.fs.onNext(
+    ['stat', 'readFile'],
+    (call) => {
+      if (!selected) {
+        selected = call.op === 'readFile' && call.path === versionPath + META;
+        return false;
+      }
+      return call.path === versionPath || call.path === versionPath + META;
+    },
+    () => {
+      ran = true;
+      action();
+    },
+  );
+  return { ran: () => ran };
+}
+
+/** The entries of the checkpoint `AG` (version and sidecar) that December's archive holds. */
+async function checkpointEntries(h: ArchiveHarness): Promise<string[]> {
+  return (await sortedNames(h, ARCHIVE)).filter((name) => name.startsWith(AG_ENTRY));
+}
+
+describe('HK-47: a pair that changed between the sweep selection and the load', () => {
+  it("HK-47: leaves a pair plain when a user's checkpoint label replaced its agent label before the load", async () => {
+    const h = archived();
+    writeCheckpoint(h);
+    const hook = betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG + META, LABEL));
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sweep never looked at the checkpoint after selecting it');
+    assert.equal(h.fs.text(AG), AG_TEXT);
+    assert.equal(h.fs.text(AG + META), LABEL);
+    assert.deepEqual(await checkpointEntries(h), []);
+  });
+
+  it('HK-47: leaves a pair plain when its version was rewritten with the same bytes before the load', async () => {
+    const h = archived();
+    writeCheckpoint(h);
+    const hook = betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG, AG_TEXT, h.now));
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sweep never looked at the checkpoint after selecting it');
+    assert.equal(h.fs.text(AG), AG_TEXT);
+    assert.equal(h.fs.text(AG + META), AGENT_LABEL);
+    assert.deepEqual(await checkpointEntries(h), []);
+  });
+
+  it('HK-47: leaves a pair plain when its sidecar was rewritten with the same bytes before the load', async () => {
+    const h = archived();
+    writeCheckpoint(h);
+    const hook = betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG + META, AGENT_LABEL, h.now));
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sweep never looked at the checkpoint after selecting it');
+    assert.equal(h.fs.text(AG), AG_TEXT);
+    assert.equal(h.fs.text(AG + META), AGENT_LABEL);
+    assert.deepEqual(await checkpointEntries(h), []);
+  });
+
+  it('HK-47: sweeps a pair rewritten before the load on a later pass, once it has been quiet for 2 s', async () => {
+    const h = archived();
+    writeCheckpoint(h);
+    betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG, AG_TEXT, h.now));
+    await h.core.sweep();
+    assert.equal(h.fs.text(AG), AG_TEXT, 'setup: the first pass took the pair it saw rewritten');
+    h.now = NOW + 3 * SECOND;
+    await h.core.sweep();
+    assert.ok(checkpointGone(h), 'the later pass left the quiet checkpoint plain');
+    assert.deepEqual(await checkpointEntries(h), [AG_ENTRY, AG_ENTRY + META]);
+  });
+
+  it('HK-47: sweeps an unchanged agent pair of the same batch while the relabeled one stays plain', async () => {
+    const h = archived();
+    const other = `${DIR}/util_${T_AG}.ts`;
+    const otherEntry = `src/util_${T_AG}.ts`;
+    writeCheckpoint(h);
+    writePlain(h, other, 'another agent checkpoint', AGENT_LABEL);
+    const hook = betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG + META, LABEL));
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sweep never looked at the checkpoint after selecting it');
+    assert.equal(h.fs.isFile(other), false, 'the unchanged agent checkpoint was not swept');
+    assert.deepEqual(
+      (await sortedNames(h, ARCHIVE)).filter((name) => name.startsWith(otherEntry)),
+      [otherEntry, otherEntry + META],
+    );
+    assert.equal(h.fs.text(AG + META), LABEL);
+    assert.deepEqual(await checkpointEntries(h), []);
+  });
+
+  it("HK-47: the watcher's sweep leaves a pair plain when a user's checkpoint label replaced its agent label before the load", async () => {
+    const h = archived();
+    writeCheckpoint(h, NOW);
+    const hook = betweenSelectionAndLoad(h, AG, () => h.fs.writeOutside(AG + META, LABEL));
+    h.core.notePlainChange(AG);
+    await h.timers.advanceTo(NOW + 2 * SECOND);
+    await waitFor(() => hook.ran(), 'the sweep looked at the checkpoint after selecting it');
+    await settleLonger();
+    assert.equal(h.fs.text(AG), AG_TEXT);
+    assert.equal(h.fs.text(AG + META), LABEL);
+    assert.deepEqual(await checkpointEntries(h), []);
+  });
+
+  it('HK-47: still sweeps an agent pair that nothing changed between the selection and the load', async () => {
+    const h = archived();
+    writeCheckpoint(h);
+    const hook = betweenSelectionAndLoad(h, AG, () => undefined);
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sweep never looked at the checkpoint after selecting it');
+    assert.ok(checkpointGone(h), 'the unchanged agent checkpoint was not swept');
+    assert.deepEqual(await checkpointEntries(h), [AG_ENTRY, AG_ENTRY + META]);
   });
 });

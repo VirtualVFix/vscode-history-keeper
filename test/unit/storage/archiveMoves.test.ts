@@ -7,6 +7,7 @@ import * as assert from 'node:assert/strict';
 import type { ProjectInfo } from '../../../src/model';
 import { zipBytes, type ZipItem } from '../archive/lockTestKit';
 import { ARCHIVE_WRITE_OPS, portError, type ArchiveCall } from './fakeArchiveFiles';
+import type { FsCall } from './fakeFileSystem';
 import {
   ALPHA,
   ALPHA_HASH,
@@ -15,6 +16,7 @@ import {
   DATA,
   FALLBACK,
   harness,
+  isStagedCopyOf,
   pathsOf,
   plain,
   sidecarText,
@@ -1155,5 +1157,114 @@ describe('HistoryCore archives: a file error while archived versions are extract
     await h.core.moveHistory(SRC, BETA_SRC).catch(() => undefined);
     assert.equal(h.fs.text(`${BETA_FOLDER_ROOT}/src/main_${T1}.ts`), 'plain one', 'setup: the plain version should have moved');
     assert.deepEqual(plain(h.changes), [{ sourcePaths: [SRC, BETA_SRC] }]);
+  });
+});
+
+describe('HistoryCore archives: a destination failure after the label of an extracted version was placed, then a retry (HK-28)', () => {
+  const TARGET = `${BETA_ROOT}/src/main_${T2}.ts`;
+  const LABEL_PATH = TARGET + META;
+  const FOREIGN = sidecarText({ kind: 'checkpoint', note: 'someone else', source: 'agent' });
+
+  /** Archives off: alpha's December holds an agent checkpoint of main.ts (T2) next to util.ts, November holds T_NOV; main.ts moved to beta. */
+  function seeded(): ArchiveHarness {
+    const h = archived({ settings: { storageArchive: 'off' } });
+    h.archive.plant(ARCHIVE, [
+      { name: entry('main', T2), data: 'archived two' },
+      { name: entry('main', T2) + META, data: AGENT },
+      { name: entry('util', T2), data: 'util' },
+    ]);
+    h.archive.plant(NOVEMBER, [{ name: entry('main', T_NOV), data: 'november' }]);
+    h.fs.writeOutside(BETA_SRC, 'moved to beta');
+    return h;
+  }
+
+  /** What the injected failure saw. */
+  interface InjectedFailure {
+    fired: boolean;
+    labelPlaced: boolean;
+  }
+
+  /**
+   * Makes the first step that writes or publishes the version at TARGET (its staged write, an exclusive create of it, a
+   * rename or a link onto it) fail once with EIO, as a destination disk error does, and records whether the version's label
+   * was in place at that moment.
+   */
+  function failVersionOnce(h: ArchiveHarness): InjectedFailure {
+    const failure: InjectedFailure = { fired: false, labelPlaced: false };
+    const isStaged = isStagedCopyOf(TARGET);
+    const writesVersion = (call: FsCall): boolean =>
+      ((call.op === 'writeFile' || call.op === 'createNew') && (call.path === TARGET || isStaged(call))) ||
+      ((call.op === 'rename' || call.op === 'linkNew') && call.to === TARGET);
+    h.fs.onNext(['writeFile', 'createNew', 'rename', 'linkNew'], writesVersion, () => {
+      failure.fired = true;
+      failure.labelPlaced = h.fs.text(LABEL_PATH) === AGENT;
+      throw Object.assign(new Error(`EIO: injected destination failure at ${TARGET}`), { code: 'EIO' });
+    });
+    return failure;
+  }
+
+  /** The first attempt of the move, which meets the failure once the label is in place. */
+  async function failedAttempt(h: ArchiveHarness): Promise<void> {
+    const failure = failVersionOnce(h);
+    await h.core.moveHistory(SRC, BETA_SRC).catch(() => undefined);
+    assert.ok(failure.fired && failure.labelPlaced, `setup: the version's placement should have failed after its label was placed: ${JSON.stringify(failure)}`);
+  }
+
+  it('HK-28: takes back the label it placed when placing the version fails, and parks no copy of it', async () => {
+    const h = seeded();
+    await failedAttempt(h);
+    assert.deepEqual(
+      h.fs.filePaths(BETA_ROOT).filter((filePath) => h.fs.text(filePath) === AGENT),
+      [],
+    );
+  });
+
+  it('HK-28: a retry after the failure places the exact version and label at the destination', async () => {
+    const h = seeded();
+    await failedAttempt(h);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual({ version: h.fs.text(TARGET), label: h.fs.text(LABEL_PATH) }, { version: 'archived two', label: AGENT });
+  });
+
+  it('HK-28: a retry after the failure lists the moved versions under the new path with their kind, note and source', async () => {
+    const h = seeded();
+    await failedAttempt(h);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(await metaOf(h, BETA_SRC), [
+      [T2, 'checkpoint', 'agent step', 'agent'],
+      [T_NOV, 'save', null, null],
+    ]);
+  });
+
+  it('HK-28: a retry after the failure takes the moved versions out of the source archives', async () => {
+    const h = seeded();
+    await failedAttempt(h);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual({ december: await namesIn(h, ARCHIVE), november: h.fs.isFile(NOVEMBER) }, { december: [entry('util', T2)], november: false });
+  });
+
+  it('HK-28: a retry finishes a placement whose own label could not be taken back after the failure', async () => {
+    const h = seeded();
+    // The take-back of the label fails too, so the label the first attempt wrote stays at the destination.
+    h.fs.onNext(['rename', 'deleteFile'], (call: FsCall) => call.path === LABEL_PATH, () => {
+      throw Object.assign(new Error(`EIO: injected failure at ${LABEL_PATH}`), { code: 'EIO' });
+    });
+    await failedAttempt(h);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(
+      { version: h.fs.text(TARGET), label: h.fs.text(LABEL_PATH), december: await namesIn(h, ARCHIVE) },
+      { version: 'archived two', label: AGENT, december: [entry('util', T2)] },
+    );
+  });
+
+  it('HK-28: a retry keeps a different label that arrived at the destination after the failure, and the version stays in the source archive', async () => {
+    const h = seeded();
+    await failedAttempt(h);
+    h.fs.writeOutside(LABEL_PATH, FOREIGN);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(
+      { label: h.fs.text(LABEL_PATH), version: h.fs.isFile(TARGET), december: await namesIn(h, ARCHIVE) },
+      { label: FOREIGN, version: false, december: [entry('main', T2), entry('main', T2) + META, entry('util', T2)] },
+    );
   });
 });

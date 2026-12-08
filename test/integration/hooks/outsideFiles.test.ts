@@ -1,19 +1,35 @@
 // Watched outside files (`historyKeeper.watchOutsideFiles`): a file outside every workspace folder that is open in a
 // tab, or got a version in this window, gets a `disk` version when another program changes it. One watcher per parent
 // folder sees the other files there too, and their events are dropped before any rule or burst count. Each test sets
-// `mergeWindow` to 0, so the time window never holds a version back.
+// `mergeWindow` to 0, so the time window never holds a version back. A file that leaves the watched set takes its
+// pending capture with it (HK-43), and a checkpoint of an outside file keeps it watched like a save does (HK-54).
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { Uri, window, workspace } from 'vscode';
+import { commands, Uri, window, workspace, type FileStat } from 'vscode';
+import { COMMANDS } from '../../../src/constants';
 import { EXPECTED_WRITE_MS } from '../../../src/core/rules/expectedWrites';
 import { DEFAULT_SETTINGS } from '../../../src/model';
-import { Cleanup, closeAllEditors, editAndSave, hooksFixture, outsidePath, sleep, versionsOf, waitFor, type HooksFixture } from './helpers';
+import { stubInput, stubTooLarge } from '../commands/helpers';
+import {
+  Cleanup,
+  closeAllEditors,
+  editAndSave,
+  hooksFixture,
+  outsidePath,
+  recordMessages,
+  replaceWorkspaceFs,
+  sleep,
+  versionsOf,
+  waitFor,
+  type HooksFixture,
+} from './helpers';
 import {
   assertNoChangeSeen,
   freshFolder,
   hasVersionWith,
   replaceAtomically,
+  sawChange,
   storedRecent,
   untilNotWatched,
   untilWatched,
@@ -401,5 +417,288 @@ describe('outside files: the watched set and the recent list', function () {
     await settle(fixture.hooks, 1000);
     assert.ok(storedRecent(fixture.hooks).includes(gone), `${gone} left the recent list when a tab closed`);
     assert.ok(!storedRecent(fixture.hooks).includes(other), `${other} joined the recent list without a version`);
+  });
+
+  /** The recent list as `workspaceState` holds it, or empty when it holds none yet. */
+  function recentList(): readonly unknown[] {
+    const stored = fixture.hooks.storedOutsideFiles();
+    return Array.isArray(stored) ? stored : [];
+  }
+
+  /** Opens `path` in the active editor and runs Save Checkpoint on it, with a note and without any message shown. */
+  async function checkpointOf(path: string): Promise<void> {
+    await window.showTextDocument(await workspace.openTextDocument(Uri.file(path)));
+    stubInput(cleanup, fixture.hooks, 'before the agent edits');
+    recordMessages(cleanup, fixture.hooks);
+    await commands.executeCommand(COMMANDS.saveCheckpoint);
+    await fixture.hooks.idle();
+  }
+
+  it('HK-54: puts an outside file in the recent list when a checkpoint of it is saved', async () => {
+    const file = outsideFile('checkpoint.txt');
+
+    await checkpointOf(file);
+    const kinds = (await versionsOf(fixture.store, file)).map((version) => version.kind);
+    assert.deepEqual(kinds, ['checkpoint'], 'setup not reached: Save Checkpoint kept no checkpoint');
+
+    await waitFor(() => recentList().includes(file), `${file} to join the recent list after its checkpoint`, 5000);
+    assert.deepEqual(ownRecent(), [file]);
+  });
+
+  it('HK-54: keeps a disk version of an outside file changed on disk after a checkpoint of it was saved and its tab closed', async () => {
+    const { store, hooks } = fixture;
+    const file = outsideFile('checkpoint-closed.txt');
+    await checkpointOf(file);
+    const kinds = (await versionsOf(store, file)).map((version) => version.kind);
+    assert.deepEqual(kinds, ['checkpoint'], 'setup not reached: Save Checkpoint kept no checkpoint');
+    await closeAllEditors();
+    // The watched set is rebuilt after the tab closed.
+    await settle(hooks, 1000);
+
+    const text = 'changed by an agent after the checkpoint\n';
+    const from = hooks.logged.length;
+    const deadline = Date.now() + 8000;
+    // A write the watcher may miss is written again, as `writeUntilSeen` does, but a file nobody watches fails here.
+    while (!sawChange(hooks, file, from) && Date.now() < deadline) {
+      writeLanded(file, text);
+      await sleep(1000);
+    }
+    assert.ok(sawChange(hooks, file, from), `no change on disk of ${file} was looked at: it left the watched set when its tab closed`);
+
+    await waitForDiskVersion(store, file, text);
+  });
+
+  it('HK-54: leaves an outside file out of the recent list when its checkpoint keeps nothing', async () => {
+    const file = outsideFile('checkpoint-refused.txt');
+    stubTooLarge(cleanup, fixture.store, 'checkpoint');
+
+    await checkpointOf(file);
+    await settle(fixture.hooks, 500);
+
+    assert.ok(!recentList().includes(file), `${file} joined the recent list without a version`);
+  });
+
+  it('HK-54: leaves a file inside a workspace folder out of the recent list when a checkpoint of it is saved', async () => {
+    const inside = hooksFile('alpha', 'hk54-checkpoint-inside', '.txt');
+    cleanup.writeFile(fixture.store, inside, 'inside\n');
+
+    await checkpointOf(inside);
+    const kinds = (await versionsOf(fixture.store, inside)).map((version) => version.kind);
+    assert.deepEqual(kinds, ['checkpoint'], 'setup not reached: Save Checkpoint kept no checkpoint');
+    await settle(fixture.hooks, 500);
+
+    assert.ok(!recentList().includes(inside), `${inside} is in the recent list`);
+  });
+});
+
+describe('outside files: leaving the watched set while a change waits (HK-43)', function () {
+  // A control change, then a change whose capture waits behind a held stat, and the burst hold after it.
+  this.timeout(45000);
+  const cleanup = new Cleanup();
+  let fixture: HooksFixture;
+  let folder: string;
+  /** Opens the gate of the running test, so `idle()` can't hang on it when the test fails early. */
+  let openGate: (() => void) | undefined;
+
+  before(async () => {
+    fixture = await hooksFixture();
+  });
+
+  beforeEach(async function () {
+    await closeAllEditors();
+    await cleanup.setting('mergeWindow', 0);
+    await cleanup.setting('enabled', 'always');
+    await cleanup.setting('captureExternalChanges', 'tracked');
+    const name = uniqueName((this.currentTest?.title ?? 'test').replace(/[^a-z]+/gi, '-').slice(0, 24), '');
+    folder = freshFolder(cleanup, outsidePath('watch'), name);
+  });
+
+  afterEach(async () => {
+    try {
+      openGate?.();
+      openGate = undefined;
+      await fixture.hooks.idle();
+      await closeAllEditors();
+    } finally {
+      await cleanup.run();
+    }
+  });
+
+  /** A new file in this test's outside folder, holding `text`, removed with its history on clean-up. */
+  function outsideFile(name: string, text = 'first\n'): string {
+    const file = Uri.file(nodePath.join(folder, name)).fsPath;
+    cleanup.writeFile(fixture.store, file, text);
+    return file;
+  }
+
+  /** Opens `path` in a tab of its own and waits until it is watched. */
+  async function openWatched(path: string): Promise<void> {
+    await window.showTextDocument(await workspace.openTextDocument(Uri.file(path)), { preview: false });
+    await untilWatched(fixture.hooks, path);
+  }
+
+  /** Proves the watcher of `path` works: a change gets a `disk` version. */
+  async function control(path: string): Promise<void> {
+    await writeUntilSeen(fixture.hooks, path, 'control change\n');
+    await waitForDiskVersion(fixture.store, path, 'control change\n');
+  }
+
+  /** A hold on the extension's `workspace.fs.stat` calls of one file, and a count of its `workspace.fs.readFile` calls. */
+  interface FileGate {
+    /** From now on, every stat of the file waits until `open()`. */
+    hold(): void;
+    /** How many stats of the file wait now. */
+    waiting(): number;
+    /** How many reads of the file came in so far. */
+    reads(): number;
+    /** Lets the held stats go on, and every later one straight through. */
+    open(): void;
+  }
+
+  /**
+   * Replaces `workspace.fs.stat` and `workspace.fs.readFile` for `path`. Disk capture stats a file when its event comes
+   * and again before it reads it, so a held stat keeps a capture from seeing the file until the test says so.
+   */
+  function gateFile(path: string): FileGate {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let holding = false;
+    let waiting = 0;
+    let reads = 0;
+    const isFile = (uri: Uri): boolean => uri.scheme === 'file' && uri.fsPath === path;
+    replaceWorkspaceFs(cleanup, (real) => ({
+      stat: async (uri: Uri): Promise<FileStat> => {
+        if (holding && isFile(uri)) {
+          waiting += 1;
+          try {
+            await gate;
+          } finally {
+            waiting -= 1;
+          }
+        }
+        return real.stat(uri);
+      },
+      readFile: async (uri: Uri): Promise<Uint8Array> => {
+        if (isFile(uri)) {
+          reads += 1;
+        }
+        return real.readFile(uri);
+      },
+    }));
+    const open = (): void => {
+      holding = false;
+      release();
+    };
+    openGate = open;
+    return {
+      hold: () => {
+        holding = true;
+      },
+      waiting: () => waiting,
+      reads: () => reads,
+      open,
+    };
+  }
+
+  it('HK-43: keeps no disk version of bytes written after watching outside files was turned off while an earlier change waited for its quiet time', async () => {
+    const { store, hooks } = fixture;
+    const file = outsideFile('quiet.txt');
+    await openWatched(file);
+    await control(file);
+    const gate = gateFile(file);
+
+    await writeUntilSeen(hooks, file, 'changed while watched\n');
+    // The change waits for its quiet time. From here its capture can't look at the file until the gate opens, whether the
+    // quiet time ends before the opt-out or after it.
+    gate.hold();
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, file);
+    writeLanded(file, 'written after watching was turned off\n');
+    gate.open();
+    await settle(hooks, 3000);
+
+    assert.equal(await hasVersionWith(store, file, 'written after watching was turned off\n'), false, 'the bytes written after the opt-out got a disk version');
+  });
+
+  it('HK-43: keeps no disk version of bytes a capture read before watching outside files was turned off during its burst hold', async () => {
+    const { store, hooks } = fixture;
+    const file = outsideFile('burst-hold.txt');
+    await openWatched(file);
+    await control(file);
+    const gate = gateFile(file);
+    const readsBefore = gate.reads();
+    const from = hooks.logged.length;
+
+    await writeUntilSeen(hooks, file, 'read while watched\n');
+    await waitFor(() => gate.reads() > readsBefore, 'setup not reached: the capture to read the file', 5000);
+    // The capture now holds the bytes until the burst window of the change closes, about two seconds from here.
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, file, 1500);
+    const decided = hooks.logged.slice(from).filter((line) => line.startsWith(`Capture of ${file} `));
+    assert.deepEqual(decided, [], 'setup not reached: the capture was decided before watching was turned off');
+    await settle(hooks, 3000);
+
+    assert.equal(await hasVersionWith(store, file, 'read while watched\n'), false, 'the capture kept its bytes after the file left the watched set');
+  });
+
+  it('HK-43: keeps no disk version of bytes written after the tab of an outside file closed while its change waited for its quiet time', async () => {
+    const { store, hooks } = fixture;
+    // Only open, never versioned: the tab is what keeps it watched.
+    const file = outsideFile('tab-only.txt');
+    await openWatched(file);
+    const gate = gateFile(file);
+
+    await writeUntilSeen(hooks, file, 'changed while open\n');
+    gate.hold();
+    await closeAllEditors();
+    await untilNotWatched(hooks, file);
+    writeLanded(file, 'written after the tab closed\n');
+    gate.open();
+    await settle(hooks, 3000);
+
+    assert.equal(await hasVersionWith(store, file, 'written after the tab closed\n'), false, 'the bytes written after the tab closed got a disk version');
+  });
+
+  it('HK-43: does not read an outside file whose change event was still being looked at when watching outside files was turned off', async () => {
+    const { hooks } = fixture;
+    const file = outsideFile('unread.txt');
+    await openWatched(file);
+    await control(file);
+    const gate = gateFile(file);
+
+    // Every stat of the file waits, so the event's own look at the file is still running when watching is turned off.
+    // The control showed that this file's watcher delivers its changes.
+    gate.hold();
+    writeLanded(file, 'changed just before the opt-out\n');
+    await waitFor(() => gate.waiting() > 0, 'setup not reached: the change event to reach disk capture', 8000);
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, file);
+    const readsAtOptOut = gate.reads();
+    gate.open();
+    // The quiet time, and the burst hold a capture would add.
+    await settle(hooks, 4000);
+
+    assert.equal(gate.reads() - readsAtOptOut, 0, 'the file was read after it left the watched set');
+  });
+
+  it('HK-43: keeps capturing a workspace file whose change waited for its quiet time while watching outside files was turned off', async () => {
+    const { store, hooks } = fixture;
+    const outside = outsideFile('withdrawn.txt');
+    await openWatched(outside);
+    const inside = hooksFile('alpha', 'hk43-inside', '.txt');
+    cleanup.writeFile(store, inside, 'inside\n');
+    await window.showTextDocument(await workspace.openTextDocument(Uri.file(inside)), { preview: false });
+    const gate = gateFile(inside);
+
+    await writeUntilSeen(hooks, inside, 'changed inside the workspace\n');
+    // The workspace file's capture waits too while the outside file leaves the watched set.
+    gate.hold();
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, outside);
+    gate.open();
+
+    await waitForDiskVersion(store, inside, 'changed inside the workspace\n');
   });
 });

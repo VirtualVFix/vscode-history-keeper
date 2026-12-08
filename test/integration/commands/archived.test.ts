@@ -12,7 +12,7 @@ import { formatVersionTime } from '../../../src/core/rules/timeFormat';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { Version } from '../../../src/model';
 import { historyUri } from '../../../src/shared/historyUri';
-import { Cleanup, closeAllEditors, hooksFixture, recordMessages } from '../hooks/helpers';
+import { Cleanup, closeAllEditors, hooksFixture, recordMessages, type UiCall } from '../hooks/helpers';
 import { assertArchived, rawFileHolds } from '../storage/archiveHelpers';
 import {
   addVersionBytes,
@@ -42,6 +42,7 @@ describe('commands on archived versions', () => {
   const cleanup = new Cleanup();
   let store: HistoryStore;
   let hooks: HooksTestHooks;
+  let messages: UiCall[];
 
   beforeEach(async () => {
     ({ store, hooks } = await hooksFixture());
@@ -49,7 +50,7 @@ describe('commands on archived versions', () => {
     await cleanup.setting('dateLocale', TEST_LOCALE);
     // Node writes in these tests must not turn into `disk` versions.
     await cleanup.setting('captureExternalChanges', 'off');
-    recordMessages(cleanup, hooks);
+    messages = recordMessages(cleanup, hooks);
   });
 
   afterEach(async () => {
@@ -178,17 +179,63 @@ describe('commands on archived versions', () => {
     assert.equal(fs.readFileSync(path, 'utf8'), PLAIN_TEXT);
   });
 
-  it('restores nothing when the archived version picked is gone and a plain version file has its time and name', async () => {
-    const { path, archived } = await plainAndArchivedTwins('twins-gone');
-    // The archived version is deleted while the confirmation is open, as another window could do.
+  /**
+   * Answers the first restore question Restore after running `change`, and returns the version paths of `path`, sorted,
+   * as they were right after it: the history the answer was given for. Any later question is cancelled.
+   */
+  function answerRestoreAfter(path: string, change: () => Promise<void>): { listed: readonly string[] | undefined } {
+    const atAnswer: { listed: readonly string[] | undefined } = { listed: undefined };
+    let asked = 0;
     cleanup.ui(hooks, 'confirm', async () => {
-      await store.deleteVersions([archived]);
+      asked += 1;
+      if (asked > 1) {
+        return false;
+      }
+      await change();
+      atAnswer.listed = (await store.listVersions(path)).map((version) => version.versionPath).sort();
       return true;
     });
+    return atAnswer;
+  }
+
+  /** Asserts that Restore wrote neither the file nor a version after the answer, and said that nothing was restored. */
+  async function assertNothingRestored(path: string, listedAtAnswer: readonly string[] | undefined): Promise<void> {
+    assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'another revision was restored in place of the one picked');
+    assert.ok(listedAtAnswer, 'setup: the restore question was not asked');
+    assert.deepEqual(
+      (await store.listVersions(path)).map((version) => version.versionPath).sort(),
+      listedAtAnswer,
+      'a version was written after the answer: Restore kept a safety version',
+    );
+    const warnings = messages.filter((call) => call.method === 'warn').map((call) => call.message);
+    assert.equal(warnings.length, 1, `no single warning: ${JSON.stringify(messages)}`);
+    assert.ok(warnings[0]?.endsWith(' Nothing was restored.'), `the warning doesn't end with "Nothing was restored.": ${warnings[0]}`);
+  }
+
+  it('HK-32: restores nothing and keeps no safety version when the archived version picked is gone and a plain version file has its time and name', async () => {
+    const { path, archived, plain } = await plainAndArchivedTwins('twins-gone');
+    // The archived version is deleted while the confirmation is open, as another window could do.
+    const atAnswer = answerRestoreAfter(path, () => store.deleteVersions([archived]));
 
     await commands.executeCommand(COMMANDS.restore, versionTarget(archived));
     await hooks.idle();
 
-    assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the plain version file was restored in place of the archived one');
+    assert.deepEqual(atAnswer.listed, [plain.versionPath], 'setup: the plain version file is not the only version left at the answer');
+    await assertNothingRestored(path, atAnswer.listed);
+  });
+
+  it('HK-32: restores nothing and keeps no safety version when the plain version file picked is gone and the archive holds another revision of its time and name', async () => {
+    const { path, archived, plain } = await plainAndArchivedTwins('twins-plain-gone');
+    // The plain version file is removed while the confirmation is open, as another tool could do.
+    const atAnswer = answerRestoreAfter(path, () => {
+      fs.rmSync(plain.versionPath);
+      return Promise.resolve();
+    });
+
+    await commands.executeCommand(COMMANDS.restore, versionTarget(plain));
+    await hooks.idle();
+
+    assert.deepEqual(atAnswer.listed, [archived.versionPath], 'setup: the archived version is not the only version left at the answer');
+    await assertNothingRestored(path, atAnswer.listed);
   });
 });

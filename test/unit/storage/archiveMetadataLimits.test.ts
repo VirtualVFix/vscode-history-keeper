@@ -1,0 +1,278 @@
+// HK-38: listing history reads sidecars (labels) only up to 64 KiB and keeps at most 1,000 characters of a note. A larger
+// sidecar, plain or archived, gives its version the default label without its bytes being read or inflated, and the rows
+// around it list as usual. The stored sidecar is never rewritten or cut. Every input here is synthetic.
+import * as assert from 'node:assert/strict';
+import type { Version } from '../../../src/model';
+import { zipLayout, type ZipItem } from '../archive/lockTestKit';
+import { ALPHA, NOW, sidecarText, utf8, type ArchiveHarness } from './helpers';
+import { archived, writePlain } from './intakeFakes';
+
+const ROOT = '/w/alpha/.history';
+const DIR = `${ROOT}/src`;
+const SRC = '/w/alpha/src/main.ts';
+const ARCHIVE = `${ROOT}/history-2026-12.zip`;
+const META = '.meta.json';
+
+const T1 = '20261201100000';
+const T2 = '20261202100000';
+
+/** A plain version of `main.ts`, its sidecar, and the same version as an archive entry. */
+const PLAIN = `${DIR}/main_${T1}.ts`;
+const PLAIN_SIDECAR = PLAIN + META;
+const ENTRY = `src/main_${T1}.ts`;
+const ARCHIVED = `${ARCHIVE}/${ENTRY}`;
+
+/** A version of `util.ts` with an ordinary label, next to the one under test. */
+const NEIGHBOR = `${DIR}/util_${T2}.ts`;
+const NEIGHBOR_ENTRY = `src/util_${T2}.ts`;
+const NEIGHBOR_LABEL = sidecarText({ kind: 'checkpoint', note: 'an ordinary label' });
+
+/** The most bytes of a sidecar that are read (the manager's limit). */
+const SIDECAR_LIMIT = 64 * 1024;
+/** The most characters of a note that are kept and shown (the manager's limit). */
+const NOTE_LIMIT = 1000;
+
+/** A sidecar of exactly `size` bytes: a checkpoint label with `note`, padded with spaces, which JSON allows after the value. */
+function paddedSidecar(size: number, note = 'a label past the limit'): string {
+  const text = JSON.stringify({ kind: 'checkpoint', note });
+  assert.ok(utf8(text).byteLength <= size, `setup: the label alone is larger than ${size} bytes`);
+  return text + ' '.repeat(size - utf8(text).byteLength);
+}
+
+/** The version at `versionPath` as the project listing (`listFiles`) shows it, or undefined when it isn't listed. */
+async function listedInProject(h: ArchiveHarness, versionPath: string): Promise<Version | undefined> {
+  const files = await h.core.listFiles(ALPHA);
+  return files.flatMap((file) => file.versions).find((version) => version.versionPath === versionPath);
+}
+
+/** The version at `versionPath` as the Current File listing (`listVersions`) of `main.ts` shows it. */
+async function listedForMain(h: ArchiveHarness, versionPath: string): Promise<Version | undefined> {
+  return (await h.core.listVersions(SRC)).find((version) => version.versionPath === versionPath);
+}
+
+/** Fails unless `version` is listed with the default label: a plain save, no note, no source. */
+function assertDefaultLabel(version: Version | undefined): void {
+  assert.ok(version !== undefined, 'the version is not listed');
+  assert.deepEqual({ kind: version.kind, note: version.note, source: version.source }, { kind: 'save', note: undefined, source: undefined });
+}
+
+/** The recorded reads of `archivePath` that start at `offset`: the local header read that comes before an entry's bytes. */
+function readsAt(h: ArchiveHarness, archivePath: string, offset: number): number {
+  return h.archive.files.readsOf(archivePath).filter((call) => call.position === offset).length;
+}
+
+/** Plants December's archive with `main.ts`'s version and its sidecar entry (stored), and returns where the sidecar entry starts. */
+function plantWithSidecar(h: ArchiveHarness, sidecar: string): number {
+  const items: ZipItem[] = [
+    { name: ENTRY, data: 'main, archived' },
+    { name: ENTRY + META, data: sidecar },
+  ];
+  const layout = zipLayout(items);
+  h.fs.writeOutside(ARCHIVE, layout.bytes);
+  const [, sidecarOffset] = layout.offsets;
+  assert.ok(sidecarOffset !== undefined, 'setup: the sidecar entry has no offset');
+  return sidecarOffset;
+}
+
+/**
+ * Writes December's archive through another window's archive layer, which deflates what shrinks: `main.ts`'s version and
+ * a sidecar of `sidecarBytes` bytes of padding, stored in far fewer. Returns where the sidecar entry starts.
+ */
+async function writeDeflatedSidecar(h: ArchiveHarness, sidecarBytes: number): Promise<number> {
+  h.fs.mkdirOutside(ROOT);
+  await h.archive.otherWindow().update(ARCHIVE, async (writer) => {
+    await writer.append(
+      [
+        { name: ENTRY, data: utf8('main, archived'), mtimeMs: NOW },
+        { name: ENTRY + META, data: utf8(paddedSidecar(sidecarBytes)), mtimeMs: NOW },
+      ],
+      'fail',
+    );
+  });
+  const entry = (await h.archive.directory(ARCHIVE))?.entries.find((candidate) => candidate.name === ENTRY + META);
+  assert.ok(entry !== undefined, 'setup: the archive holds no sidecar entry');
+  assert.equal(entry.size, sidecarBytes, 'setup: the sidecar entry records another size');
+  assert.ok(entry.method === 8 && entry.compressedSize < SIDECAR_LIMIT, 'setup: the sidecar entry is not a small deflated one');
+  return entry.offset;
+}
+
+describe('HK-38: plain sidecars larger than 64 KiB', () => {
+  it('HK-38: lists a plain version whose sidecar is larger than 64 KiB with the default label', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT + 1));
+    assertDefaultLabel(await listedInProject(h, PLAIN));
+  });
+
+  it('HK-38: never reads a plain sidecar larger than 64 KiB while listing the project', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT + 1));
+    await h.core.listFiles(ALPHA);
+    assert.deepEqual(
+      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      [],
+    );
+  });
+
+  it('HK-38: lists a plain version whose sidecar is larger than 64 KiB with the default label in the Current File listing', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT + 1));
+    assertDefaultLabel(await listedForMain(h, PLAIN));
+  });
+
+  it('HK-38: still reads a plain sidecar of exactly 64 KiB and shows its label', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT, 'right at the limit'));
+    const listed = await listedInProject(h, PLAIN);
+    assert.equal(listed?.kind, 'checkpoint');
+    assert.equal(listed?.note, 'right at the limit');
+  });
+
+  it('HK-38: lists the other plain versions with their labels next to an oversized sidecar', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT + 1));
+    writePlain(h, NEIGHBOR, 'util', NEIGHBOR_LABEL);
+    const listed = await listedInProject(h, NEIGHBOR);
+    assert.equal(listed?.kind, 'checkpoint');
+    assert.equal(listed?.note, 'an ordinary label');
+  });
+
+  it('HK-38: leaves a plain sidecar larger than 64 KiB as it is on disk', async () => {
+    const h = archived();
+    const sidecar = paddedSidecar(SIDECAR_LIMIT + 1);
+    writePlain(h, PLAIN, 'main', sidecar);
+    await h.core.listFiles(ALPHA);
+    assert.equal(h.fs.text(PLAIN_SIDECAR), sidecar);
+  });
+});
+
+describe('HK-38: archived sidecar entries that record more than 64 KiB', () => {
+  it('HK-38: lists an archived version whose sidecar entry records more than 64 KiB with the default label', async () => {
+    const h = archived();
+    plantWithSidecar(h, paddedSidecar(SIDECAR_LIMIT + 1));
+    assertDefaultLabel(await listedInProject(h, ARCHIVED));
+  });
+
+  it('HK-38: never reads a stored archived sidecar entry that records more than 64 KiB while listing', async () => {
+    const h = archived();
+    const offset = plantWithSidecar(h, paddedSidecar(SIDECAR_LIMIT + 1));
+    await h.core.listFiles(ALPHA);
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'the listing read the oversized sidecar entry');
+  });
+
+  it('HK-38: lists an archived version whose deflated sidecar entry records 1 MiB with the default label', async () => {
+    const h = archived();
+    await writeDeflatedSidecar(h, 1024 * 1024);
+    assertDefaultLabel(await listedInProject(h, ARCHIVED));
+  });
+
+  it('HK-38: never reads or inflates a deflated archived sidecar entry that records 1 MiB while listing', async () => {
+    const h = archived();
+    const offset = await writeDeflatedSidecar(h, 1024 * 1024);
+    h.archive.files.clearCalls();
+    await h.core.listFiles(ALPHA);
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'the listing read the oversized sidecar entry');
+  });
+
+  it('HK-38: lists an archived version whose sidecar entry records more than 64 KiB with the default label in the Current File listing', async () => {
+    const h = archived();
+    plantWithSidecar(h, paddedSidecar(SIDECAR_LIMIT + 1));
+    assertDefaultLabel(await listedForMain(h, ARCHIVED));
+  });
+
+  it("HK-38: lists an oversized archived sidecar with the default label in a workspace that isn't trusted", async () => {
+    const h = archived({}, { mayWriteArchives: () => false });
+    const offset = plantWithSidecar(h, paddedSidecar(SIDECAR_LIMIT + 1));
+    assertDefaultLabel(await listedInProject(h, ARCHIVED));
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'the listing read the oversized sidecar entry');
+  });
+
+  it('HK-38: still reads an archived sidecar entry of exactly 64 KiB and shows its label', async () => {
+    const h = archived();
+    plantWithSidecar(h, paddedSidecar(SIDECAR_LIMIT, 'right at the limit'));
+    const listed = await listedInProject(h, ARCHIVED);
+    assert.equal(listed?.kind, 'checkpoint');
+    assert.equal(listed?.note, 'right at the limit');
+  });
+
+  it('HK-38: lists the other archived versions with their labels next to an oversized sidecar entry', async () => {
+    const h = archived();
+    h.fs.writeOutside(
+      ARCHIVE,
+      zipLayout([
+        { name: ENTRY, data: 'main, archived' },
+        { name: ENTRY + META, data: paddedSidecar(SIDECAR_LIMIT + 1) },
+        { name: NEIGHBOR_ENTRY, data: 'util, archived' },
+        { name: NEIGHBOR_ENTRY + META, data: NEIGHBOR_LABEL },
+      ]).bytes,
+    );
+    const listed = await listedInProject(h, `${ARCHIVE}/${NEIGHBOR_ENTRY}`);
+    assert.equal(listed?.kind, 'checkpoint');
+    assert.equal(listed?.note, 'an ordinary label');
+  });
+});
+
+describe('HK-38: notes longer than 1,000 characters', () => {
+  /** A note of 4,999 characters (the sidecar trims its trailing space), well under 64 KiB as a sidecar. */
+  const LONG_NOTE = 'long note '.repeat(500).trim();
+
+  /** Fails unless `note` is a capped form of `original`: at most 1,000 characters, and the same note as far as it goes. */
+  function assertCapped(note: string | undefined, original: string): void {
+    assert.ok(note !== undefined && note.length > 0, 'the note is gone');
+    assert.ok(note.length <= NOTE_LIMIT, `the note has ${note.length} characters`);
+    assert.ok(original.startsWith(note.slice(0, NOTE_LIMIT / 2)), 'the note shown is not the start of the stored one');
+  }
+
+  it('HK-38: shows a plain note longer than 1,000 characters capped at 1,000', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', sidecarText({ kind: 'checkpoint', note: LONG_NOTE }));
+    assertCapped((await listedInProject(h, PLAIN))?.note, LONG_NOTE);
+  });
+
+  it('HK-38: shows an archived note longer than 1,000 characters capped at 1,000', async () => {
+    const h = archived();
+    plantWithSidecar(h, sidecarText({ kind: 'checkpoint', note: LONG_NOTE }));
+    assertCapped((await listedInProject(h, ARCHIVED))?.note, LONG_NOTE);
+  });
+
+  it('HK-38: shows a long note in the Current File listing capped at 1,000 characters', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', sidecarText({ kind: 'checkpoint', note: LONG_NOTE }));
+    assertCapped((await listedForMain(h, PLAIN))?.note, LONG_NOTE);
+  });
+
+  it('HK-38: shows a note of exactly 1,000 characters whole', async () => {
+    const h = archived();
+    const note = 'x'.repeat(NOTE_LIMIT);
+    writePlain(h, PLAIN, 'main', sidecarText({ kind: 'checkpoint', note }));
+    assert.equal((await listedInProject(h, PLAIN))?.note, note);
+  });
+
+  it('HK-38: caps a long note of emoji without splitting a character in two', async () => {
+    const h = archived();
+    // One ASCII letter first, so a cut at 1,000 UTF-16 code units would fall inside an emoji.
+    const note = 'a' + '\u{1F600}'.repeat(1500);
+    writePlain(h, PLAIN, 'main', sidecarText({ kind: 'checkpoint', note }));
+    const shown = (await listedInProject(h, PLAIN))?.note ?? '';
+    assert.ok(shown.length > 0, 'the note is gone');
+    assert.ok([...shown].length <= NOTE_LIMIT, `the note has ${[...shown].length} characters`);
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shown), false, 'the note ends in half a character');
+  });
+
+  it('HK-38: leaves a plain sidecar with a long note unchanged on disk after listing', async () => {
+    const h = archived();
+    const sidecar = sidecarText({ kind: 'checkpoint', note: LONG_NOTE });
+    writePlain(h, PLAIN, 'main', sidecar);
+    await h.core.listFiles(ALPHA);
+    await h.core.listVersions(SRC);
+    assert.equal(h.fs.text(PLAIN_SIDECAR), sidecar);
+  });
+
+  it('HK-38: leaves an archived sidecar with a long note unchanged in its archive after listing', async () => {
+    const h = archived();
+    const sidecar = sidecarText({ kind: 'checkpoint', note: LONG_NOTE });
+    plantWithSidecar(h, sidecar);
+    await h.core.listFiles(ALPHA);
+    await h.core.listVersions(SRC);
+    assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), sidecar);
+  });
+});

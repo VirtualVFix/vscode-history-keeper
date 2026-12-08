@@ -54,6 +54,14 @@ export interface FakeOptions {
 interface Failure {
   readonly op: FsOperation;
   readonly match: (call: FsCall) => boolean;
+  /** The errno code the injected error carries (EPERM, ENOTSUP...). Without it the error is the plain EIO one, with no `code`. */
+  readonly code?: string;
+}
+
+/** An outside change in the gap of a host-like no-overwrite rename, used once. */
+interface RenameGap {
+  readonly match: (call: FsCall) => boolean;
+  readonly action: () => void;
 }
 
 /** A write that stops part way, used once. */
@@ -91,7 +99,8 @@ interface FakeLink {
  * A rename with `overwrite` (the default) replaces what is at the target by deleting it first, as the VS Code adapter's
  * does, unless the two paths differ only in case. So a rename onto a path that reaches the source through a link
  * deletes the source. A rename with `overwrite` false rejects with EEXIST when anything is at the target, checked
- * after any `onNext` change, so a move never replaces what arrived there late. Folders and files can be linked with
+ * after any `onNext` change, so a move never replaces what arrived there late; `onRenameGap` opts into the host's gap
+ * instead, where what arrives after the check is replaced. Folders and files can be linked with
  * `symlink`; a link to a file lists as `fileLink`, and a link to a missing target lists as `symlink` and stats as
  * nothing, as on a real disk. Every write gives the file a new mtime from a counter. `...Outside` methods change the
  * disk the way another program would: they aren't logged. `onNext` makes such a change in the middle of a store
@@ -107,6 +116,7 @@ export class FakeFileSystem implements HistoryFileSystem {
   private readonly failures: Failure[] = [];
   private readonly interleaves: Interleave[] = [];
   private readonly partialWrites: PartialWrite[] = [];
+  private readonly renameGaps: RenameGap[] = [];
   /** Matchers for renames that delete their target, then fail. Each is used once. */
   private readonly renameFailsAfterDelete: ((call: FsCall) => boolean)[] = [];
   /** Symbolic links to folders, keyed by `fold(link)`. */
@@ -285,9 +295,23 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.renameFailsAfterDelete.push(match);
   }
 
-  /** Makes the next call of `op` that `match` accepts reject with an injected error. */
-  failNext(op: FsOperation, match: (call: FsCall) => boolean): void {
-    this.failures.push({ op, match });
+  /**
+   * Makes the next call of `op` that `match` accepts reject with an injected error: an EIO error without a `code`, or with
+   * `code` an error whose `code` is that errno (EPERM, ENOTSUP, ENOSYS...), as the platform gives, for instance, where hard
+   * links aren't supported.
+   */
+  failNext(op: FsOperation, match: (call: FsCall) => boolean, code?: string): void {
+    this.failures.push(code === undefined ? { op, match } : { op, match, code });
+  }
+
+  /**
+   * Makes the next no-overwrite rename that `match` accepts behave like the host's disk provider, which checks that the
+   * target is free and then renames with replace: `action` (an outside change, as for `onNext`) runs after that check and
+   * before the rename, which then replaces whatever `action` put at the target, a folder with everything in it included.
+   * Used once. A rename whose target is taken at the check still rejects with EEXIST and leaves `action` armed.
+   */
+  onRenameGap(match: (call: FsCall) => boolean, action: () => void): void {
+    this.renameGaps.push({ match, action });
   }
 
   /**
@@ -357,6 +381,9 @@ export class FakeFileSystem implements HistoryFileSystem {
     // Without overwrite, anything at `to` stops the rename, unless it is `from` itself under another case.
     if (!overwrite && this.fold(from) !== this.fold(to) && this.entryAt(to) !== undefined) {
       throw Object.assign(new Error(`EEXIST: something is already at ${toPath}`), { code: 'EEXIST' });
+    }
+    if (!overwrite) {
+      this.runRenameGap({ op: 'rename', path: fromPath, to: toPath });
     }
     // What VS Code's rename with overwrite does: delete an existing target first, unless the paths differ only in case.
     // Two paths to one entry through a link are different paths, so the source goes with the target.
@@ -638,8 +665,21 @@ export class FakeFileSystem implements HistoryFileSystem {
     }
     const index = this.failures.findIndex((failure) => failure.op === call.op && failure.match(call));
     if (index >= 0) {
-      this.failures.splice(index, 1);
+      const [failure] = this.failures.splice(index, 1);
+      const code = failure?.code;
+      if (code !== undefined) {
+        throw Object.assign(new Error(`${code}: injected ${call.op} failure: ${call.path}`), { code });
+      }
       throw new Error(`EIO: injected ${call.op} failure: ${call.path}`);
+    }
+  }
+
+  /** Runs the action of the first armed rename gap that accepts `call`, and disarms it. */
+  private runRenameGap(call: FsCall): void {
+    const index = this.renameGaps.findIndex((gap) => gap.match(call));
+    if (index >= 0) {
+      const [gap] = this.renameGaps.splice(index, 1);
+      gap?.action();
     }
   }
 

@@ -1,7 +1,9 @@
 // Reading monthly archives through HistoryCore: listFiles over archived and plain versions, folder names compared by the
 // rules of the volume, damaged archives (repaired where the store may write them, left alone where it may not), the
-// watcher's view of lock, temp and damaged files (`changeFor`), and what an archive event means (`archiveChangeFor`).
+// watcher's view of lock, temp and damaged files (`changeFor`), and what an archive event means (`archiveChangeFor`),
+// also the first event of an archive that was shown but never answered (HK-41).
 import * as assert from 'node:assert/strict';
+import type { HistoryChange } from '../../../src/contracts';
 import type { FileHistory } from '../../../src/model';
 import { tornZipBytes } from '../archive/lockTestKit';
 import { FakeFileSystem } from './fakeFileSystem';
@@ -50,6 +52,20 @@ function fileOf(files: readonly FileHistory[], sourcePath: string): FileHistory 
   const found = files.find((file) => file.sourcePath === sourcePath);
   assert.ok(found !== undefined, `${sourcePath} is not in ${JSON.stringify(files.map((file) => file.sourcePath))}`);
   return found;
+}
+
+/**
+ * Asserts that `change` makes a listener refresh each of `sourcePaths`: it names them, or it has no `sourcePaths` at all
+ * (anything may have changed, so the whole view refreshes).
+ */
+function assertCovers(change: HistoryChange | undefined, sourcePaths: readonly string[]): void {
+  assert.ok(change !== undefined, `no change reported, expected one covering ${JSON.stringify(sourcePaths)}`);
+  const named = change.sourcePaths;
+  if (named === undefined) {
+    return;
+  }
+  const missing = sourcePaths.filter((sourcePath) => !named.includes(sourcePath));
+  assert.deepEqual(missing, [], `the change names ${JSON.stringify(named)}`);
 }
 
 /** The warnings that start with `prefix`. */
@@ -630,17 +646,19 @@ describe('HistoryCore archives: archiveChangeFor', () => {
     assert.deepEqual([...(change?.sourcePaths ?? [])].sort(), [B_SOURCE, SRC].sort());
   });
 
+  // An archive the store never answered an event for has no baseline: its first event may name each source file or
+  // refresh the whole root (a change without `sourcePaths`), either way the view shows what the archive holds.
   it('names the version another window put into an archive the store only listed, never answered as an event', async () => {
     const h = archived();
     h.archive.plant(ARCHIVE, [{ name: B, data: 'b, from the other window' }]);
     await h.core.listVersions(SRC);
-    assert.deepEqual(await h.core.archiveChangeFor(ARCHIVE), { sourcePaths: [B_SOURCE] });
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [B_SOURCE]);
   });
 
   it('names every entry of an archive it has not answered before, its own save included', async () => {
     const h = archived();
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('own save') }));
-    assert.deepEqual(await h.core.archiveChangeFor(ARCHIVE), { sourcePaths: [SRC] });
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [SRC]);
     assert.equal(await h.core.archiveChangeFor(ARCHIVE), undefined);
   });
 
@@ -681,5 +699,74 @@ describe('HistoryCore archives: archiveChangeFor', () => {
   it('gives nothing for a plain version path', async () => {
     const h = await listedArchive();
     assert.equal(await h.core.archiveChangeFor(`${DIR}/main_${T1}.ts`), undefined);
+  });
+});
+
+describe('HistoryCore archives: the first event of an archive that is shown but has no baseline (HK-41)', () => {
+  const MAIN = `src/main_${T1}.ts`;
+  const B = `src/b_${T2}.ts`;
+  const B_SOURCE = '/w/alpha/src/b.ts';
+
+  /** December's archive with a version of `main.ts` and one of `b.ts`, planted as another window left it. */
+  function plantMainAndB(h: ArchiveHarness): void {
+    h.archive.plant(ARCHIVE, [
+      { name: MAIN, data: 'main' },
+      { name: B, data: 'b' },
+    ]);
+  }
+
+  /**
+   * December's archive listed as the history tree lists it, with a row for `b.ts`, and no watcher event answered yet: no
+   * `archiveChangeFor` call primes a baseline here, unlike the tests above.
+   */
+  async function shownArchive(): Promise<ArchiveHarness> {
+    const h = archived();
+    plantMainAndB(h);
+    const files = await h.core.listFiles(ALPHA);
+    assert.ok(
+      files.some((file) => file.sourcePath === B_SOURCE),
+      'the tree shows b.ts',
+    );
+    return h;
+  }
+
+  /** Another window removes the only version of `b.ts`. */
+  async function otherWindowRemovesB(h: ArchiveHarness): Promise<void> {
+    await h.archive.otherWindow().update(ARCHIVE, (w) => w.rewrite({ drop: [B] }));
+  }
+
+  it('HK-41: covers the file whose last entry another window removed, on the first event after the tree listed the archive', async () => {
+    const h = await shownArchive();
+    await otherWindowRemovesB(h);
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [B_SOURCE]);
+  });
+
+  it('HK-41: covers every file of a month whose archive was deleted, on the first event after the tree listed it', async () => {
+    const h = await shownArchive();
+    h.fs.deleteOutside(ARCHIVE);
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [SRC, B_SOURCE]);
+  });
+
+  it('HK-41: covers the file whose last entry another window removed, on the first event after its own versions were listed', async () => {
+    const h = archived();
+    plantMainAndB(h);
+    assert.deepEqual(pathsOf(await h.core.listVersions(B_SOURCE)), [`${ARCHIVE}/${B}`]);
+    await otherWindowRemovesB(h);
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [B_SOURCE]);
+  });
+
+  it("HK-41: covers a removal by another window that came after the store's own save into the archive, on the first event", async () => {
+    const h = await shownArchive();
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('own save') }));
+    await otherWindowRemovesB(h);
+    assertCovers(await h.core.archiveChangeFor(ARCHIVE), [B_SOURCE]);
+  });
+
+  it('HK-41: compares the event after the first with what the first one saw', async () => {
+    const h = await shownArchive();
+    await otherWindowRemovesB(h);
+    await h.core.archiveChangeFor(ARCHIVE);
+    await h.archive.otherWindow().update(ARCHIVE, (w) => w.append([{ name: `src/c_${T3}.ts`, data: utf8('c'), mtimeMs: NOW }], 'fail'));
+    assert.deepEqual(await h.core.archiveChangeFor(ARCHIVE), { sourcePaths: ['/w/alpha/src/c.ts'] });
   });
 });

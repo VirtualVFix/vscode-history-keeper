@@ -121,6 +121,34 @@ function isArchivedPath(versionPath: string): boolean {
   return /\/history-\d{4}-\d{2}(?:\.\d+)?\.zip\//.test(versionPath);
 }
 
+/** Whether a call puts something at `target`: a rename or a hard link onto it, or an exclusive create of it. */
+function publishes(call: FsCall, target: string): boolean {
+  return ((call.op === 'rename' || call.op === 'linkNew') && call.to === target) || (call.op === 'createNew' && call.path === target);
+}
+
+/** Whether the arrival armed by `arriveAtPublish` ran. */
+interface Arrival {
+  readonly ran: () => boolean;
+}
+
+/**
+ * Runs `arrive` (an outside change) once, where the publish of `target` leaves room for it: inside a no-overwrite rename
+ * onto `target`, after the rename's check that the name is free, as the host's provider does, so the rename then replaces
+ * what arrived; or right before a hard link or an exclusive create of `target`, which have no such gap and fail on it.
+ */
+function arriveAtPublish(h: ArchiveHarness, target: string, arrive: () => void): Arrival {
+  let ran = false;
+  const once = (): void => {
+    if (!ran) {
+      ran = true;
+      arrive();
+    }
+  };
+  h.fs.onRenameGap((call) => call.to === target, once);
+  h.fs.onNext(['linkNew', 'createNew'], (call) => publishes(call, target), once);
+  return { ran: () => ran };
+}
+
 const CHECKPOINT_META = sidecarText({ kind: 'checkpoint', note: 'before refactor', source: 'agent' });
 const ORIGINAL_META = sidecarText({ kind: 'original' });
 const DISK_META = sidecarText({ kind: 'disk', source: 'agent' });
@@ -357,21 +385,117 @@ describe('HistoryCore unpack: a plain file already at the path (HK-01)', () => {
     assert.equal(h.fs.text(plainMain(T_DEC2)), 'archived');
   });
 
-  it('HK-01: never replaces a file that appears at the path between the check and the write', async () => {
+  /**
+   * December with a version of main.ts (labeled when `labeled`) and a version of util.ts; `arrive` runs at the publish of
+   * main.ts, after the check that its name is free (see `arriveAtPublish`).
+   */
+  function arrivingAtPublish(labeled: boolean, arrive: (h: ArchiveHarness, target: string) => void): { h: ArchiveHarness; arrival: Arrival } {
     const h = archived();
     h.archive.plant(DECEMBER, [
       { name: mainEntry(T_DEC2), data: 'archived' },
+      ...(labeled ? [{ name: mainEntry(T_DEC2) + META, data: CHECKPOINT_META }] : []),
       { name: utilEntry(T_DEC3), data: 'util' },
     ]);
     const target = plainMain(T_DEC2);
-    h.fs.onNext(['writeFile', 'rename'], (call: FsCall) => call.path === target || call.to === target, () => h.fs.writeOutside(target, 'arrived late'));
+    return { h, arrival: arriveAtPublish(h, target, () => arrive(h, target)) };
+  }
+
+  /** Another program writes a file at the version's name. */
+  const fileArrives = (h: ArchiveHarness, target: string): void => h.fs.writeOutside(target, 'arrived late');
+  /** Another program makes a folder at the version's name. */
+  const folderArrives = (h: ArchiveHarness, target: string): void => h.fs.mkdirOutside(target);
+
+  it("HK-01: keeps the exact bytes of a file that arrives at the version's name between the check and the publish", async () => {
+    const { h, arrival } = arrivingAtPublish(false, fileArrives);
+    await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.equal(h.fs.text(plainMain(T_DEC2)), 'arrived late');
+  });
+
+  it('HK-01: keeps a version in the archive when a file arrives at its name between the check and the publish, and reports it in left', async () => {
+    const { h, arrival } = arrivingAtPublish(false, fileArrives);
     const report = await h.core.unpack();
-    assert.equal(h.fs.text(target), 'arrived late');
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
     assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2)]);
     assert.deepEqual([...report.left], [through(DECEMBER, mainEntry(T_DEC2))]);
   });
 
-  it('HK-01: never labels a file that takes the path of a labeled version between its sidecar and its own write', async () => {
+  it('HK-01: never labels a file that takes the name of a labeled version between the check and the publish, and keeps the pair in the archive', async () => {
+    const { h, arrival } = arrivingAtPublish(true, fileArrives);
+    await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.equal(h.fs.text(plainMain(T_DEC2)), 'arrived late');
+    assert.equal(h.fs.isFile(plainMain(T_DEC2) + META), false, 'the late file got the archived label');
+    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2), mainEntry(T_DEC2) + META]);
+  });
+
+  it("HK-01: refuses to publish onto a folder that takes the version's name between the check and the publish, and leaves the folder empty", async () => {
+    const { h, arrival } = arrivingAtPublish(true, folderArrives);
+    await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.equal(h.fs.isFolder(plainMain(T_DEC2)), true, 'the folder that arrived was replaced');
+    assert.deepEqual(h.fs.namesIn(plainMain(T_DEC2)), []);
+  });
+
+  it('HK-01: leaves no label and no partial file of the version when a folder takes its name between the check and the publish', async () => {
+    const { h, arrival } = arrivingAtPublish(true, folderArrives);
+    await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.deepEqual(h.fs.filePaths(DIR), [plainUtil(T_DEC3)]);
+  });
+
+  it('HK-01: keeps a version and its label entry in the archive when a folder takes its name between the check and the publish, and reports it in left', async () => {
+    const { h, arrival } = arrivingAtPublish(true, folderArrives);
+    const report = await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2), mainEntry(T_DEC2) + META]);
+    assert.deepEqual({ extracted: report.extracted, left: [...report.left] }, { extracted: 1, left: [through(DECEMBER, mainEntry(T_DEC2))] });
+  });
+
+  it('HK-01: never publishes a version or its label by a rename onto its name', async () => {
+    const h = archived();
+    h.archive.plant(DECEMBER, [
+      { name: mainEntry(T_DEC2), data: 'archived' },
+      { name: mainEntry(T_DEC2) + META, data: CHECKPOINT_META },
+    ]);
+    const target = plainMain(T_DEC2);
+    await h.core.unpack();
+    assert.equal(h.fs.text(target), 'archived', 'setup: the version was not extracted');
+    assert.deepEqual(
+      h.fs
+        .callsOf('rename')
+        .filter((call) => call.to === target || call.to === target + META)
+        .map((call) => `${call.path} -> ${call.to ?? ''}`),
+      [],
+    );
+  });
+
+  for (const code of ['EPERM', 'ENOTSUP', 'ENOSYS']) {
+    it(`HK-01: publishes the version and its label by an exclusive create where the volume refuses hard links (${code})`, async () => {
+      const h = archived();
+      h.archive.plant(DECEMBER, [
+        { name: mainEntry(T_DEC2), data: 'archived' },
+        { name: mainEntry(T_DEC2) + META, data: CHECKPOINT_META },
+      ]);
+      const target = plainMain(T_DEC2);
+      for (const name of [target, target + META]) {
+        h.fs.failNext('linkNew', (call: FsCall) => call.to === name, code);
+      }
+      await h.core.unpack();
+      assert.deepEqual(
+        h.fs
+          .callsOf('createNew')
+          .map((call) => call.path)
+          .filter((filePath) => filePath === target || filePath === target + META)
+          .sort(),
+        [target, target + META].sort(),
+      );
+      assert.deepEqual({ version: h.fs.text(target), label: h.fs.text(target + META) }, { version: 'archived', label: CHECKPOINT_META });
+      assert.equal(h.fs.isFile(DECEMBER), false);
+    });
+  }
+
+  it('HK-01: changes nothing of a labeled version, in the archive or at its names, when its exclusive publish fails', async () => {
     const h = archived();
     h.archive.plant(DECEMBER, [
       { name: mainEntry(T_DEC2), data: 'archived' },
@@ -379,11 +503,13 @@ describe('HistoryCore unpack: a plain file already at the path (HK-01)', () => {
       { name: utilEntry(T_DEC3), data: 'util' },
     ]);
     const target = plainMain(T_DEC2);
-    h.fs.onNext(['writeFile', 'rename'], (call: FsCall) => call.path === target || call.to === target, () => h.fs.writeOutside(target, 'arrived late'));
+    h.fs.failNext('linkNew', (call: FsCall) => call.to === target);
     await h.core.unpack();
-    assert.equal(h.fs.text(target), 'arrived late');
-    assert.equal(h.fs.isFile(target + META), false, 'the late file got the archived label');
-    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2), mainEntry(T_DEC2) + META]);
+    assert.equal(h.fs.text(plainUtil(T_DEC3)), 'util', 'setup: the free version was not extracted');
+    assert.deepEqual(
+      { archived: await h.archive.names(DECEMBER), version: h.fs.isFile(target), label: h.fs.isFile(target + META) },
+      { archived: [mainEntry(T_DEC2), mainEntry(T_DEC2) + META], version: false, label: false },
+    );
   });
 
   it('keeps a version whose plain path is a folder in the archive and reports it in left', async () => {
@@ -452,6 +578,15 @@ describe('HistoryCore unpack: the same name in two parts of a month', () => {
     assert.deepEqual([...report.left], []);
   });
 
+  it('HK-50: counts a version that two parts of one month in one root hold with the same bytes once', async () => {
+    const h = archived();
+    h.archive.plant(DECEMBER, [{ name: mainEntry(T_DEC2), data: 'same' }]);
+    h.archive.plant(DECEMBER_2, [{ name: mainEntry(T_DEC2), data: 'same' }]);
+    const report = await h.core.unpack();
+    assert.equal(h.fs.isFile(DECEMBER_2), false, 'setup: the second part was not unpacked');
+    assert.equal(report.extracted, 1);
+  });
+
   it('extracts one of two versions of one name with other bytes and keeps the other in its part, in left', async () => {
     const h = archived();
     h.archive.plant(DECEMBER, [{ name: mainEntry(T_DEC2), data: 'part one' }]);
@@ -465,6 +600,29 @@ describe('HistoryCore unpack: the same name in two parts of a month', () => {
     assert.equal(h.fs.isFile(extractedFrom), false);
     assert.deepEqual({ extracted: report.extracted, left: [...report.left] }, { extracted: 1, left: [through(keptIn, mainEntry(T_DEC2))] });
   });
+});
+
+describe('HistoryCore unpack: the count across storage roots (HK-50)', () => {
+  /** The plain path of `main.ts` at T_DEC2 under a storage root. */
+  const mainUnder = (root: string): string => `${root}/src/main_${T_DEC2}.ts`;
+
+  for (const [what, otherArchive, otherRoot] of [
+    ['two projects', BETA_DECEMBER, BETA_ROOT],
+    ['a project and the _external root', EXTERNAL_DECEMBER, EXTERNAL_ROOT],
+  ] as const) {
+    it(`HK-50: counts the same entry (name, size and CRC-32) unpacked into ${what} twice`, async () => {
+      const h = archived();
+      h.archive.plant(DECEMBER, [{ name: mainEntry(T_DEC2), data: 'shared boilerplate' }]);
+      h.archive.plant(otherArchive, [{ name: mainEntry(T_DEC2), data: 'shared boilerplate' }]);
+      const report = await h.core.unpack();
+      assert.deepEqual(
+        [h.fs.text(mainUnder(ROOT)), h.fs.text(mainUnder(otherRoot))],
+        ['shared boilerplate', 'shared boilerplate'],
+        'setup: both entries were unpacked',
+      );
+      assert.equal(report.extracted, 2);
+    });
+  }
 });
 
 /**
@@ -518,6 +676,30 @@ class CrashingFileSystem extends FakeFileSystem {
   override async createDirectory(folderPath: string): Promise<void> {
     this.check();
     return super.createDirectory(folderPath);
+  }
+
+  /** Crashes like `writeFile` at the armed bytes: an exclusive create writes them too. */
+  override async createNew(filePath: string, data: Uint8Array): Promise<void> {
+    if (this.crashAt !== undefined && Buffer.from(data).equals(Buffer.from(this.crashAt))) {
+      this.crashed = true;
+    }
+    this.check();
+    return super.createNew(filePath, data);
+  }
+
+  override async linkNew(existingPath: string, newPath: string): Promise<void> {
+    this.check();
+    return super.linkNew(existingPath, newPath);
+  }
+
+  override async syncFile(filePath: string): Promise<void> {
+    this.check();
+    return super.syncFile(filePath);
+  }
+
+  override async syncFolder(folderPath: string): Promise<void> {
+    this.check();
+    return super.syncFolder(folderPath);
   }
 }
 
@@ -860,7 +1042,7 @@ describe('HistoryCore unpack: dispose part way (rv-unpack L3)', () => {
     const targets = new Set(NOVEMBER_VERSIONS.map(plainMain));
     let archiveCallsAt = -1;
     let fsCallsAt = -1;
-    h.fs.onNext('rename', (call: FsCall) => call.to !== undefined && targets.has(call.to), () => {
+    h.fs.onNext(['rename', 'linkNew', 'createNew'], (call: FsCall) => [...targets].some((target) => publishes(call, target)), () => {
       h.core.dispose();
       archiveCallsAt = h.archive.files.calls.length;
       fsCallsAt = h.fs.calls.length;
@@ -971,8 +1153,8 @@ describe('HistoryCore unpack: takes back its own label only', () => {
     ]);
     const target = plainMain(T_DEC2);
     const label = target + META;
-    // The version's own write finds its path taken, so the unpack takes back the label it wrote ...
-    h.fs.onNext('rename', (call: FsCall) => call.to === target, () => h.fs.writeOutside(target, 'arrived late'));
+    // The version's own publish finds its path taken, so the unpack takes back the label it wrote ...
+    h.fs.onNext(['rename', 'linkNew', 'createNew'], (call: FsCall) => publishes(call, target), () => h.fs.writeOutside(target, 'arrived late'));
     // ... and right before it claims that label, another label takes its place.
     h.fs.onNext('rename', (call: FsCall) => call.path === label && call.to !== undefined && call.to !== label, () => h.fs.writeOutside(label, foreign));
     const report = await h.core.unpack();

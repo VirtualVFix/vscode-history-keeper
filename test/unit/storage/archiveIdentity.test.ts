@@ -1,10 +1,13 @@
 // Identity of archived versions: a version's path through its month's archive, how `splitStoragePath` reads such a path,
 // `versionAt` and `listVersions` for archived versions, and a plain and an archived version of one name side by side.
+// Two such versions are one row only when the version and its label are the same on both sides (HK-35), and a delete
+// takes the plain copy only when it still is that copy and its archived entry really went.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { splitStoragePath } from '../../../src/core/storage/layout';
 import type { Version } from '../../../src/model';
 import { ALPHA, ALPHA_HASH, BETA, DATA, FALLBACK, harness, localTime, pathsOf, plain, sidecarText, type ArchiveHarness } from './helpers';
+import { holdFirstLock, waitFor } from './intakeFakes';
 
 const SRC = '/w/alpha/src/main.ts';
 const ROOT = '/w/alpha/.history';
@@ -28,6 +31,21 @@ function archived(): ArchiveHarness {
 function sideBySide(h: ArchiveHarness, plainText: string, archivedText: string): void {
   h.fs.writeOutside(PLAIN, plainText);
   h.archive.plant(ARCHIVE, [{ name: ENTRY, data: archivedText }]);
+}
+
+/** One side of a pair: the version's text and, when set, its sidecar text. */
+interface PairText {
+  readonly text: string;
+  readonly label?: string;
+}
+
+/** `sideBySide` with labels: a plain pair on disk and an archived pair (with a sidecar entry when it has a label). */
+function sideBySideLabeled(h: ArchiveHarness, plainPair: PairText, archivedPair: PairText): void {
+  h.fs.writeOutside(PLAIN, plainPair.text);
+  if (plainPair.label !== undefined) {
+    h.fs.writeOutside(PLAIN + META, plainPair.label);
+  }
+  h.archive.plant(ARCHIVE, [{ name: ENTRY, data: archivedPair.text }, ...(archivedPair.label === undefined ? [] : [{ name: ENTRY + META, data: archivedPair.label }])]);
 }
 
 /** The listed version at `versionPath`, or a failed assertion. */
@@ -75,21 +93,42 @@ describe('HistoryCore archives: a plain and an archived version of one name', ()
     assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
   });
 
-  it('deletes the plain twin and its sidecar with the archived row when their bytes are the same (Delete Version)', async () => {
+  it('HK-35: keeps a plain copy of the same bytes and its label, which the archived row lacks, when the archived row is deleted (Delete Version)', async () => {
     const h = archived();
     sideBySide(h, 'same bytes', 'same bytes');
-    h.fs.writeOutside(PLAIN + META, sidecarText({ kind: 'checkpoint', note: 'twin' }));
+    const label = sidecarText({ kind: 'checkpoint', note: 'twin' });
+    h.fs.writeOutside(PLAIN + META, label);
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [PLAIN]);
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+    assert.equal(h.fs.text(PLAIN + META), label);
+  });
+
+  it('HK-35: deletes the plain twin and its sidecar with the archived row when version and label are the same (Delete Version)', async () => {
+    const h = archived();
+    const label = sidecarText({ kind: 'checkpoint', note: 'twin' });
+    sideBySideLabeled(h, { text: 'same bytes', label }, { text: 'same bytes', label });
     await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
     assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
     assert.equal(h.fs.isFile(PLAIN), false);
     assert.equal(h.fs.isFile(PLAIN + META), false);
   });
 
-  it('deletes the plain twin and its sidecar with the archived row when their bytes are the same (Delete File History)', async () => {
+  it('deletes the plain twin and its sidecar with the archived row when version and label are the same (Delete File History)', async () => {
+    const h = archived();
+    const label = sidecarText({ kind: 'checkpoint', note: 'twin' });
+    sideBySideLabeled(h, { text: 'same bytes', label }, { text: 'same bytes', label });
+    assert.equal(await h.core.deleteFileHistory(SRC), 1);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
+    assert.equal(h.fs.isFile(PLAIN), false);
+    assert.equal(h.fs.isFile(PLAIN + META), false);
+  });
+
+  it('HK-35: counts a plain pair of the same bytes with another label as a version of its own (Delete File History)', async () => {
     const h = archived();
     sideBySide(h, 'same bytes', 'same bytes');
     h.fs.writeOutside(PLAIN + META, sidecarText({ kind: 'checkpoint', note: 'twin' }));
-    assert.equal(await h.core.deleteFileHistory(SRC), 1);
+    assert.equal(await h.core.deleteFileHistory(SRC), 2);
     assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
     assert.equal(h.fs.isFile(PLAIN), false);
     assert.equal(h.fs.isFile(PLAIN + META), false);
@@ -106,6 +145,128 @@ describe('HistoryCore archives: a plain and an archived version of one name', ()
     const h = archived();
     sideBySide(h, 'abcd', 'abce');
     assert.equal((await h.core.listVersions(SRC)).length, 2);
+  });
+});
+
+describe('HistoryCore archives: a plain pair and an archived pair with the same version bytes (HK-35)', () => {
+  const PLAIN_LABEL = sidecarText({ kind: 'checkpoint', note: 'plain label' });
+  const ARCHIVED_LABEL = sidecarText({ kind: 'checkpoint', note: 'archived label' });
+  /** An entry of another file in the same archive. */
+  const OTHER_ENTRY = `src/other_${TS}.ts`;
+
+  it('HK-35: lists two rows when the bytes are the same and the labels differ', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-35: lists two rows when the bytes are the same and only the plain one has a label', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes' });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-35: lists two rows when the bytes are the same and only the archived one has a label', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes' }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-35: gives each of the two rows its own note', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    const versions = await h.core.listVersions(SRC);
+    assert.equal(listed(versions, PLAIN).note, 'plain label');
+    assert.equal(listed(versions, ARCHIVED).note, 'archived label');
+  });
+
+  it('HK-35: lists one row, the archived one, when the bytes and the labels are the same', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: PLAIN_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+  });
+
+  it('HK-35: keeps the plain pair with another label when the archived row of the same bytes is deleted', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+    assert.equal(h.fs.text(PLAIN + META), PLAIN_LABEL);
+  });
+
+  it('HK-35: keeps the plain pair without a label when the labeled archived row of the same bytes is deleted', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes' }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [PLAIN]);
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+  });
+
+  it('HK-35: keeps the archived pair when the plain row of the same bytes with another label is deleted', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), PLAIN)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+    assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), ARCHIVED_LABEL);
+    assert.equal(h.fs.isFile(PLAIN), false);
+  });
+
+  it('HK-35: keeps a plain twin whose bytes were replaced while the archive removal waited for the lock', async () => {
+    const h = archived();
+    sideBySide(h, 'same bytes', 'same bytes');
+    const row = listed(await h.core.listVersions(SRC), ARCHIVED);
+    const hold = holdFirstLock(h, ARCHIVE);
+    const deleting = h.core.deleteVersions([row]);
+    await waitFor(hold.reached, 'the delete to take the lock of the archive');
+    h.fs.writeOutside(PLAIN, 'replaced bytes');
+    hold.release();
+    await deleting;
+    assert.equal(h.fs.text(PLAIN), 'replaced bytes');
+  });
+
+  it('HK-35: keeps a plain twin that was given a label while the archive removal waited for the lock', async () => {
+    const h = archived();
+    sideBySide(h, 'same bytes', 'same bytes');
+    const row = listed(await h.core.listVersions(SRC), ARCHIVED);
+    const hold = holdFirstLock(h, ARCHIVE);
+    const deleting = h.core.deleteVersions([row]);
+    await waitFor(hold.reached, 'the delete to take the lock of the archive');
+    h.fs.writeOutside(PLAIN + META, PLAIN_LABEL);
+    hold.release();
+    await deleting;
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+    assert.equal(h.fs.text(PLAIN + META), PLAIN_LABEL);
+  });
+
+  it('HK-35: still deletes a plain twin that is unchanged when the archive removal took the lock', async () => {
+    const h = archived();
+    sideBySide(h, 'same bytes', 'same bytes');
+    const row = listed(await h.core.listVersions(SRC), ARCHIVED);
+    const hold = holdFirstLock(h, ARCHIVE);
+    const deleting = h.core.deleteVersions([row]);
+    await waitFor(hold.reached, 'the delete to take the lock of the archive');
+    hold.release();
+    await deleting;
+    assert.equal(h.fs.isFile(PLAIN), false);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
+  });
+
+  it('HK-35: keeps the plain twin of a selected entry another window removed first, while another selected entry of that archive goes', async () => {
+    const h = archived();
+    h.fs.writeOutside(PLAIN, 'same bytes');
+    h.archive.plant(ARCHIVE, [
+      { name: ENTRY, data: 'same bytes' },
+      { name: OTHER_ENTRY, data: 'other file' },
+    ]);
+    const rows = [listed(await h.core.listVersions(SRC), ARCHIVED), listed(await h.core.listVersions('/w/alpha/src/other.ts'), `${ARCHIVE}/${OTHER_ENTRY}`)];
+    const hold = holdFirstLock(h, ARCHIVE);
+    const deleting = h.core.deleteVersions(rows);
+    await waitFor(hold.reached, 'the delete to take the lock of the archive');
+    await h.archive.otherWindow().update(ARCHIVE, (w) => w.rewrite({ drop: [ENTRY] }));
+    hold.release();
+    await deleting;
+    assert.equal(await h.archive.names(ARCHIVE), undefined, 'the archive went with its last entry');
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
   });
 });
 

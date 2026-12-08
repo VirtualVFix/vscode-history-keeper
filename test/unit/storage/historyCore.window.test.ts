@@ -3,10 +3,14 @@
 // describe names the rule of the section plan it covers.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
+import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
+import { HistoryCore } from '../../../src/core/storage/historyCore';
 import { folderRootName } from '../../../src/core/storage/layout';
-import type { SaveRequest } from '../../../src/contracts';
+import type { HistoryChange, SaveRequest } from '../../../src/contracts';
 import type { ProjectInfo } from '../../../src/model';
-import { ALPHA, ALPHA_HASH, DATA, NOW, SECOND, harness, plain, savedVersion, stamp, utf8, type Harness } from './helpers';
+import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
+import { FakeTimers } from './fakeTimers';
+import { ALPHA, ALPHA_HASH, DATA, NOW, SECOND, defaultStoreSettings, harness, plain, savedVersion, stamp, utf8, type Harness } from './helpers';
 
 const SRC = '/w/alpha/src/main.ts';
 const UTIL = '/w/alpha/src/util.ts';
@@ -608,5 +612,220 @@ describe('HistoryCore: the unchanged check of a disk change', () => {
     const h = harness({ settings: { skipUnchanged: false } });
     h.fs.writeOutside(mainAt(0), 'old');
     savedVersion(await request(h, NOW + 10 * SECOND, 'new', { kind: 'disk' }));
+  });
+});
+
+// Windows paths over the fake disk: `C:\Proj\a.txt` is kept as `/C:/Proj/a.txt` on a disk that ignores case, as NTFS does.
+
+/** The posix path the fake disk keeps a Windows path under. */
+function onDisk(windowsPath: string): string {
+  return '/' + windowsPath.split('\\').join('/');
+}
+
+/** The Windows path of a path of the fake disk. */
+function fromDisk(diskPath: string): string {
+  return diskPath.slice(1).split('/').join('\\');
+}
+
+/** The file port with Windows paths, over a fake disk that ignores case. */
+class WindowsDisk implements HistoryFileSystem {
+  constructor(readonly disk: FakeFileSystem) {}
+
+  stat(filePath: string): Promise<EntryStat | undefined> {
+    return this.disk.stat(onDisk(filePath));
+  }
+
+  readFile(filePath: string): Promise<Uint8Array> {
+    return this.disk.readFile(onDisk(filePath));
+  }
+
+  writeFile(filePath: string, data: Uint8Array): Promise<void> {
+    return this.disk.writeFile(onDisk(filePath), data);
+  }
+
+  rename(from: string, to: string, overwrite?: boolean): Promise<void> {
+    return this.disk.rename(onDisk(from), onDisk(to), overwrite);
+  }
+
+  deleteFile(filePath: string): Promise<void> {
+    return this.disk.deleteFile(onDisk(filePath));
+  }
+
+  deleteEmptyFolder(folderPath: string): Promise<void> {
+    return this.disk.deleteEmptyFolder(onDisk(folderPath));
+  }
+
+  readDirectory(folderPath: string): Promise<readonly (readonly [string, ListedEntryType])[]> {
+    return this.disk.readDirectory(onDisk(folderPath));
+  }
+
+  createDirectory(folderPath: string): Promise<void> {
+    return this.disk.createDirectory(onDisk(folderPath));
+  }
+
+  async realPath(somePath: string): Promise<string> {
+    return fromDisk(await this.disk.realPath(onDisk(somePath)));
+  }
+
+  syncFile(filePath: string): Promise<void> {
+    return this.disk.syncFile(onDisk(filePath));
+  }
+
+  syncFolder(folderPath: string): Promise<void> {
+    return this.disk.syncFolder(onDisk(folderPath));
+  }
+
+  linkNew(existing: string, newPath: string): Promise<void> {
+    return this.disk.linkNew(onDisk(existing), onDisk(newPath));
+  }
+
+  createNew(filePath: string, data: Uint8Array): Promise<void> {
+    return this.disk.createNew(onDisk(filePath), data);
+  }
+}
+
+describe('HistoryCore window: case spellings of one Windows path (HK-53)', () => {
+  const PROJECT: ProjectInfo = { name: 'proj', root: 'C:\\Proj' };
+  /** One file in three spellings: as written, in other case throughout, and with only the drive letter lower-cased. */
+  const AS_WRITTEN = 'C:\\Proj\\a.txt';
+  const OTHER_CASE = 'c:\\proj\\A.TXT';
+  const LOWER_DRIVE = 'c:\\Proj\\a.txt';
+  /** The storage root of the project, on the fake disk. */
+  const HISTORY_ON_DISK = onDisk('C:\\Proj\\.history');
+
+  /** A core with Windows paths and the window on, over a case-blind fake disk that holds the source file. */
+  interface WindowsHarness {
+    readonly core: HistoryCore;
+    readonly disk: FakeFileSystem;
+    readonly timers: FakeTimers;
+    readonly changes: HistoryChange[];
+    now: number;
+  }
+
+  function windowsHarness(): WindowsHarness {
+    const disk = new FakeFileSystem({ caseInsensitive: true });
+    disk.writeOutside(onDisk(AS_WRITTEN), 'on disk');
+    const state = { now: NOW };
+    const timers = new FakeTimers(state);
+    const changes: HistoryChange[] = [];
+    const core = new HistoryCore({
+      fs: new WindowsDisk(disk),
+      path: path.win32,
+      projects: () => [PROJECT],
+      settings: () => ({ ...defaultStoreSettings(), mergeWindow: W }),
+      home: 'C:\\Users\\u',
+      fallbackFolder: 'C:\\gs\\history',
+      now: () => state.now,
+      setTimer: timers.set,
+      clearTimer: timers.clear,
+      log: new RecordingLog(),
+      notify: (change) => changes.push(change),
+    });
+    return Object.assign(state, { core, disk, timers, changes });
+  }
+
+  /** Moves the clock to `at` and asks for a plain save of `file` (one spelling of the file) holding `text`, made at `at`. */
+  function requestFor(h: WindowsHarness, file: string, at: number, text: string): ReturnType<HistoryCore['saveVersion']> {
+    h.now = at;
+    return h.core.saveVersion(file, { kind: 'save', content: utf8(text), time: at });
+  }
+
+  /** The version file names of the file in the storage root, lower-cased (the disk ignores case) and sorted. */
+  function versionNames(h: WindowsHarness): string[] {
+    return h.disk
+      .filePaths(HISTORY_ON_DISK)
+      .map((filePath) => path.posix.basename(filePath).toLowerCase())
+      .filter((name) => name.startsWith('a_') && !name.endsWith('.meta.json'))
+      .sort();
+  }
+
+  /** The lower-cased version file name of the file at NOW plus `seconds` (under a minute). */
+  function nameAt(seconds: number): string {
+    return `a_${stamp(2026, 12, 4, 12, 0, seconds)}.txt`;
+  }
+
+  /** The text of the version at NOW plus `seconds`, in whichever case its name was written. */
+  function textAt(h: WindowsHarness, seconds: number): string | undefined {
+    return h.disk.text(`${HISTORY_ON_DISK}/${nameAt(seconds)}`);
+  }
+
+  it('HK-53: holds a save of the other case spelling inside the window the first spelling opened', async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    assert.deepEqual(plain(await requestFor(h, OTHER_CASE, NOW + 2 * SECOND, 'b')), DEFERRED);
+    assert.deepEqual(versionNames(h), [nameAt(0)]);
+  });
+
+  it('HK-53: holds a save whose path differs only in the case of the drive letter', async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    assert.deepEqual(plain(await requestFor(h, LOWER_DRIVE, NOW + 2 * SECOND, 'b')), DEFERRED);
+  });
+
+  it('HK-53: runs one window timer for both spellings', async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, OTHER_CASE, NOW + 2 * SECOND, 'b');
+    assert.deepEqual(h.timers.dueTimes(), [NOW + W * SECOND]);
+  });
+
+  it("HK-53: writes only the last request of either spelling at the window's end", async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, OTHER_CASE, NOW + 1 * SECOND, 'b');
+    await requestFor(h, AS_WRITTEN, NOW + 2 * SECOND, 'c');
+    await h.timers.advanceTo(NOW + W * SECOND);
+    assert.deepEqual(versionNames(h), [nameAt(0), nameAt(2)]);
+    assert.equal(textAt(h, 2), 'c');
+  });
+
+  it('HK-53: replaces a request held under one spelling with a later one under the other', async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, AS_WRITTEN, NOW + 2 * SECOND, 'b');
+    await requestFor(h, OTHER_CASE, NOW + 3 * SECOND, 'c');
+    await h.timers.advanceTo(NOW + W * SECOND);
+    assert.deepEqual(versionNames(h), [nameAt(0), nameAt(3)]);
+    assert.equal(textAt(h, 3), 'c');
+  });
+
+  it("HK-53: reports the held write at the window's end once, under a spelling the requests used", async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, OTHER_CASE, NOW + 2 * SECOND, 'b');
+    const before = h.changes.length;
+    await h.timers.advanceTo(NOW + W * SECOND);
+    const reported = h.changes.slice(before);
+    assert.equal(reported.length, 1, JSON.stringify(reported));
+    const named = reported[0]?.sourcePaths ?? [];
+    assert.equal(named.length, 1, JSON.stringify(named));
+    assert.ok(named[0] === AS_WRITTEN || named[0] === OTHER_CASE, `the change names ${JSON.stringify(named)}, not a spelling the requests used`);
+  });
+
+  it("HK-53: writes the held version before deleting the file's history under the other spelling, and nothing later", async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, AS_WRITTEN, NOW + 2 * SECOND, 'b');
+    assert.equal(await h.core.deleteFileHistory(LOWER_DRIVE), 2);
+    assert.equal(h.core.isHolding(), false);
+    await h.timers.advanceTo(NOW + 30 * SECOND);
+    assert.deepEqual(versionNames(h), []);
+  });
+
+  it("HK-53: writes the request held under the other spelling before deleting the file's history, and nothing later", async () => {
+    const h = windowsHarness();
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    await requestFor(h, LOWER_DRIVE, NOW + 2 * SECOND, 'b');
+    assert.equal(await h.core.deleteFileHistory(AS_WRITTEN), 2);
+    assert.equal(h.core.isHolding(), false);
+    await h.timers.advanceTo(NOW + 30 * SECOND);
+    assert.deepEqual(versionNames(h), []);
+  });
+
+  it('HK-53: keeps the windows of two different files apart', async () => {
+    const h = windowsHarness();
+    h.disk.writeOutside(onDisk('C:\\Proj\\b.txt'), 'other file');
+    savedVersion(await requestFor(h, AS_WRITTEN, NOW, 'a'));
+    savedVersion(await requestFor(h, 'c:\\proj\\B.txt', NOW + 1 * SECOND, 'b'));
   });
 });
