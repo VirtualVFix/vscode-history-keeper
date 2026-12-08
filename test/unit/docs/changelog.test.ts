@@ -113,6 +113,48 @@ function releasedChangelog(text: string): string | undefined {
   return text.slice(0, match.index) + `## ${next}` + text.slice(match.index + match[0].length);
 }
 
+/** The list items of a section body. */
+function listItems(body: string): string[] {
+  return proseBlocks(body).filter((block) => /^[-*] /.test(block));
+}
+
+/** The release that shipped the agents guide entry about the monthly archives. */
+const ARCHIVE_GUIDE_RELEASE = '0.2.0';
+
+/** True when a list item is the entry about the agents guide and the monthly archives. */
+function isArchiveGuideEntry(item: string): boolean {
+  return /\bagents guide\b/i.test(item) && /\b(archives?|zips?)\b/i.test(item);
+}
+
+/**
+ * Whether the agents guide entry about the archives is where it belongs: in `## 0.2.0` once that section exists
+ * (a later `## Unreleased` doesn't count), else in `## Unreleased`. One line per problem, empty when it is there.
+ */
+function archiveGuideEntryProblems(text: string): string[] {
+  const sections = sectionsAfterLinks(text);
+  const home =
+    sections.find((section) => section.name === ARCHIVE_GUIDE_RELEASE) ?? sections.find((section) => section.name === 'Unreleased');
+  if (home === undefined) {
+    return [`no ## ${ARCHIVE_GUIDE_RELEASE} and no ## Unreleased section to hold the agents guide entry about the archives`];
+  }
+  return listItems(home.body).some(isArchiveGuideEntry) ? [] : [`no ## ${home.name} item names the agents guide and the archives`];
+}
+
+/**
+ * Items listed twice in one section: two items of `## Unreleased` or of one version section that open with the
+ * same words before their first colon. One line per repeat, empty when every section lists each change once.
+ */
+function duplicateLeadProblems(text: string): string[] {
+  const problems: string[] = [];
+  for (const section of sectionsAfterLinks(text)) {
+    const leads = listItems(section.body).map((item) => item.split(':')[0] ?? item);
+    for (const lead of leads.filter((candidate, index) => leads.indexOf(candidate) !== index)) {
+      problems.push(`## ${section.name} lists "${lead}" more than once`);
+    }
+  }
+  return problems;
+}
+
 /** A small CHANGELOG with `sections` after Links, each given as its heading line and body. */
 function sample(...sections: string[]): string {
   return ['# Changelog', '', 'Intro.', '', '## Links', '- [Repository](https://example.com/)', '', ...sections].join('\n');
@@ -127,25 +169,15 @@ describe('CHANGELOG (CHANGELOG.md)', () => {
     assert.deepEqual(changelogProblems(changelog()), []);
   });
 
-  it('has a ## Unreleased item about the agents guide and the monthly archives', () => {
-    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
-    assert.ok(unreleased, 'no ## Unreleased section');
-    const items = proseBlocks(unreleased.body).filter((block) => /^[-*] /.test(block));
-    assert.ok(
-      items.some((item) => /\bagents guide\b/i.test(item) && /\b(archives?|zips?)\b/i.test(item)),
-      'no ## Unreleased item names the agents guide and the archives',
-    );
+  // Before 0.2.0 the entry sat in ## Unreleased; the release moved it to ## 0.2.0, and a later Unreleased doesn't take it.
+  it('HK-60: has an item about the agents guide and the monthly archives in ## 0.2.0, or in ## Unreleased before 0.2.0 exists', () => {
+    assert.deepEqual(archiveGuideEntryProblems(changelog()), []);
   });
 
-  // Round A3b: several rounds wrote into one Unreleased section, so one change must not be listed twice.
-  it('lists each change once under ## Unreleased: no two items open with the same words before their first colon', () => {
-    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
-    const items = unreleased === undefined ? [] : proseBlocks(unreleased.body).filter((block) => /^[-*] /.test(block));
-    const leads = items.map((item) => item.split(':')[0] ?? item);
-    assert.deepEqual(
-      leads.filter((lead, index) => leads.indexOf(lead) !== index),
-      [],
-    );
+  // Round A3b: several rounds wrote into one Unreleased section, so one change must not be listed twice. The release
+  // renames that section, so the rule holds for the version sections too.
+  it('HK-60: lists each change once in ## Unreleased and in each version section: no two items open with the same words before their first colon', () => {
+    assert.deepEqual(duplicateLeadProblems(changelog()), []);
   });
 
   it('still follows the rule once the release script renames ## Unreleased to the next patch (skipped without ## Unreleased)', function () {
@@ -219,5 +251,103 @@ describe('the CHANGELOG rule', () => {
 
   it('gives no released text when there is no ## Unreleased', () => {
     assert.equal(releasedChangelog(sample('## 0.1.0', '- First release.')), undefined);
+  });
+
+  it('HK-60: renames a new ## Unreleased above a released ## 0.2.0 to ## 0.2.1, and the result follows the rule', () => {
+    const text = sample('## Unreleased', '- Next.', '', '## 0.2.0', '- Two.', '', '## 0.1.2', '- One two.');
+    const released = releasedChangelog(text);
+    assert.equal(released, sample('## 0.2.1', '- Next.', '', '## 0.2.0', '- Two.', '', '## 0.1.2', '- One two.'));
+    assert.deepEqual(changelogProblems(released ?? ''), []);
+  });
+});
+
+describe('HK-60: where the agents guide entry about the archives belongs', () => {
+  const ENTRY = '- Changed the agents guide for the monthly zip archives.';
+
+  it('HK-60: accepts the entry in ## Unreleased before ## 0.2.0 exists', () => {
+    const text = sample('## Unreleased', ENTRY, '', '## 0.1.2', '- One two.');
+    assert.deepEqual(archiveGuideEntryProblems(text), []);
+  });
+
+  it('HK-60: accepts the entry in ## 0.2.0 right after the release, with no ## Unreleased', () => {
+    const text = sample('## 0.2.0', ENTRY, '', '## 0.1.2', '- One two.');
+    assert.deepEqual(archiveGuideEntryProblems(text), []);
+  });
+
+  it('HK-60: accepts the entry in ## 0.2.0 when a later ## Unreleased does not list it', () => {
+    const text = sample('## Unreleased', '- Next.', '', '## 0.2.0', ENTRY, '', '## 0.1.2', '- One two.');
+    assert.deepEqual(archiveGuideEntryProblems(text), []);
+  });
+
+  it('HK-60: accepts the entry in ## 0.2.0 when later releases follow it', () => {
+    const text = sample('## 0.3.0', '- Three.', '', '## 0.2.1', '- Two one.', '', '## 0.2.0', ENTRY, '', '## 0.1.2', '- One two.');
+    assert.deepEqual(archiveGuideEntryProblems(text), []);
+  });
+
+  it('HK-60: rejects a pre-release CHANGELOG whose ## Unreleased lacks the entry', () => {
+    const text = sample('## Unreleased', '- Next.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## Unreleased item names the agents guide and the archives/);
+  });
+
+  it('HK-60: rejects a released CHANGELOG whose ## 0.2.0 lacks the entry', () => {
+    const text = sample('## 0.2.0', '- Two.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 item names the agents guide and the archives/);
+  });
+
+  it('HK-60: rejects the entry in a later ## Unreleased when ## 0.2.0 lacks it', () => {
+    const text = sample('## Unreleased', ENTRY, '', '## 0.2.0', '- Two.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 item names the agents guide and the archives/);
+  });
+
+  it('HK-60: rejects the entry in another version section when ## 0.2.0 lacks it', () => {
+    const text = sample('## 0.2.1', ENTRY, '', '## 0.2.0', '- Two.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 item names the agents guide and the archives/);
+  });
+
+  it('HK-60: rejects a CHANGELOG with neither ## 0.2.0 nor ## Unreleased', () => {
+    const text = sample('## 0.1.2', ENTRY, '', '## 0.1.0', '- First release.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 and no ## Unreleased section/);
+  });
+
+  it('HK-60: rejects the entry written as a paragraph instead of a list item', () => {
+    const text = sample('## 0.2.0', ENTRY.slice(2), '', '- Two.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 item names the agents guide and the archives/);
+  });
+
+  it('HK-60: rejects an item that names the agents guide without the archives', () => {
+    const text = sample('## 0.2.0', '- Changed the agents guide.', '', '## 0.1.2', '- One two.');
+    assert.match(archiveGuideEntryProblems(text).join('\n'), /no ## 0\.2\.0 item names the agents guide and the archives/);
+  });
+
+  it('HK-60: still finds the entry in ## 0.2.0 after the release script renames a later ## Unreleased', () => {
+    const text = sample('## Unreleased', '- Next.', '', '## 0.2.0', ENTRY, '', '## 0.1.2', '- One two.');
+    assert.deepEqual(archiveGuideEntryProblems(releasedChangelog(text) ?? ''), []);
+  });
+});
+
+describe('HK-60: each change listed once per section', () => {
+  it('HK-60: accepts distinct leads in ## Unreleased before a release', () => {
+    const text = sample('## Unreleased', '- Added A: one.', '- Added B: two.', '', '## 0.1.0', '- First release.');
+    assert.deepEqual(duplicateLeadProblems(text), []);
+  });
+
+  it('HK-60: rejects two items of ## Unreleased with the same lead before their first colon', () => {
+    const text = sample('## Unreleased', '- Added A: one.', '- Added A: again.', '', '## 0.1.0', '- First release.');
+    assert.match(duplicateLeadProblems(text).join('\n'), /## Unreleased lists "- Added A" more than once/);
+  });
+
+  it('HK-60: rejects two items of a released version section with the same lead, with no ## Unreleased', () => {
+    const text = sample('## 0.2.0', '- Added A: one.', '- Added A: again.', '', '## 0.1.0', '- First release.');
+    assert.match(duplicateLeadProblems(text).join('\n'), /## 0\.2\.0 lists "- Added A" more than once/);
+  });
+
+  it('HK-60: rejects a repeat the release script carried from ## Unreleased into the new version section', () => {
+    const text = sample('## Unreleased', '- Added A: one.', '- Added A: again.', '', '## 0.2.0', '- Two.');
+    assert.match(duplicateLeadProblems(releasedChangelog(text) ?? '').join('\n'), /## 0\.2\.1 lists "- Added A" more than once/);
+  });
+
+  it('HK-60: accepts the same lead in two different sections, as a change and its later fix', () => {
+    const text = sample('## Unreleased', '- Added A: fixed.', '', '## 0.2.0', '- Added A: one.', '', '## 0.1.0', '- First release.');
+    assert.deepEqual(duplicateLeadProblems(text), []);
   });
 });

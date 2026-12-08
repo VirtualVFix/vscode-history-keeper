@@ -16,6 +16,7 @@ import { RefreshQueue } from '../core/tree/refreshQueue';
 import type { RowEnv } from '../core/tree/rows';
 import { selectedVersions } from '../core/tree/selection';
 import type { TreeFilter, Version } from '../model';
+import type { ServedVersions } from '../documents/servedVersions';
 import { errorText } from '../hooks/errorText';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { activeFile } from './activeFile';
@@ -65,6 +66,8 @@ export class HistoryTree implements VersionSelection, Disposable {
     private readonly workspaceState: Memento,
     private readonly store: HistoryStore,
     private readonly log: Log,
+    /** What the history documents were served, so a swept document still stands for its source. */
+    private readonly served: ServedVersions,
   ) {
     this.currentFilter = parseStoredFilter(workspaceState.get(STATE_KEYS.treeFilter));
     this.rowEnv = { filter: this.currentFilter, now: this.now(), locale: undefined };
@@ -264,7 +267,7 @@ export class HistoryTree implements VersionSelection, Disposable {
   /** Points Current File at the active editor's file. True when the file shown or whether the editor matches it changed. */
   private async followActiveEditor(): Promise<boolean> {
     const before = { source: this.currentSource, matches: this.activeMatches };
-    const active = await activeFile(this.store);
+    const active = await activeFile(this.store, this.served);
     this.activeMatches = !active.keep;
     if (!active.keep) {
       this.currentSource = active.path;

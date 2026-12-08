@@ -8,7 +8,7 @@
 // it, in a child node process, with the run's arguments in argv.
 import * as assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, type Stats, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, type Stats, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { resolveCliArgsFromVSCodeExecutablePath } from '@vscode/test-electron';
@@ -83,6 +83,8 @@ interface RunOptions {
   timeout?: number;
   /** Variables added to the loader's env. */
   env?: Record<string, string>;
+  /** The config file to load; the repo's .vscode-test.mjs by default. */
+  configFile?: string;
 }
 
 /** Every value of `--name` in `args`, in its `=` or two-argument form. */
@@ -156,7 +158,7 @@ function runConfig(argv: readonly string[], options: RunOptions = {}): ConfigRun
     `const result = await (async () => { ${options.body ?? 'return null;'} })();`,
     `console.log(${JSON.stringify(RESULT_MARKER)} + JSON.stringify(result ?? null));`,
   ].join('\n');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, CONFIG_FILE, ...argv], {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, options.configFile ?? CONFIG_FILE, ...argv], {
     cwd: options.cwd ?? ROOT,
     env: { ...process.env, ...options.env },
     encoding: 'utf8',
@@ -807,6 +809,211 @@ describe('HK-24 (63a7ee6): the restricted test config', () => {
         assert.ok(Array.isArray(listed), `stdout is not one JSON list:\n${child.stdout}`);
         assert.ok(listed.length >= 4, `expected every config in the list, got ${listed.length}`);
       });
+    });
+  });
+
+  // Listing the configs must not touch what a running suite uses: its fixture copies, user-data dirs and the restricted
+  // folder. These loads run in a copy of the config setup under a temp dir, so a load that still resets the fixtures
+  // can't reach the repo's own copies, with vsce and the bundle step replaced by stand-ins that log each call.
+  describe('HK-58: a list-only load has no side effects', () => {
+    const FIXTURE_NAMES = ['multi', 'single', 'empty', 'restricted'];
+    const SENTINEL = 'hk-sentinel.txt';
+    const SENTINEL_TEXT = 'left by a running suite\n';
+
+    /** A copy of the config setup in a temp dir, loaded with its own TMPDIR. */
+    interface ConfigCopy {
+      root: string;
+      configFile: string;
+      /** The loader's temp dir: the user-data dirs a load makes land here. */
+      tmp: string;
+      /** The copy's .vscode-test/fixtures. */
+      fixtureCopies: string;
+      /** The copy's .vscode-test/restricted. */
+      restrictedDir: string;
+      /** The stand-ins' calls, one line each: `vsce <args>` or `esbuild`. */
+      toolCalls(): string[];
+    }
+
+    /**
+     * Copies .vscode-test.mjs, package.json and the fixtures it reads into a fresh temp dir, links test-cli and
+     * test-electron from the repo, and puts a logging stand-in at the paths the config runs vsce and esbuild.js from.
+     */
+    function makeConfigCopy(): ConfigCopy {
+      const root = tempDir('history-keeper-config-copy-');
+      const log = path.join(root, 'tool-calls.log');
+      cpSync(CONFIG_FILE, path.join(root, '.vscode-test.mjs'));
+      cpSync(path.join(ROOT, 'package.json'), path.join(root, 'package.json'));
+      for (const fixture of ['workspace', 'restricted-host', 'restricted-canary']) {
+        cpSync(path.join(ROOT, 'test', 'fixtures', fixture), path.join(root, 'test', 'fixtures', fixture), { recursive: true });
+      }
+      const scoped = path.join(root, 'node_modules', '@vscode');
+      mkdirSync(scoped, { recursive: true });
+      for (const dependency of ['test-cli', 'test-electron']) {
+        symlinkSync(path.join(ROOT, 'node_modules', '@vscode', dependency), path.join(scoped, dependency), 'junction');
+      }
+      const logLine = (prefix: string): string =>
+        `require('fs').appendFileSync(${JSON.stringify(log)}, [${JSON.stringify(prefix)}, ...process.argv.slice(2)].join(' ') + '\\n');\n`;
+      mkdirSync(path.join(scoped, 'vsce'), { recursive: true });
+      writeFileSync(path.join(scoped, 'vsce', 'vsce'), logLine('vsce'));
+      writeFileSync(path.join(root, 'esbuild.js'), logLine('esbuild'));
+      const tmp = path.join(root, 'tmp');
+      mkdirSync(tmp);
+      return {
+        root,
+        configFile: path.join(root, '.vscode-test.mjs'),
+        tmp,
+        fixtureCopies: path.join(root, '.vscode-test', 'fixtures'),
+        restrictedDir: path.join(root, '.vscode-test', 'restricted'),
+        toolCalls: () =>
+          existsSync(log)
+            ? readFileSync(log, 'utf8')
+                .split('\n')
+                .filter((l) => l !== '')
+            : [],
+      };
+    }
+
+    /** Loads the copy's config with `argv`, its temp dir as TMPDIR, and returns the configs. */
+    function loadCopy(copy: ConfigCopy, argv: readonly string[]): LoadedConfig[] {
+      return runConfig(argv, { configFile: copy.configFile, env: { TMPDIR: copy.tmp, TMP: copy.tmp, TEMP: copy.tmp } }).configs;
+    }
+
+    /** Puts a sentinel file in each of the four fixture copies, as a running suite's own files would be. */
+    function placeSentinels(copy: ConfigCopy): void {
+      for (const name of FIXTURE_NAMES) {
+        mkdirSync(path.join(copy.fixtureCopies, name), { recursive: true });
+        writeFileSync(path.join(copy.fixtureCopies, name, SENTINEL), SENTINEL_TEXT);
+      }
+    }
+
+    /** The fixture copies whose sentinel is gone or changed. */
+    function resetFixtures(copy: ConfigCopy): string[] {
+      return FIXTURE_NAMES.filter((name) => {
+        const file = path.join(copy.fixtureCopies, name, SENTINEL);
+        return !existsSync(file) || readFileSync(file, 'utf8') !== SENTINEL_TEXT;
+      });
+    }
+
+    /** What a list-only and a normal load should both give: everything but the per-load folder paths. */
+    function shapeOf(configs: readonly LoadedConfig[]): unknown[] {
+      return configs.map((c) => ({
+        label: c.label,
+        files: c.files,
+        workspaceFolder: c.workspaceFolder,
+        extensionDevelopmentPath: c.extensionDevelopmentPath,
+        launchArgs: (c.launchArgs ?? []).map((arg) => arg.replace(/^(--(?:user-data-dir|extensions-dir)=).*$/, '$1<dir>')),
+        envKeys: Object.keys(c.env ?? {}).sort(),
+      }));
+    }
+
+    const LIST_ONLY: ReadonlyArray<readonly string[]> = [['--list-configuration'], ['--list-configuration=true'], ['--label', 'restricted', '--list-configuration']];
+
+    for (const argv of LIST_ONLY) {
+      it(`HK-58: a list-only load keeps the sentinel file in each of the four fixture copies (${argv.join(' ')})`, function () {
+        this.timeout(60000);
+        const copy = makeConfigCopy();
+        placeSentinels(copy);
+        loadCopy(copy, argv);
+        assert.deepEqual(resetFixtures(copy), [], 'the load replaced these fixture copies');
+      });
+    }
+
+    it('HK-58: a list-only load in a fresh checkout makes no .vscode-test folder at all', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      loadCopy(copy, ['--list-configuration']);
+      assert.ok(!existsSync(path.join(copy.root, '.vscode-test')), `the load made ${path.join(copy.root, '.vscode-test')}`);
+    });
+
+    it('HK-58: a list-only load makes no user-data dir in the temp dir', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      loadCopy(copy, ['--list-configuration']);
+      assert.deepEqual(readdirSync(copy.tmp), [], `the load wrote into its temp dir ${copy.tmp}`);
+    });
+
+    it('HK-58: a list-only load makes no .vscode-test/restricted folder', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      placeSentinels(copy);
+      loadCopy(copy, ['--list-configuration']);
+      assert.ok(!existsSync(copy.restrictedDir), `the load made ${copy.restrictedDir}`);
+    });
+
+    it('HK-58: a list-only load leaves an existing .vscode-test/restricted as it was: no new extensions-* folder, nothing removed', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      const earlier = path.join(copy.restrictedDir, 'extensions-hk-earlier');
+      mkdirSync(earlier, { recursive: true });
+      writeFileSync(path.join(earlier, 'extensions.json'), '[]\n');
+      writeFileSync(path.join(copy.restrictedDir, 'hk-earlier.vsix'), 'an earlier package\n');
+      const before = readdirSync(copy.restrictedDir).sort();
+      loadCopy(copy, ['--list-configuration']);
+      assert.deepEqual(readdirSync(copy.restrictedDir).sort(), before);
+      assert.deepEqual(readdirSync(earlier), ['extensions.json'], 'the load changed the earlier extensions folder');
+    });
+
+    it('HK-58: a list-only load runs neither vsce nor the bundle step, even with --label restricted', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      loadCopy(copy, ['--label', 'restricted', '--list-configuration']);
+      assert.deepEqual(copy.toolCalls(), []);
+    });
+
+    it('HK-58: a list-only load still returns the four configs, labelled multi, single, empty and restricted', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      const configs = loadCopy(copy, ['--list-configuration']);
+      assert.deepEqual(
+        configs.map((c) => c.label),
+        ['multi', 'single', 'empty', 'restricted'],
+      );
+    });
+
+    it('HK-58: a list-only load names the same files, folders, development path and launch flags as a normal load', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      const listed = loadCopy(copy, ['--list-configuration']);
+      const normal = loadCopy(copy, SKIP_PACKAGING);
+      assert.deepEqual(shapeOf(listed), shapeOf(normal));
+    });
+
+    it('HK-58: a normal load (--label multi) still replaces each fixture copy with a fresh one', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      placeSentinels(copy);
+      loadCopy(copy, SKIP_PACKAGING);
+      assert.deepEqual(resetFixtures(copy), FIXTURE_NAMES, 'these fixture copies kept the sentinel');
+      for (const name of ['multi', 'single', 'restricted']) {
+        assert.ok(existsSync(path.join(copy.fixtureCopies, name, 'alpha')), `the ${name} fixture copy has no alpha folder`);
+      }
+    });
+
+    it('HK-58: a normal load (--label multi) still makes one history-keeper-test-* user-data dir per config in the temp dir', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      loadCopy(copy, SKIP_PACKAGING);
+      const made = readdirSync(copy.tmp).filter((name) => name.startsWith('history-keeper-test-'));
+      assert.equal(made.length, 4, `user-data dirs in ${copy.tmp}: ${readdirSync(copy.tmp).join(', ')}`);
+    });
+
+    // yargs reads it as list-configuration false, so the run executes and needs fresh fixtures.
+    it('HK-58: --list-configuration=false is a normal load: it replaces each fixture copy with a fresh one', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      placeSentinels(copy);
+      loadCopy(copy, ['--label', 'multi', '--list-configuration=false']);
+      assert.deepEqual(resetFixtures(copy), FIXTURE_NAMES, 'these fixture copies kept the sentinel');
+    });
+
+    // Shows the stand-ins are where the config looks for vsce and esbuild.js, so an empty log above means nothing ran.
+    it('HK-58: in the copy, a normal load with --label restricted runs the vsce stand-in for both packages, then the bundle step', function () {
+      this.timeout(60000);
+      const copy = makeConfigCopy();
+      loadCopy(copy, ['--label', 'restricted']);
+      const calls = copy.toolCalls();
+      assert.equal(calls.filter((call) => call.startsWith('vsce package ')).length, 2, `calls: ${calls.join(' | ')}`);
+      assert.equal(calls.at(-1), 'esbuild', `calls: ${calls.join(' | ')}`);
     });
   });
 

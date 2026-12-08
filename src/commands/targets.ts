@@ -3,6 +3,7 @@ import { Uri, window } from 'vscode';
 import { isFileTarget, isVersionTarget, type FileTarget, type HistoryStore, type VersionTarget } from '../contracts';
 import type { Version } from '../model';
 import { versionPathOfResource } from '../core/tree/resourceVersion';
+import { versionOfDocument, type ServedVersions } from '../documents/servedVersions';
 
 /** What a command works on: a version, or a file. */
 export type Target = VersionTarget | FileTarget;
@@ -28,10 +29,12 @@ export function activeResource(): Uri | undefined {
  * What a resource stands for: a history document, or a file inside a storage root, is its version (nothing when the
  * name isn't a version's); another file is itself; anything else is nothing.
  */
-async function targetOfUri(store: HistoryStore, uri: Uri): Promise<Target | undefined> {
+async function targetOfUri(store: HistoryStore, uri: Uri, served: ServedVersions): Promise<Target | undefined> {
   const versionPath = versionPathOfResource(uri, (path) => store.isHistoryPath(path));
   if (versionPath !== undefined) {
-    const version = await store.versionAt(versionPath);
+    // A swept history document still stands for its archived version, but only when that holds the bytes the document
+    // showed. A `file:` editor was never served, so it keeps resolving the plain name only.
+    const version = await versionOfDocument(store, served, uri.toString(), versionPath, 'command');
     return version === undefined ? undefined : { kind: 'version', version };
   }
   if (uri.scheme === 'file') {
@@ -40,27 +43,30 @@ async function targetOfUri(store: HistoryStore, uri: Uri): Promise<Target | unde
   return undefined;
 }
 
-/** The target an argument names: a tree row, or a URI (the editor title passes its resource). Undefined for no argument. */
-export async function targetFromArg(store: HistoryStore, arg: unknown): Promise<Target | undefined> {
+/**
+ * The target an argument names: a tree row, or a URI (the editor title passes its resource). Undefined for no argument.
+ * `served` is what the history documents were served, so a document the sweep moved still finds its archived version.
+ */
+export async function targetFromArg(store: HistoryStore, arg: unknown, served: ServedVersions): Promise<Target | undefined> {
   if (isVersionTarget(arg) || isFileTarget(arg)) {
     return arg;
   }
-  return arg instanceof Uri ? targetOfUri(store, arg) : undefined;
+  return arg instanceof Uri ? targetOfUri(store, arg, served) : undefined;
 }
 
 /** The argument's target, else what the active editor shows. */
-export async function resolveTarget(store: HistoryStore, arg: unknown): Promise<Target | undefined> {
-  const fromArg = await targetFromArg(store, arg);
+export async function resolveTarget(store: HistoryStore, arg: unknown, served: ServedVersions): Promise<Target | undefined> {
+  const fromArg = await targetFromArg(store, arg, served);
   if (fromArg !== undefined) {
     return fromArg;
   }
   const active = activeResource();
-  return active === undefined ? undefined : targetOfUri(store, active);
+  return active === undefined ? undefined : targetOfUri(store, active, served);
 }
 
 /** The version a command works on: its argument's, else the active history document's. */
-export async function resolveVersion(store: HistoryStore, arg: unknown): Promise<Version | undefined> {
-  const target = await resolveTarget(store, arg);
+export async function resolveVersion(store: HistoryStore, arg: unknown, served: ServedVersions): Promise<Version | undefined> {
+  const target = await resolveTarget(store, arg, served);
   return target?.kind === 'version' ? target.version : undefined;
 }
 
@@ -73,13 +79,13 @@ export function versionsOfRows(rows: readonly unknown[]): Version[] {
  * The rows a multi-select command works on. A tree passes `(clicked, selected[])`: the selection when it came, else
  * the clicked row, else the active history document.
  */
-export async function resolveVersions(store: HistoryStore, clicked: unknown, selected: unknown): Promise<Version[]> {
+export async function resolveVersions(store: HistoryStore, clicked: unknown, selected: unknown, served: ServedVersions): Promise<Version[]> {
   if (Array.isArray(selected)) {
     const versions = versionsOfRows(selected);
     if (versions.length > 0) {
       return versions;
     }
   }
-  const version = await resolveVersion(store, clicked);
+  const version = await resolveVersion(store, clicked, served);
   return version === undefined ? [] : [version];
 }

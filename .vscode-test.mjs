@@ -10,14 +10,24 @@ import { fileURLToPath } from 'node:url';
 // --config from elsewhere sets up the same run and writes nothing in its cwd. Child processes get this folder as cwd too.
 const CONFIG_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)));
 
+// The arguments of this run, and whether it only lists the configs (`vscode-test --list-configuration`). Decided first,
+// because a listing must change nothing on disk: a suite may be running from the fixture copies, user-data dirs and
+// extensions folder this file makes, and a listing started next to it would replace them. A listing still returns the
+// same configs, with the paths a normal load would name, but makes none of the folders.
+const runArgs = process.argv.slice(2);
+const LIST_ONLY = listsConfigurationOnly(runArgs);
+
 // Tests write settings, history and editor state, so every config gets its own fresh copy
 // of the fixture and its own user-data dir. The tracked fixture never changes. The copies live in
 // .vscode-test/fixtures, not under out/: the default `exclude` has `**/out/**`, and a save inside out/ gets no history.
 // The returned path is relative to this file, which is how vscode-test resolves `workspaceFolder`.
+// A listing returns the path and leaves the copy as it is.
 function freshFixture(name) {
   const copy = `.vscode-test/fixtures/${name}`;
-  rmSync(join(CONFIG_DIR, copy), { recursive: true, force: true });
-  cpSync(join(CONFIG_DIR, 'test', 'fixtures', 'workspace'), join(CONFIG_DIR, copy), { recursive: true });
+  if (!LIST_ONLY) {
+    rmSync(join(CONFIG_DIR, copy), { recursive: true, force: true });
+    cpSync(join(CONFIG_DIR, 'test', 'fixtures', 'workspace'), join(CONFIG_DIR, copy), { recursive: true });
+  }
   return copy;
 }
 
@@ -32,10 +42,16 @@ const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true, 'files.enableTrash'
 // `trustWorkspace` leaves workspace trust on, with `extraSettings` added to the user settings: the restricted window needs both.
 // `extensionsDir` gives the window an extensions folder of its own and leaves installed extensions on, for the window that
 // runs History Keeper as an installed extension. Every other window disables extensions and runs the repo as a development extension.
+// A listing names a user-data dir that it doesn't make, with a suffix no real dir has: a real one ends in random characters.
 function common(name, { trustWorkspace = false, extraSettings = {}, extensionsDir = undefined } = {}) {
-  const userDataDir = mkdtempSync(join(tmpdir(), `history-keeper-test-${name}-`));
-  mkdirSync(join(userDataDir, 'User'), { recursive: true });
-  writeFileSync(join(userDataDir, 'User', 'settings.json'), JSON.stringify({ ...TEST_USER_SETTINGS, ...extraSettings }, null, 2));
+  let userDataDir;
+  if (LIST_ONLY) {
+    userDataDir = join(tmpdir(), `history-keeper-test-${name}-list-only`);
+  } else {
+    userDataDir = mkdtempSync(join(tmpdir(), `history-keeper-test-${name}-`));
+    mkdirSync(join(userDataDir, 'User'), { recursive: true });
+    writeFileSync(join(userDataDir, 'User', 'settings.json'), JSON.stringify({ ...TEST_USER_SETTINGS, ...extraSettings }, null, 2));
+  }
   return {
     version: 'stable',
     launchArgs: [
@@ -301,9 +317,14 @@ const single = freshFixture('single');
 freshFixture('empty');
 const restricted = freshFixture('restricted');
 
-// A new folder per load, so an install of an earlier build can't survive into this run.
-mkdirSync(RESTRICTED_DIR, { recursive: true });
-const restrictedExtensionsDir = mkdtempSync(join(RESTRICTED_DIR, EXTENSIONS_PREFIX));
+// A new folder per load, so an install of an earlier build can't survive into this run. A listing only names one.
+let restrictedExtensionsDir;
+if (LIST_ONLY) {
+  restrictedExtensionsDir = join(RESTRICTED_DIR, `${EXTENSIONS_PREFIX}list-only`);
+} else {
+  mkdirSync(RESTRICTED_DIR, { recursive: true });
+  restrictedExtensionsDir = mkdtempSync(join(RESTRICTED_DIR, EXTENSIONS_PREFIX));
+}
 
 const configs = [
   {
@@ -350,8 +371,7 @@ const configs = [
 ];
 
 // A run that only lists the configs, or names only other configs, doesn't pay for packing.
-const runArgs = process.argv.slice(2);
-if (!listsConfigurationOnly(runArgs) && !namesOnlyOtherConfigs(runArgs, configs)) {
+if (!LIST_ONLY && !namesOnlyOtherConfigs(runArgs, configs)) {
   packageRestrictedExtensions(restrictedExtensionsDir);
 }
 

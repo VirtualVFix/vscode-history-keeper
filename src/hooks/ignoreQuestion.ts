@@ -1,6 +1,6 @@
 // The ignore question: the first time a project gets its `.history`, offer to keep it out of git and search.
 import * as path from 'node:path';
-import { ConfigurationTarget, Uri, workspace, type Disposable, type Memento } from 'vscode';
+import { ConfigurationTarget, FileType, Uri, workspace, type Disposable, type Memento } from 'vscode';
 import { STATE_KEYS } from '../constants';
 import type { HistoryChange, HistoryStore, Log } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
@@ -14,6 +14,9 @@ import type { HooksUi } from './ui';
 const YES = 'Yes';
 const NOT_NOW = 'Not Now';
 const NEVER = 'Never for This Project';
+
+/** The file the question edits, in the project's root. */
+const GITIGNORE = '.gitignore';
 
 /** What the question needs from the rest of section B. */
 export interface IgnoreQuestionDeps {
@@ -142,8 +145,10 @@ export class IgnoreQuestion implements Disposable {
     try {
       const answer = await this.deps.ui.ask(`Keep .history out of git and search in ${project.name}?`, false, undefined, [YES, NOT_NOW, NEVER] as const);
       if (answer === YES) {
-        await this.remember(STATE_KEYS.ignoreQuestionAsked, project.root);
-        await this.applyYes(project);
+        // Recorded only when `.gitignore` took the rule: a refused edit must not claim the project is protected.
+        if (await this.applyYes(project)) {
+          await this.remember(STATE_KEYS.ignoreQuestionAsked, project.root);
+        }
       } else if (answer === NEVER) {
         await this.remember(STATE_KEYS.ignoreQuestionNever, project.root);
       }
@@ -175,16 +180,21 @@ export class IgnoreQuestion implements Disposable {
     await this.deps.state.update(key, [...this.remembered(key), root]);
   }
 
-  /** Adds `.history/` to `.gitignore` and the history glob to the folder's search and watcher excludes. A failing step doesn't stop the others. */
-  private async applyYes(project: ProjectInfo): Promise<void> {
+  /**
+   * Adds `.history/` to `.gitignore` and the history glob to the folder's search and watcher excludes. A failing step
+   * doesn't stop the others. True when the `.gitignore` step worked.
+   */
+  private async applyYes(project: ProjectInfo): Promise<boolean> {
+    let gitignoreUpdated = true;
     try {
       await this.addToGitignore(project);
     } catch (error) {
+      gitignoreUpdated = false;
       this.deps.log.error(`Couldn't update .gitignore in ${project.name}: ${errorText(error)}`);
     }
     const folder = workspace.workspaceFolders?.find((candidate) => candidate.uri.fsPath === project.root);
     if (!folder) {
-      return;
+      return gitignoreUpdated;
     }
     for (const [section, key] of [
       ['search', 'exclude'],
@@ -198,10 +208,32 @@ export class IgnoreQuestion implements Disposable {
         this.deps.log.error(`Couldn't update ${section}.${key} in ${project.name}: ${errorText(error)}`);
       }
     }
+    return gitignoreUpdated;
+  }
+
+  /**
+   * Why the project's `.gitignore` must not be edited, or undefined when it is a regular file or isn't there. Reading and
+   * writing follow a link, so a link (to a file outside the project, or to nothing) would be edited at its target.
+   */
+  private async gitignoreProblem(root: string, file: string): Promise<string | undefined> {
+    const stat = await statPath(file);
+    if (stat === undefined) {
+      // Some hosts report a link to nothing as missing. The folder's listing still shows the link itself.
+      const entries = await workspace.fs.readDirectory(Uri.file(root));
+      return entries.some(([name]) => name === GITIGNORE) ? 'it is a link to nothing' : undefined;
+    }
+    if ((stat.type & FileType.SymbolicLink) !== 0) {
+      return 'it is a link';
+    }
+    return (stat.type & FileType.File) === 0 ? 'it is not a file' : undefined;
   }
 
   private async addToGitignore(project: ProjectInfo): Promise<void> {
-    const file = path.join(project.root, '.gitignore');
+    const file = path.join(project.root, GITIGNORE);
+    const problem = await this.gitignoreProblem(project.root, file);
+    if (problem !== undefined) {
+      throw new Error(`${problem}, so it was left alone`);
+    }
     const uri = Uri.file(file);
     const existing = await workspace.fs.readFile(uri).then(
       (bytes) => new TextDecoder().decode(bytes),

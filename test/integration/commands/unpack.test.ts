@@ -684,4 +684,141 @@ describe('History: Unpack Archives and the question when storage.archive turns o
       assert.deepEqual(offQuestions(asked), []);
     });
   });
+
+  describe('a change of storage.archive while a question is open', () => {
+    const CHANGED = 'The archive setting changed while the question was open. Nothing was unpacked.';
+
+    /** Sets the user value of storage.archive, as another window or the Settings editor would, and waits until this window reads it as the effective value. */
+    async function switchArchives(value: 'off' | 'monthly'): Promise<void> {
+      await workspace.getConfiguration(CONFIG_SECTION).update('storage.archive', value, ConfigurationTarget.Global);
+      await waitFor(() => workspace.getConfiguration(CONFIG_SECTION).get('storage.archive') === value, `storage.archive to read ${value}`, 5000);
+    }
+
+    /** Counts the calls of `store.unpackArchives`, passing each on to the real store, until clean-up. */
+    function countUnpacks(): () => number {
+      let calls = 0;
+      const unpackArchives = store.unpackArchives.bind(store);
+      cleanup.store(store, 'unpackArchives', () => {
+        calls += 1;
+        return unpackArchives();
+      });
+      return () => calls;
+    }
+
+    /** The info and warning messages shown since the test started. */
+    function said(): string[] {
+      return messages.filter((call) => call.method === 'info' || call.method === 'warn').map((call) => call.message);
+    }
+
+    it("HK-49: unpacks nothing and says the setting changed when storage.archive goes from off to monthly while the command's Unpack question is open", async () => {
+      restoreArchiveSettingLater();
+      await userSetting(cleanup, 'storage.archive', 'off');
+      await settle(hooks, PAST_DEBOUNCE_MS);
+      const { plainPath } = await archivedWithoutTheStore('hk49-command-off');
+      const archives = archivesInFolder();
+      const unpacks = countUnpacks();
+      answerQuestions(() => undefined);
+      const confirmed: string[] = [];
+      cleanup.ui(hooks, 'confirm', async (message: string) => {
+        confirmed.push(message);
+        await switchArchives('monthly');
+        return true;
+      });
+
+      await runUnpack();
+      await settle(hooks, PAST_DEBOUNCE_MS);
+
+      assert.deepEqual(confirmed, [OFF_QUESTION], 'setup: the command did not ask its Unpack question');
+      assert.equal(unpacks(), 0, 'the archives were unpacked');
+      assert.equal(fs.existsSync(plainPath), false, `a plain version was written at ${plainPath}`);
+      assert.deepEqual(archivesInFolder(), archives, 'the archives changed');
+      assert.ok(said().includes(CHANGED), `nothing says the setting changed: ${JSON.stringify(messages)}`);
+    });
+
+    it('HK-49: unpacks nothing and says the setting changed when storage.archive goes from monthly to off while the Unpack and Turn Off question is open', async () => {
+      const { path, versions } = await fileWithArchivedVersions('hk49-command-monthly');
+      restoreArchiveSettingLater();
+      const plainPaths = versions.map(plainPathOf);
+      const listed = (await store.listVersions(path)).map((version) => version.versionPath);
+      const unpacks = countUnpacks();
+      // The question that the switch to off brings is dismissed.
+      answerQuestions(() => undefined);
+      const confirmed: string[] = [];
+      cleanup.ui(hooks, 'confirm', async (_message: string, _detail: string | undefined, action: string) => {
+        confirmed.push(action);
+        await switchArchives('off');
+        return true;
+      });
+
+      await runUnpack();
+      await settle(hooks, PAST_DEBOUNCE_MS);
+
+      assert.deepEqual(confirmed, [TURN_OFF], 'setup: the command did not ask Unpack and Turn Off');
+      assert.equal(unpacks(), 0, 'the archives were unpacked');
+      assert.deepEqual(
+        plainPaths.filter((plainPath) => fs.existsSync(plainPath)),
+        [],
+        'plain versions were written',
+      );
+      assert.deepEqual((await store.listVersions(path)).map((version) => version.versionPath), listed);
+      assert.ok(said().includes(CHANGED), `nothing says the setting changed: ${JSON.stringify(messages)}`);
+    });
+
+    it('HK-49: keeps the archives when storage.archive goes back to monthly while the question after the switch to off is open and the answer is Unpack', async () => {
+      const { path, versions } = await fileWithArchivedVersions('hk49-question');
+      restoreArchiveSettingLater();
+      const plainPaths = versions.map(plainPathOf);
+      const archives = archivesInFolder();
+      const listed = (await store.listVersions(path)).map((version) => version.versionPath);
+      const unpacks = countUnpacks();
+      const asked: string[] = [];
+      const ask: HooksUi['ask'] = async <T extends string>(message: string, _modal: boolean, _detail: string | undefined, actions: readonly T[]) => {
+        if (STORAGE_SWITCH.test(message)) {
+          return actions.find((action) => action === 'Keep Both');
+        }
+        asked.push(message);
+        if (message !== OFF_QUESTION) {
+          return undefined;
+        }
+        await switchArchives('monthly');
+        return actions.find((action) => action === UNPACK);
+      };
+      cleanup.ui(hooks, 'ask', ask);
+
+      await userSetting(cleanup, 'storage.archive', 'off');
+      await waitFor(() => asked.includes(OFF_QUESTION), 'the question about unpacking', 5000);
+      await settle(hooks, PAST_DEBOUNCE_MS);
+
+      assert.equal(unpacks(), 0, 'the archives were unpacked');
+      assert.deepEqual(
+        plainPaths.filter((plainPath) => fs.existsSync(plainPath)),
+        [],
+        'plain versions were written',
+      );
+      assert.deepEqual(archivesInFolder(), archives, 'the archives changed');
+      assert.deepEqual((await store.listVersions(path)).map((version) => version.versionPath), listed);
+    });
+
+    it('HK-49: asks nothing when storage.archive goes back to monthly while the question looks whether a root holds archives', async () => {
+      await fileWithArchivedVersions('hk49-inventory');
+      restoreArchiveSettingLater();
+      // Dismissed: a question that comes all the same fails the test without unpacking anything.
+      const asked = answerQuestions(() => undefined);
+      const holdsArchives = store.holdsArchives.bind(store);
+      let looks = 0;
+      cleanup.store(store, 'holdsArchives', async () => {
+        looks += 1;
+        if (looks === 1) {
+          await switchArchives('monthly');
+        }
+        return holdsArchives();
+      });
+
+      await userSetting(cleanup, 'storage.archive', 'off');
+      await waitFor(() => looks > 0, 'the question to look whether a root holds archives', 5000);
+      await settle(hooks, PAST_DEBOUNCE_MS);
+
+      assert.deepEqual(offQuestions(asked), []);
+    });
+  });
 });

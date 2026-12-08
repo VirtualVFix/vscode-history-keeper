@@ -1,6 +1,7 @@
 // Interfaces between the sections. Storage (A) implements `HistoryStore`; Hooks and commands (B) and the Tree view (C) use it.
 // Every doc comment here is part of the contract. Changes go through the manager.
 import type { Disposable, Event, ExtensionContext } from 'vscode';
+import type { ServedVersions } from './documents/servedVersions';
 import type { FileHistory, FileLocation, ProjectInfo, StorageMode, Version, VersionKind, VersionSource } from './model';
 
 /** Where sections write warnings: the "History Keeper" output channel. A `LogOutputChannel` fits. */
@@ -286,9 +287,9 @@ export interface TreeActivation extends SectionActivation {
 /** `activateStorage` in `src/storage/index.ts`. */
 export type ActivateStorage = (context: ExtensionContext, log: Log) => StorageActivation;
 /** `activateTree` in `src/tree/index.ts`. */
-export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log) => TreeActivation;
+export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log, served: ServedVersions) => TreeActivation;
 /** `activateHooks` in `src/hooks/index.ts`. */
-export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log) => SectionActivation;
+export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log, served: ServedVersions) => SectionActivation;
 
 /** What `activate` returns. Integration tests get it from `extensions.getExtension(EXTENSION_ID).exports`. */
 export interface HistoryKeeperApi {

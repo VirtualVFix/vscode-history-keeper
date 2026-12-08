@@ -173,62 +173,98 @@ export function realCommand(name: string): string {
   return found;
 }
 
-/** What a fake `ln` does once, the first time it links a sidecar or a version, before it runs the real `ln`. */
-export interface LnRace {
-  /** Which link the race comes before. */
-  readonly on: 'sidecar' | 'version';
-  /** The user's version the extension writes at the name the block is about to take. */
-  readonly content: string;
-  /** The user's sidecar the extension writes with it, over whatever is there. */
-  readonly sidecar?: string;
-}
+/**
+ * What a fake link command does once, the first time it links a sidecar or a version, before it runs the real one:
+ * the extension writes the user's version (and sidecar) at that name, or a folder appears at the exact name.
+ */
+export type LinkRace =
+  | {
+      /** Which link the race comes before. */
+      readonly on: 'sidecar' | 'version';
+      /** The user's version the extension writes at the name the block is about to take. */
+      readonly content: string;
+      /** The user's sidecar the extension writes with it, over whatever is there. */
+      readonly sidecar?: string;
+    }
+  | {
+      /** Which link the race comes before. */
+      readonly on: 'sidecar' | 'version';
+      /** An empty folder appears at the exact name the block is about to link. */
+      readonly folder: true;
+    };
 
-/** A fake `ln` in the box: where it logs its calls, and where it records the version path it raced for. */
-export interface FakeLn {
+/** The fake link commands in the box: where they log their calls, and where they record the path they raced for. */
+export interface FakeLink {
   readonly log: string;
   readonly mark: string;
 }
 
+/** The commands a block may publish a file with, `link` and `ln`: the fakes stand in for both. */
+const LINK_COMMANDS: readonly string[] = ['link', 'ln'];
+
 /**
- * Puts a fake `ln` first on the box's PATH that logs each call as one line of tab-separated arguments, plays `race`
- * once when given, then runs the real `ln`. The race stands for History Keeper saving a version at the same name
- * between the block's check and its link (or, for a restore, another writer creating the target).
+ * Puts a fake `link` and a fake `ln` first on the box's PATH. Each logs every call as one line of tab-separated
+ * arguments, plays `race` once when given (both share one mark, so it runs once in all), then runs the real command.
+ * The race stands for History Keeper saving a version at the same name between the block's check and its link (or,
+ * for a restore, another writer creating the target), or for a folder taking the name.
  */
-export function fakeLn(box: Box, race?: LnRace): FakeLn {
-  const log = path.join(box.dir, 'ln log.txt');
-  const mark = path.join(box.dir, 'ln race.txt');
-  const realLn = realCommand('ln');
-  const lines = ['for last; do :; done', `( IFS='\t'; printf '%s\\n' "$*" ) >> ${shQuote(log)}`];
-  if (race !== undefined) {
-    lines.push(
-      `case $last in *${META_SUFFIX}) call=sidecar ;; *) call=version ;; esac`,
-      `if [ ! -e ${shQuote(mark)} ] && [ "$call" = ${race.on} ]; then`,
-      `  v=\${last%${META_SUFFIX}}`,
-      `  printf '%s' "$v" > ${shQuote(mark)}`,
-      `  printf '%s' ${shQuote(race.content)} > "$v"`,
-      ...(race.sidecar === undefined ? [] : [`  printf '%s' ${shQuote(race.sidecar)} > "$v${META_SUFFIX}"`]),
-      'fi',
-    );
+export function fakeLink(box: Box, race?: LinkRace): FakeLink {
+  const log = path.join(box.dir, 'link log.txt');
+  const mark = path.join(box.dir, 'link race.txt');
+  for (const command of LINK_COMMANDS) {
+    let real: string;
+    try {
+      real = realCommand(command);
+    } catch {
+      continue;
+    }
+    const lines = ['for last; do :; done', `( IFS='\t'; printf '%s\\n' "$*" ) >> ${shQuote(log)}`];
+    if (race !== undefined) {
+      lines.push(
+        `case $last in *${META_SUFFIX}) call=sidecar ;; *) call=version ;; esac`,
+        `if [ ! -e ${shQuote(mark)} ] && [ "$call" = ${race.on} ]; then`,
+        ...('folder' in race
+          ? [`  printf '%s' "$last" > ${shQuote(mark)}`, '  mkdir -- "$last"']
+          : [
+              `  v=\${last%${META_SUFFIX}}`,
+              `  printf '%s' "$v" > ${shQuote(mark)}`,
+              `  printf '%s' ${shQuote(race.content)} > "$v"`,
+              ...(race.sidecar === undefined ? [] : [`  printf '%s' ${shQuote(race.sidecar)} > "$v${META_SUFFIX}"`]),
+            ]),
+        'fi',
+      );
+    }
+    lines.push(`exec ${shQuote(real)} "$@"`);
+    fakeCommand(box, command, lines.join('\n'));
   }
-  lines.push(`exec ${shQuote(realLn)} "$@"`);
-  fakeCommand(box, 'ln', lines.join('\n'));
   return { log, mark };
 }
 
-/** The version path the fake `ln` raced for, or a failed assertion when the race never ran. */
-export function racedFor(fake: FakeLn): string {
-  assert.ok(fs.existsSync(fake.mark), 'the block never linked a file with ln, so the race never ran');
+/** The path the fake link commands raced for, or a failed assertion when the race never ran. */
+export function racedFor(fake: FakeLink): string {
+  assert.ok(fs.existsSync(fake.mark), 'the block never linked a file, so the race never ran');
   return fs.readFileSync(fake.mark, 'utf8');
 }
 
-/** The calls of the fake `ln`, in order, each as its arguments. */
-export function lnCalls(fake: FakeLn): string[][] {
+/** The calls of the fake link commands, in order, each as its arguments. */
+export function linkCalls(fake: FakeLink): string[][] {
   return fs.existsSync(fake.log) ? linesOf(fs.readFileSync(fake.log, 'utf8')).map((line) => line.split('\t')) : [];
 }
 
-/** The targets the fake `ln` was called with, in order: the last argument of each call. */
-export function lnTargets(fake: FakeLn): string[] {
-  return lnCalls(fake).map((args) => args[args.length - 1] ?? '');
+/** The targets the fake link commands were called with, in order: the last argument of each call. */
+export function linkTargets(fake: FakeLink): string[] {
+  return linkCalls(fake).map((args) => args[args.length - 1] ?? '');
+}
+
+/**
+ * The commands of a shell block: its lines with comments dropped, so a comment that names a command doesn't count as
+ * running it. A `#` counts as a comment only at the start of a line or after a space, as `sh` reads it.
+ */
+export function commandText(body: string): string {
+  return body
+    .split('\n')
+    .map((line) => line.replace(/(^|\s)#.*$/, '$1'))
+    .join('\n');
 }
 
 /** Puts a fake `sleep` first on the box's PATH that returns at once and logs its arguments. Returns the log's path. */
@@ -268,6 +304,36 @@ export function tempFilesUnder(dir: string): string[] {
   return Object.keys(snapshot(dir)).filter((file) => file.endsWith(TEMP_SUFFIX));
 }
 
+/**
+ * Every file, folder and link under `dir`, as relative paths, with each file's content: a test can tell whether a block
+ * made anything, an empty folder included. The box's runner and fake-command folders are left out.
+ */
+export function treeOf(dir: string): Record<string, string> {
+  const skip = new Set(['shell out', 'fake bin']);
+  const result: Record<string, string> = {};
+  const walk = (folder: string): void => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      const relative = path.relative(dir, full);
+      if (folder === dir && skip.has(entry.name)) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        result[`${relative}/`] = '';
+        walk(full);
+      } else if (entry.isSymbolicLink()) {
+        result[relative] = `-> ${fs.readlinkSync(full)}`;
+      } else {
+        result[relative] = fs.readFileSync(full).toString('base64');
+      }
+    }
+  };
+  if (fs.existsSync(dir)) {
+    walk(dir);
+  }
+  return result;
+}
+
 /** Strings in byte order, as `LC_ALL=C sort` puts them. */
 export function byteSorted(values: readonly string[]): string[] {
   return [...values].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
@@ -281,12 +347,18 @@ export function linesOf(text: string): string[] {
 // The code as the oracle
 
 /**
- * The storage folder the guide gives for an empty `historyKeeper.storage.folder`, under `home`: VS Code's global
- * storage of the extension (`<publisher>.<name>` from package.json) plus the code's own subfolder.
+ * The storage folder of an empty `historyKeeper.storage.folder` for the VS Code build `host` (`Code`, `Code - Insiders`)
+ * under `home`: the build's global storage of the extension (`<publisher>.<name>` from package.json) plus the code's own
+ * subfolder, in the system's app-data folder.
  */
-export function defaultStorageFolder(home: string): string {
+export function defaultStorageFolder(home: string, host = 'Code'): string {
   const appData = process.platform === 'darwin' ? posix.join(home, 'Library', 'Application Support') : posix.join(home, '.config');
-  return posix.join(appData, 'Code', 'User', 'globalStorage', `${MANIFEST.publisher}.${MANIFEST.name}`, DEFAULT_STORAGE_SUBFOLDER);
+  return userStorageFolder(posix.join(appData, host));
+}
+
+/** The extension's storage folder under a VS Code user-data folder `dataDir`, the folder that holds `User`. */
+export function userStorageFolder(dataDir: string): string {
+  return posix.join(dataDir, 'User', 'globalStorage', `${MANIFEST.publisher}.${MANIFEST.name}`, DEFAULT_STORAGE_SUBFOLDER);
 }
 
 /** The settings and projects a `HistoryCore` oracle runs with. */

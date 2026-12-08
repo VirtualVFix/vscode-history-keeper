@@ -7,6 +7,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { SHIPPED_FILES } from './shippedFiles';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 
@@ -408,7 +409,8 @@ describe('The .vsix file list', () => {
       cpSync(path.join(ROOT, 'LICENSE'), path.join(dir, 'LICENSE'));
       const pkg = { name: 'sample', version: '1.0.0', publisher: 'sample', engines: { vscode: '^1.81.0' }, icon: 'images/icon.png' };
       writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
-      const shipped = ['README.md', 'CHANGELOG.md', 'ThirdPartyNotices.txt', 'dist/extension.js', 'images/activitybar.svg', 'images/icon.png'];
+      // LICENSE and package.json are written above.
+      const shipped = SHIPPED_FILES.filter((file) => file !== 'LICENSE' && file !== 'package.json');
       const stray = ['notes.txt', '.claude/settings.local.json', '.env', 'dist/extension.js.map', 'dist/other.js', 'images/icon.svg', 'src/extension.ts', 'docs/x.md'];
       for (const file of [...shipped, ...stray]) {
         mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
@@ -417,16 +419,7 @@ describe('The .vsix file list', () => {
       const vsce = path.join(ROOT, 'node_modules', '@vscode', 'vsce', 'vsce');
       const output = execFileSync(process.execPath, [vsce, 'ls', '--no-dependencies'], { cwd: dir, encoding: 'utf8', timeout: 60000 });
       const files = output.split('\n').map((l) => l.trim()).filter((l) => l !== '');
-      assert.deepEqual(files.sort(), [
-        'CHANGELOG.md',
-        'LICENSE',
-        'README.md',
-        'ThirdPartyNotices.txt',
-        'dist/extension.js',
-        'images/activitybar.svg',
-        'images/icon.png',
-        'package.json',
-      ]);
+      assert.deepEqual(files.sort(), [...SHIPPED_FILES].sort());
     });
   });
 
@@ -436,16 +429,7 @@ describe('The .vsix file list', () => {
       .map((l) => l.trim())
       .filter((l) => l !== '' && !l.startsWith('#'));
     assert.equal(lines[0], '**');
-    assert.deepEqual(lines.slice(1).sort(), [
-      '!CHANGELOG.md',
-      '!LICENSE',
-      '!README.md',
-      '!ThirdPartyNotices.txt',
-      '!dist/extension.js',
-      '!images/activitybar.svg',
-      '!images/icon.png',
-      '!package.json',
-    ]);
+    assert.deepEqual(lines.slice(1).sort(), SHIPPED_FILES.map((file) => `!${file}`).sort());
   });
 
   // Fails until images/icon.png is added and package.json points to it.

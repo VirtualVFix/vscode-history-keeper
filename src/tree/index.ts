@@ -7,9 +7,9 @@ import type { TreeTestHooks } from './testHooks';
 import { createDefaultUi } from './ui';
 
 /** Sets up the History view in the Explorer and in its own container. */
-export const activateTree: ActivateTree = (context, store, log) => {
+export const activateTree: ActivateTree = (context, store, log, served) => {
   const ui = createDefaultUi();
-  const tree = new HistoryTree(context.workspaceState, store, log);
+  const tree = new HistoryTree(context.workspaceState, store, log, served);
   context.subscriptions.push(tree, ...registerTreeCommands(tree, store, ui));
   if (context.extensionMode !== ExtensionMode.Test) {
     return { selection: tree };

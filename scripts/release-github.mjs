@@ -9,12 +9,15 @@
 //   node scripts/release-github.mjs verify <version> [<record>]
 //     Release job and publish job, before they use the .vsix. <record> (default release-asset.json) must name
 //     <name>-<version>.vsix, with <name> from ./package.json and <version> as given. That must be the only .vsix in
-//     the working directory, and its SHA-256 must be the recorded one. Runs no git and no gh.
+//     the working directory, and its SHA-256 must be the recorded one. Then the extension/package.json inside the
+//     .vsix must have <version> and hold the same name, publisher, main, engines and contributes as ./package.json.
+//     Runs no git and no gh.
 //   node scripts/release-github.mjs check-tag <version>
 //     Release job, before the push. Runs the same check as verify first. When tag v<version> already exists (an
-//     earlier attempt pushed and then failed), it must be ours: right on top of the tested commit ($GITHUB_SHA),
-//     changing only package.json, package-lock.json and CHANGELOG.md, and holding exactly the bytes the build
-//     made. Then it appends tagged=true to $GITHUB_OUTPUT, so the push is skipped.
+//     earlier attempt pushed and then failed), it must be ours: a commit on main (reachable from the fetched
+//     refs/remotes/origin/main) with exactly one parent, the tested commit ($GITHUB_SHA), changing only
+//     package.json, package-lock.json and CHANGELOG.md, and holding exactly the bytes the build made. Then it
+//     appends tagged=true to $GITHUB_OUTPUT, so the push is skipped.
 //   node scripts/release-github.mjs github-release <version>
 //     Release job, after the push. Runs the same check as verify before any gh call. Makes sure GitHub Release
 //     v<version> holds the recorded .vsix and the notes of release-notes.md (an existing release with other notes
@@ -27,6 +30,8 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { inflateRawSync } from 'node:zlib';
 
 const RECORD_FILE = 'release-asset.json';
 const NOTES_FILE = 'release-notes.md';
@@ -34,6 +39,15 @@ const NOTES_FILE = 'release-notes.md';
 const DOWNLOAD_ATTEMPTS = 3;
 // The files the release commit changes, and the only ones a tag of ours may differ in.
 const RELEASE_FILES = ['package.json', 'package-lock.json', 'CHANGELOG.md'];
+// The branch a release commit must be on, as the release job's checkout fetches it.
+const MAIN_REF = 'refs/remotes/origin/main';
+// The manifest the packager embeds in the .vsix.
+const MANIFEST_ENTRY = 'extension/package.json';
+// The fields of the embedded manifest that a release depends on, and that must be the ones of ./package.json: who the
+// extension is, what it runs and what it adds to VS Code. The packager's only rewrite of the embedded package.json is
+// the version, which is why the version is compared with the candidate <version> and not with ./package.json (in the
+// publish job that file is the tested commit's, one version behind). Fields the packager adds are not compared.
+const MANIFEST_FIELDS = ['name', 'publisher', 'main', 'engines', 'contributes'];
 
 /** An expected failure: its message is the whole report, with no stack trace. */
 class Failure extends Error {}
@@ -93,17 +107,31 @@ function readRecord(recordFile) {
   return { name, sha256 };
 }
 
-/** The "name" of ./package.json. Only the name: in the publish job the version there is the tested commit's. */
-function packageName() {
+/** Whether a parsed JSON value is an object: not null, not an array. */
+function isJsonObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** ./package.json as an object. In the publish job its version is the tested commit's, so only the other fields count. */
+function readPackageJson() {
   if (!existsSync('package.json')) {
     fail('package.json is missing.');
   }
-  let name;
+  let manifest;
   try {
-    name = JSON.parse(readFileSync('package.json', 'utf8'))?.name;
+    manifest = JSON.parse(readFileSync('package.json', 'utf8'));
   } catch {
     fail('package.json is not valid JSON.');
   }
+  if (!isJsonObject(manifest)) {
+    fail('package.json is not a JSON object.');
+  }
+  return manifest;
+}
+
+/** The "name" of ./package.json. */
+function packageName() {
+  const { name } = readPackageJson();
   if (typeof name !== 'string' || name === '') {
     fail('package.json has no "name".');
   }
@@ -118,10 +146,126 @@ function localVsixFiles() {
     .sort();
 }
 
+const ZIP_END_OF_DIRECTORY = 0x06054b50;
+const ZIP_DIRECTORY_ENTRY = 0x02014b50;
+const ZIP_LOCAL_ENTRY = 0x04034b50;
+// The fixed sizes of the three records, before their variable-length fields.
+const ZIP_END_OF_DIRECTORY_SIZE = 22;
+const ZIP_DIRECTORY_ENTRY_SIZE = 46;
+const ZIP_LOCAL_ENTRY_SIZE = 30;
+
 /**
- * Fails unless the record names <package name>-<version>.vsix, that is the only .vsix here and its SHA-256 is the
- * recorded one. Without this, a wildcard upload or a stray file could put another package next to the tested one.
- * Returns the record.
+ * The entries called `entryName` in a zip archive, as { method, compressedSize, offset } from its central directory.
+ * The local headers can't be trusted for sizes: the packager leaves them 0 and writes the real ones after the data.
+ * Throws a plain Error when the bytes are not a zip archive this reader handles.
+ */
+function findZipEntries(archive, entryName) {
+  // The end record is the last bytes of the archive, or sits before a comment of up to 65535 bytes.
+  const last = archive.length - ZIP_END_OF_DIRECTORY_SIZE;
+  let end = -1;
+  for (let at = last; at >= Math.max(0, last - 0xffff); at -= 1) {
+    if (archive.readUInt32LE(at) === ZIP_END_OF_DIRECTORY) {
+      end = at;
+      break;
+    }
+  }
+  if (end < 0) {
+    throw new Error('no zip end record');
+  }
+  const count = archive.readUInt16LE(end + 10);
+  let at = archive.readUInt32LE(end + 16);
+  if (count === 0xffff || at === 0xffffffff) {
+    throw new Error('zip64 archives are not supported');
+  }
+  const found = [];
+  for (let i = 0; i < count; i += 1) {
+    if (archive.readUInt32LE(at) !== ZIP_DIRECTORY_ENTRY) {
+      throw new Error('bad zip directory');
+    }
+    const nameLength = archive.readUInt16LE(at + 28);
+    const nameStart = at + ZIP_DIRECTORY_ENTRY_SIZE;
+    const name = archive.toString('utf8', nameStart, nameStart + nameLength);
+    if (name === entryName) {
+      found.push({ method: archive.readUInt16LE(at + 10), compressedSize: archive.readUInt32LE(at + 20), offset: archive.readUInt32LE(at + 42) });
+    }
+    at = nameStart + nameLength + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
+  }
+  return found;
+}
+
+/** The uncompressed bytes of a zip entry found by findZipEntries: stored or deflated. */
+function readZipEntry(archive, { method, compressedSize, offset }) {
+  if (archive.readUInt32LE(offset) !== ZIP_LOCAL_ENTRY) {
+    throw new Error('bad zip entry header');
+  }
+  const start = offset + ZIP_LOCAL_ENTRY_SIZE + archive.readUInt16LE(offset + 26) + archive.readUInt16LE(offset + 28);
+  const data = archive.subarray(start, start + compressedSize);
+  if (data.length !== compressedSize) {
+    throw new Error('zip entry is cut off');
+  }
+  if (method === 0) {
+    return data;
+  }
+  if (method === 8) {
+    return inflateRawSync(data);
+  }
+  throw new Error(`zip method ${method} is not supported`);
+}
+
+/** The parsed extension/package.json of the .vsix `name`, as the packager embedded it. */
+function readEmbeddedManifest(name) {
+  const archive = readFileSync(name);
+  let entries;
+  try {
+    entries = findZipEntries(archive, MANIFEST_ENTRY);
+  } catch (error) {
+    fail(`${name} is not a readable zip archive: ${error.message}.`);
+  }
+  if (entries.length === 0) {
+    fail(`${name} has no ${MANIFEST_ENTRY}.`);
+  }
+  // Two entries of one name leave it open which one a reader takes.
+  if (entries.length > 1) {
+    fail(`${name} holds ${MANIFEST_ENTRY} ${entries.length} times.`);
+  }
+  // The directory can be fine while the entry it points at is broken: that is a broken archive, not a bad manifest.
+  let text;
+  try {
+    text = readZipEntry(archive, entries[0]).toString('utf8');
+  } catch (error) {
+    fail(`${name} is not a readable zip archive: ${error.message}.`);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch (error) {
+    fail(`${MANIFEST_ENTRY} in ${name} can't be read as JSON: ${error.message}.`);
+  }
+  if (!isJsonObject(manifest)) {
+    fail(`${MANIFEST_ENTRY} in ${name} is not a JSON object.`);
+  }
+  return manifest;
+}
+
+/** Fails unless the manifest inside the .vsix is the one of the release: <version> and the approved fields. */
+function checkEmbeddedManifest(name, version) {
+  const embedded = readEmbeddedManifest(name);
+  if (embedded.version !== version) {
+    fail(`${MANIFEST_ENTRY} in ${name} has version ${JSON.stringify(embedded.version)}, not ${version}.`);
+  }
+  const approved = readPackageJson();
+  for (const field of MANIFEST_FIELDS) {
+    // JSON values, so key order and formatting are free. A field missing on both sides is equal.
+    if (!isDeepStrictEqual(embedded[field], approved[field])) {
+      fail(`${MANIFEST_ENTRY} in ${name} differs from package.json in "${field}".`);
+    }
+  }
+}
+
+/**
+ * Fails unless the record names <package name>-<version>.vsix, that is the only .vsix here, its SHA-256 is the
+ * recorded one and the manifest inside it is the release's. Without this, a wildcard upload or a stray file could put
+ * another package next to the tested one. Returns the record.
  */
 function verifyVsix(version, recordFile) {
   const entry = readRecord(recordFile);
@@ -137,6 +281,7 @@ function verifyVsix(version, recordFile) {
   if (sha256Of(readFileSync(entry.name)) !== entry.sha256) {
     fail(`${entry.name} is not the .vsix recorded in ${recordFile}.`);
   }
+  checkEmbeddedManifest(entry.name, version);
   return entry;
 }
 
@@ -177,16 +322,42 @@ function tagExists(tag) {
   return resolveRef(`refs/tags/${tag}`) !== undefined;
 }
 
-/** Fails unless the tag commit is ours: on top of the tested commit, with only the release files changed as built. */
+/** Whether `commit` is `ref` or one of its ancestors. `git merge-base --is-ancestor` says no with exit 1 and no output. */
+function isAncestor(commit, ref) {
+  try {
+    git('merge-base', '--is-ancestor', commit, ref);
+    return true;
+  } catch (error) {
+    if (error instanceof CommandFailure && error.stderr === '') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Fails unless the tag commit is ours: the commit the atomic push put on main, with the tested commit as its one parent
+ * and only the release files changed as built. The push is skipped for a tag that passes, so a tag made by hand that only
+ * looks like ours (a merge, or a commit that never reached main) must stop the run here.
+ */
 function checkTagIsOurs(tag, testedSha) {
   const ref = `refs/tags/${tag}`;
   const commit = `${ref}^{commit}`;
-  const parent = resolveRef(`${commit}^`);
-  if (parent === undefined) {
+  const [, ...parents] = git('rev-list', '--parents', '-n', '1', commit).split(' ');
+  if (parents.length === 0) {
     fail(`Tag ${tag} doesn't point at a commit with a parent, so it is not on top of the tested commit ${testedSha}.`);
   }
-  if (parent !== testedSha) {
-    fail(`Tag ${tag} sits on ${parent}, not on the tested commit ${testedSha}.`);
+  if (parents.length > 1) {
+    fail(`Tag ${tag} points at a commit with ${parents.length} parents, not a release commit with the one parent ${testedSha}.`);
+  }
+  if (parents[0] !== testedSha) {
+    fail(`Tag ${tag} sits on ${parents[0]}, not on the tested commit ${testedSha}.`);
+  }
+  if (resolveRef(MAIN_REF) === undefined) {
+    fail(`Tag ${tag} can't be checked: ${MAIN_REF} is not fetched, so there is no telling whether the tag is on main.`);
+  }
+  if (!isAncestor(commit, MAIN_REF)) {
+    fail(`Tag ${tag} is not on main: its commit is not reachable from ${MAIN_REF}.`);
   }
   // -z keeps names with unusual characters exact. --no-renames lists both sides of a rename, whatever git config says.
   const changed = git('diff', '--name-only', '--no-renames', '-z', testedSha, commit).split('\0').filter(Boolean);

@@ -3,6 +3,7 @@ import { window } from 'vscode';
 import type { HistoryStore } from '../contracts';
 import { activeResource } from '../commands/targets';
 import { versionPathOfResource } from '../core/tree/resourceVersion';
+import { versionOfDocument, type ServedVersions } from '../documents/servedVersions';
 
 /**
  * The file Current File should show after an editor change: a path, no file (`path` undefined), or whatever is shown
@@ -13,7 +14,7 @@ import { versionPathOfResource } from '../core/tree/resourceVersion';
 export type ActiveFile = { readonly keep: false; readonly path: string | undefined } | { readonly keep: true };
 
 /** What the active editor stands for: its file, the source of a history document, nothing, or "keep what is shown". */
-export async function activeFile(store: HistoryStore): Promise<ActiveFile> {
+export async function activeFile(store: HistoryStore, served: ServedVersions): Promise<ActiveFile> {
   const uri = activeResource();
   if (uri === undefined) {
     // VS Code reports no active editor for a moment while it switches editors, and for editors that aren't text (a
@@ -25,6 +26,7 @@ export async function activeFile(store: HistoryStore): Promise<ActiveFile> {
     // A file outside the storage roots is itself; an output panel, a git diff side or an untitled file has no history.
     return uri.scheme === 'file' ? { keep: false, path: uri.fsPath } : { keep: true };
   }
-  const version = await store.versionAt(versionPath);
+  // A swept history document still stands for its archived version, when that holds the bytes the document showed.
+  const version = await versionOfDocument(store, served, uri.toString(), versionPath, 'command');
   return { keep: false, path: version?.sourcePath };
 }

@@ -85,6 +85,11 @@ jobs:
           VERSION: ${{ steps.bump.outputs.version }}
         run: node scripts/release-changelog.mjs "$VERSION" release-notes.md
 
+      # The docs tests check the CHANGELOG and the guides against the version, so they run on the tree that gets
+      # committed: after the bump and the CHANGELOG move. A failure stops the run before the release job, which needs build.
+      - name: Unit tests on the bumped tree
+        run: npm run test:unit
+
       - name: Build the .vsix
         run: npm run package
 

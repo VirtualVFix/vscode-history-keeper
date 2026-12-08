@@ -3,6 +3,7 @@ import { ExtensionMode, window, type ExtensionContext } from 'vscode';
 import { OUTPUT_CHANNEL } from './constants';
 import type { HistoryKeeperApi, Log } from './contracts';
 import { settleWithin, SHUTDOWN_BUDGET_MS } from './core/rules/shutdown';
+import { ServedVersions } from './documents/servedVersions';
 import { activateHooks } from './hooks';
 import { activateStorage } from './storage';
 import { activateTree } from './tree';
@@ -15,8 +16,9 @@ export function activate(context: ExtensionContext): HistoryKeeperApi {
   const log = window.createOutputChannel(OUTPUT_CHANNEL, { log: true });
   context.subscriptions.push(log);
   const storage = activateStorage(context, log);
-  const tree = activateTree(context, storage.store, log);
-  const hooks = activateHooks(context, storage.store, tree.selection, log);
+  const served = new ServedVersions();
+  const tree = activateTree(context, storage.store, log, served);
+  const hooks = activateHooks(context, storage.store, tree.selection, log, served);
   shutdown = { whenPersisted: hooks.whenPersisted, log };
   if (context.extensionMode !== ExtensionMode.Test) {
     return { store: storage.store };

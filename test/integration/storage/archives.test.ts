@@ -5,7 +5,7 @@
 // under the lock loses nothing, of its own entries or of the window's versions.
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { Uri, workspace, WorkspaceEdit } from 'vscode';
 import type { HistoryStore } from '../../../src/contracts';
@@ -25,6 +25,7 @@ import {
 } from './archiveHelpers';
 import {
   cleanupStorage,
+  delay,
   folderRoot,
   savedVersion,
   setSetting,
@@ -38,6 +39,7 @@ import {
   writeSource,
   type StorageEnv,
 } from './helpers';
+import { HELD_LINE, type HoldChildReport } from './holdChild';
 
 /** The compiled child script of the unit tests that appends to an archive from another process, under the lock. */
 const LOCK_CHILD = join(__dirname, '..', '..', 'unit', 'archive', 'lockChild.js');
@@ -46,6 +48,15 @@ const CHILD_WRITER = 7;
 const CHILD_APPENDS = 150;
 /** A long lock wait with short polls: the child and the window take turns on the lock many times. */
 const CHILD_TUNABLES = { lockWaitMs: 20000, lockPollMs: 2 };
+/** The compiled child script that holds an archive's lock until the test lets it go, then appends under it. */
+const HOLD_CHILD = join(__dirname, 'holdChild.js');
+/** The writer number the hold child stamps into its entry names. */
+const HOLD_WRITER = 8;
+const HOLD_APPENDS = 20;
+/** How long the window's save waits on the held lock before the test lets the child go. */
+const HOLD_MS = 300;
+/** How long the test waits for the hold child to say it holds the lock. */
+const HELD_WAIT_MS = 10000;
 
 /** One version as the store gives it back: where it is, what it is, and its text. */
 interface ReadBack {
@@ -325,12 +336,15 @@ describe('storage: a second process writing to the same archive', function () {
     await setSetting('storage.folder', folder);
     await env.store.applyStorageSettings(false);
     const fileAt = (index: number): string => writeSource(join(env.outside, `hk-writer-${id}-${index}.txt`), `outside ${id} ${index}\n`);
-    const saved: { readonly sourcePath: string; readonly version: Version }[] = [];
+    /** `whileChildRuns`: the save started after the child was started and before it ended. */
+    const saved: { readonly sourcePath: string; readonly version: Version; readonly whileChildRuns: boolean }[] = [];
+    let childRunning = false;
     const save = async (index: number): Promise<void> => {
       const sourcePath = fileAt(index);
+      const whileChildRuns = childRunning;
       // Times a second apart and in the past, so the versions never meet one another or the clock.
       const version = savedVersion(await env.store.saveVersion(sourcePath, { kind: 'save', time: wholeSecond(200 - index), force: true }));
-      saved.push({ sourcePath, version });
+      saved.push({ sourcePath, version, whileChildRuns });
     };
     await save(0);
     const first = saved[0];
@@ -339,13 +353,13 @@ describe('storage: a second process writing to the same archive', function () {
     assert.equal(dirname(archivePath), join(folder, EXTERNAL_FOLDER), 'setup: the archive is not directly in _external');
 
     const writer = startLockChild(archivePath, CHILD_APPENDS);
-    let running = true;
+    childRunning = true;
     const stopped = (): void => {
-      running = false;
+      childRunning = false;
     };
     void writer.done.then(stopped, stopped);
     // At least ten saves, and on while the child appends, up to a hundred.
-    for (let index = 1; index < 100 && (index <= 10 || running); index++) {
+    for (let index = 1; index < 100 && (index <= 10 || childRunning); index++) {
       await save(index);
     }
     const result = await writer.done;
@@ -364,6 +378,15 @@ describe('storage: a second process writing to the same archive', function () {
       assert.ok(names.has(name), `the archive lost the child's entry ${name}`);
       assert.equal(new TextDecoder().decode(await reader.readEntry(archivePath, name)), childEntryText(CHILD_WRITER, index), `the bytes of ${name}`);
     }
+    // HK-46: a save starved of the lock may stay plain, as documented, but not every save made while the child ran: at
+    // least one of them went into the archive the child writes to.
+    const contended = saved.filter((item) => item.whileChildRuns);
+    assert.ok(contended.length > 0, 'setup: no save started while the child was running');
+    assert.ok(
+      contended.some((item) => archivedAt(item.version.versionPath)?.archivePath === archivePath),
+      `none of the ${contended.length} saves made while the child was running is in ${archivePath}: ${JSON.stringify(contended.map((item) => item.version.versionPath))}`,
+    );
+    // Every save, plain or archived, lists with its bytes.
     for (const { sourcePath, version } of saved) {
       const listed = await env.store.listVersions(sourcePath);
       assert.deepEqual(
@@ -373,5 +396,98 @@ describe('storage: a second process writing to the same archive', function () {
       );
       assert.equal(new TextDecoder().decode(await env.store.readVersion(version)), readFileSync(sourcePath, 'utf8'), `the bytes of ${basename(sourcePath)}`);
     }
+  });
+
+  /**
+   * Starts the hold child as a plain Node process, like the lock child. `held` resolves once it says it holds the lock on
+   * `archivePath`, and fails when it ends first or says nothing within `HELD_WAIT_MS`. It keeps the lock until
+   * `releaseFile` exists, then appends `HOLD_APPENDS` entries under it.
+   */
+  function startHoldChild(
+    archivePath: string,
+    releaseFile: string,
+  ): { readonly held: Promise<void>; readonly done: Promise<{ code: number | null; stdout: string; stderr: string }> } {
+    const args = [HOLD_CHILD, String(process.pid), archivePath, releaseFile, String(HOLD_WRITER), String(HOLD_APPENDS)];
+    const child = spawn(process.execPath, args, { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    children.push(child);
+    let stdout = '';
+    let stderr = '';
+    let saidHeld: () => void = () => undefined;
+    const said = new Promise<void>((resolve) => {
+      saidHeld = resolve;
+    });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      if (stdout.split('\n').includes(HELD_LINE)) {
+        saidHeld();
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const held = Promise.race([
+      said,
+      done.then((result) => {
+        throw new Error(`the hold child ended with ${String(result.code)} before it held the lock: ${result.stderr}`);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`the hold child did not hold the lock within ${HELD_WAIT_MS} ms: ${stderr}`)), HELD_WAIT_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    return { held, done };
+  }
+
+  it("HK-46: keeps a save of the window that waited for the lock another process held in that archive, next to the other process's entries", async () => {
+    assert.ok(existsSync(HOLD_CHILD), `setup: no compiled hold child at ${HOLD_CHILD}`);
+    const folder = tempDir('archive-hold');
+    await setSetting('storage.folder', folder);
+    await env.store.applyStorageSettings(false);
+    const first = savedVersion(
+      await env.store.saveVersion(writeSource(join(env.outside, `hk-hold-${id}-0.txt`), `outside ${id} 0\n`), { kind: 'save', time: wholeSecond(20), force: true }),
+    );
+    const { archivePath } = assertArchived(first, 'setup: the first outside version');
+    const releaseFile = join(tempDir('archive-hold-release'), 'release');
+    const holder = startHoldChild(archivePath, releaseFile);
+    await holder.held;
+    const text = `contended ${id} ✓\n`;
+    const source = writeSource(join(env.outside, `hk-hold-${id}-1.txt`), text);
+
+    const started = Date.now();
+    let finished: number | undefined;
+    const saving = env.store.saveVersion(source, { kind: 'save', time: wholeSecond(10), force: true }).then((outcome) => {
+      finished = Date.now();
+      return outcome;
+    });
+    await delay(HOLD_MS);
+    const pendingAtRelease = finished === undefined;
+    writeFileSync(releaseFile, '');
+    const version = savedVersion(await saving);
+    const result = await holder.done;
+
+    assert.equal(result.code, 0, `the hold child ended with ${String(result.code)}: ${result.stderr}`);
+    const line = result.stdout.trim().split('\n').pop() ?? '';
+    assert.ok(line.startsWith('{'), `the hold child printed no report; stdout: ${result.stdout} stderr: ${result.stderr}`);
+    const report = JSON.parse(line) as HoldChildReport;
+    assert.equal(report.appended, HOLD_APPENDS);
+    assert.ok(pendingAtRelease, 'the save of the window finished while the other process held the lock, so it never waited for it');
+    assert.ok(started < report.released, `the save started at ${started}, after the other process let the lock go at ${report.released}`);
+    assert.ok(finished !== undefined && finished > report.released, `the save finished at ${String(finished)}, not after the other process let the lock go at ${report.released}`);
+    const archived = assertArchived(version, 'the save made while the other process held the lock');
+    assert.equal(archived.archivePath, archivePath, 'the save went to another archive');
+    const reader = archiveReader();
+    assert.equal(new TextDecoder().decode(await reader.readEntry(archivePath, archived.entryName)), text, "the bytes of the window's save in the archive");
+    const names = new Set(await entryNamesIn(archivePath));
+    for (let index = 0; index < HOLD_APPENDS; index++) {
+      const name = childEntryName(HOLD_WRITER, index);
+      assert.ok(names.has(name), `the archive lost the other process's entry ${name}`);
+      assert.equal(new TextDecoder().decode(await reader.readEntry(archivePath, name)), childEntryText(HOLD_WRITER, index), `the bytes of ${name}`);
+    }
+    const firstAt = assertArchived(first, 'the first outside version after the hold');
+    assert.equal(firstAt.archivePath, archivePath, 'the first outside version left the archive');
   });
 });
