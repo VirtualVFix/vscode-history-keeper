@@ -1111,6 +1111,76 @@ describe('release.yml', () => {
     });
   });
 
+  // The release job commits and tags the tree the build job made: the bumped package.json and the CHANGELOG with
+  // Unreleased moved. The unit tests run on that tree in the build job, where no write token exists.
+  describe('HK-60: build runs the unit tests on the bumped tree', () => {
+    const isUnitRun = (s: Step): boolean => /\bnpm run test:unit\b/.test(s.run);
+    const isChangelogMove = (s: Step): boolean => /release-changelog/.test(s.run);
+    const isPackaging = (s: Step): boolean => /npm run package\b|vsce package\b/.test(s.run);
+
+    it('HK-60: build has a step that runs npm run test:unit', () => {
+      const build = job(release(), 'build');
+      assert.ok(build.steps.some(isUnitRun), 'the build job runs no npm run test:unit');
+    });
+
+    it('HK-60: build runs npm run test:unit in a later step than the one that moves Unreleased in CHANGELOG.md', () => {
+      const build = job(release(), 'build');
+      const move = firstIndex(build.steps, isChangelogMove);
+      const unit = firstIndex(build.steps, isUnitRun);
+      assert.ok(move >= 0, 'the build job has no release-changelog step');
+      assert.ok(unit >= 0, 'the build job runs no npm run test:unit');
+      assert.ok(unit > move, `npm run test:unit (step ${unit}) does not run after release-changelog (step ${move})`);
+    });
+
+    it('HK-60: build runs npm run test:unit in a later step than npm version', () => {
+      const build = job(release(), 'build');
+      const bump = firstIndex(build.steps, (s) => /\bnpm version\b/.test(s.run));
+      const unit = firstIndex(build.steps, isUnitRun);
+      assert.ok(bump >= 0, 'the build job has no npm version step');
+      assert.ok(unit >= 0, 'the build job runs no npm run test:unit');
+      assert.ok(unit > bump, `npm run test:unit (step ${unit}) does not run after npm version (step ${bump})`);
+    });
+
+    it('HK-60: build runs npm run test:unit in an earlier step than packaging', () => {
+      const build = job(release(), 'build');
+      const unit = firstIndex(build.steps, isUnitRun);
+      const pack = firstIndex(build.steps, isPackaging);
+      assert.ok(unit >= 0, 'the build job runs no npm run test:unit');
+      assert.ok(pack >= 0, 'the build job has no packaging step');
+      assert.ok(unit < pack, `npm run test:unit (step ${unit}) does not run before packaging (step ${pack})`);
+    });
+
+    it('HK-60: build runs npm run test:unit before it uploads release-vsix and release-files', () => {
+      const build = job(release(), 'build');
+      const unit = firstIndex(build.steps, isUnitRun);
+      assert.ok(unit >= 0, 'the build job runs no npm run test:unit');
+      for (const name of ['release-vsix', 'release-files']) {
+        const upload = firstIndex(build.steps, (s) => isUpload(s) && s.with.get('name') === name);
+        assert.ok(upload >= 0, `the build job uploads no ${name}`);
+        assert.ok(unit < upload, `npm run test:unit (step ${unit}) does not run before the ${name} upload (step ${upload})`);
+      }
+    });
+
+    it('HK-60: the build step that runs npm run test:unit has no if: and no continue-on-error, so a failure stops every run', () => {
+      const unit = job(release(), 'build').steps.find(isUnitRun);
+      assert.ok(unit, 'the build job runs no npm run test:unit');
+      assert.equal(unit.fields.get('if'), undefined, `the unit-test step has if: ${scalar(unit.fields.get('if'))}`);
+      assert.equal(unit.fields.get('continue-on-error'), undefined, 'the unit-test step sets continue-on-error');
+    });
+
+    it('HK-60: only the build job runs npm run test:unit in release.yml; release and publish do not', () => {
+      const workflow = release();
+      for (const name of ['release', 'publish']) {
+        const steps = job(workflow, name).steps.filter(isUnitRun);
+        assert.deepEqual(
+          steps.map((s) => s.index),
+          [],
+          `the ${name} job runs npm run test:unit`,
+        );
+      }
+    });
+  });
+
   describe('HK-23: the release job commits what build produced', () => {
     it('HK-23: release checks out, downloads, commits, tags, pushes and creates the GitHub Release in that order', () => {
       assertOrder(job(release(), 'release'), [

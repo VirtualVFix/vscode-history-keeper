@@ -3,6 +3,7 @@
 import * as assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
+import { SHIPPED_FILES } from './shippedFiles';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 
@@ -476,6 +477,32 @@ describe('release guide (docs/release-history-keeper.md)', () => {
           /\b(second|another|extra|more than one|two)\b[^.]*\.vsix\b|\.vsix\b[^.]*\b(second|another|extra|more than one)\b/i.test(s) && /\b(stop\w*|fail\w*|refus\w*)\b/i.test(s),
       );
       assert.ok(found.length > 0, 'no sentence says a second .vsix stops the run');
+    });
+  });
+
+  describe('HK-59: the package inventory', () => {
+    /**
+     * The file names in backticks in the sentence that lists what `npx vsce ls` prints: the first sentence, from the
+     * one naming `npx vsce ls` onward in its paragraph, that says it lists something. Undefined when there is none.
+     */
+    function vsceLsInventory(): string[] | undefined {
+      const block = proseBlocks(releaseDoc()).find((candidate) => candidate.includes('`npx vsce ls`'));
+      if (block === undefined) {
+        return undefined;
+      }
+      const all = sentences(block);
+      const from = all.findIndex((s) => s.includes('`npx vsce ls`'));
+      const listing = all.slice(from).find((s) => /\blists?\b/i.test(s));
+      if (listing === undefined) {
+        return undefined;
+      }
+      return [...listing.matchAll(/`([^`]+)`/g)].map((match) => match[1] ?? '').filter((name) => name !== 'npx vsce ls');
+    }
+
+    it('HK-59: the files the guide says `npx vsce ls` lists are exactly the files the .vsix ships', () => {
+      const listed = vsceLsInventory();
+      assert.ok(listed, 'the guide has no sentence that lists what `npx vsce ls` prints');
+      assert.deepEqual([...new Set(listed)].sort(), [...SHIPPED_FILES].sort());
     });
   });
 
