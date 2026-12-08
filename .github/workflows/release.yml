@@ -1,7 +1,6 @@
 # Cuts a release by hand: Actions > Release > Run workflow.
 # ci tests the commit this run started from. build bumps the version on that same commit, turns the
-# "## Unreleased" CHANGELOG section into the new version, runs the unit tests on that bumped tree and packages
-# the .vsix, with read access only.
+# "## Unreleased" CHANGELOG section into the new version and packages the .vsix, with read access only.
 # release commits the three changed files on top of the tested commit, tags it, pushes both in one
 # atomic push and attaches the .vsix to a GitHub Release. publish can then send the same .vsix to the
 # VS Code Marketplace through Trusted Publishing. build records the .vsix name and SHA-256 in
@@ -86,11 +85,9 @@ jobs:
           VERSION: ${{ steps.bump.outputs.version }}
         run: node scripts/release-changelog.mjs "$VERSION" release-notes.md
 
-      # Here and not in the release job: that job runs no npm next to the write token and commits exactly these
-      # bumped files, so the tree tested here is the one that gets tagged. A test that only fits the old tree
-      # (a docs test that still expects the old version or an empty Unreleased) fails the run before anything is
-      # committed or tagged.
-      - name: Run the unit tests on the bumped tree
+      # The docs tests check the CHANGELOG and the guides against the version, so they run on the tree that gets
+      # committed: after the bump and the CHANGELOG move. A failure stops the run before the release job, which needs build.
+      - name: Unit tests on the bumped tree
         run: npm run test:unit
 
       - name: Build the .vsix
