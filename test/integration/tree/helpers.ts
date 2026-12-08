@@ -2,8 +2,8 @@
 // `cleanupTree` after it: storage as `setUpStorage` leaves it, no editor open, the Current File filter, the real clock,
 // the real Specific File prompt and B's real selection.
 import * as assert from 'node:assert/strict';
-import { basename, join } from 'node:path';
-import { commands, MarkdownString, Uri, window, workspace, type TreeItem } from 'vscode';
+import { basename, dirname, join } from 'node:path';
+import { commands, MarkdownString, RelativePattern, Uri, window, workspace, type TreeItem } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
 import type { HistoryChange, SaveRequest } from '../../../src/contracts';
 import type { TreeNode } from '../../../src/core/tree/nodes';
@@ -275,6 +275,25 @@ export function fixNow(tree: TreeTestHooks, time: number): Promise<void> {
 /** A new file `src/hk-tree-<prefix>-<random>.ts` in the project at `root`, removed with its history after the test. */
 export function freshSource(root: string, prefix: string): string {
   return writeSource(join(root, 'src', `hk-tree-${prefix}-${unique()}.ts`), `// ${prefix}\n`);
+}
+
+/**
+ * `freshSource`, returned only once VS Code's file watcher reported the file's creation. For tests that delete the file
+ * soon after: a create and a delete that reach the watcher in one batch cancel out, so the History view would never hear
+ * of the delete. A file that existed for a while, as in real use, can't meet that.
+ */
+export async function freshSourceSeen(root: string, prefix: string): Promise<string> {
+  const path = join(root, 'src', `hk-tree-${prefix}-${unique()}.ts`);
+  const watcher = workspace.createFileSystemWatcher(new RelativePattern(Uri.file(dirname(path)), basename(path)), false, true, true);
+  try {
+    const seen = new Promise<void>((resolve) => watcher.onDidCreate(() => resolve()));
+    writeSource(path, `// ${prefix}\n`);
+    const timedOut = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5000));
+    assert.notEqual(await Promise.race([seen, timedOut]), 'timeout', `timed out after 5000 ms waiting for the watcher to report ${path}`);
+    return path;
+  } finally {
+    watcher.dispose();
+  }
 }
 
 /** Saves a forced version of `sourcePath` made at `time`, removed after the test. */

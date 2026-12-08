@@ -197,20 +197,31 @@ const WATCHER_EVENT_MS = 300;
  * `idle`, since that wait can't be done otherwise.
  *
  * `idle()` only knows the work that has started. The file watcher reports a change some time after it happened, and the
- * sweep check it arms is new work. So the helper first gives pending events time to arrive, then waits for `idle()`, then
- * waits once more and asks `idle()` again, for events that the first round of work itself caused (its claims and writes).
+ * sweep check it arms is new work. So the helper first gives pending events time to arrive, then waits for `idle()`. When
+ * that round found work, it waits once more and asks `idle()` again, for events that the work itself caused (its claims
+ * and writes). A first round that found the store idle already caused no events, so the second is skipped.
  */
 export async function untilStoreIdle(api: HistoryKeeperApi): Promise<void> {
+  const eventsArrive = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, WATCHER_EVENT_MS));
+  await eventsArrive();
+  if (await storeIdleOnce(api)) {
+    await eventsArrive();
+    await storeIdleOnce(api);
+  }
+}
+
+/**
+ * One call of the storage test hook `idle()`, with no wait for watcher events: it starts the armed sweep checks, waits
+ * for the store's work, and says whether it found any (true) or the store was idle already (false). Fails when the
+ * storage section gives the tests no `idle`.
+ */
+export async function storeIdleOnce(api: HistoryKeeperApi): Promise<boolean> {
   const storage = api.test?.storage as { readonly idle?: unknown } | undefined;
   const idle = storage?.idle;
   assert.ok(
     typeof idle === 'function',
     "api.test.storage.idle is missing: the tests can't wait for the store's migration and sweep to finish before they put alpha's .history back",
   );
-  const waitForIdle = (): Promise<unknown> => (idle as () => Promise<unknown>).call(storage);
-  const eventsArrive = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, WATCHER_EVENT_MS));
-  await eventsArrive();
-  await waitForIdle();
-  await eventsArrive();
-  await waitForIdle();
+  // Anything but true counts as idle: only a hook that says it found work earns the second round.
+  return (await (idle as () => Promise<unknown>).call(storage)) === true;
 }

@@ -3,14 +3,14 @@
 // and leaves no setting, file or version behind for the next test or the next test file.
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { ConfigurationTarget, extensions, workspace, type Disposable } from 'vscode';
 import { CONFIG_SECTION, EXTENSION_ID } from '../../../src/constants';
 import type { HistoryChange, HistoryKeeperApi, HistoryStore, SaveOutcome } from '../../../src/contracts';
 import { PROJECT_HISTORY_FOLDER, type ProjectInfo, type Version } from '../../../src/model';
-import { archivedAt, untilStoreIdle } from './archiveHelpers';
+import { archivedAt, storeIdleOnce, untilStoreIdle } from './archiveHelpers';
 
 /** What a storage test works with. */
 export interface StorageEnv {
@@ -53,8 +53,12 @@ export async function storageEnv(): Promise<StorageEnv> {
  */
 export async function setUpStorage(): Promise<StorageEnv> {
   const env = await storageEnv();
-  // The migration at activation, or one an earlier test file started, must not take the fresh copy into an archive.
-  await untilStoreIdle(env.api);
+  // The migration at activation, or one an earlier test file started, must not take the fresh copy into an archive. The
+  // cleanup of the test before already waited for the store, and its restore by difference wrote only what a test
+  // changed, so one look usually finds nothing to wait for. Only work found then earns the full wait for late events.
+  if (await storeIdleOnce(env.api)) {
+    await untilStoreIdle(env.api);
+  }
   restoreAlphaHistory(env.alpha.root);
   await setSetting('enabled', 'never');
   await setSetting('captureExternalChanges', 'off');
@@ -312,11 +316,45 @@ export async function waitForChange(changes: readonly HistoryChange[], sourcePat
   await waitFor(() => changes.some((change) => covers(change, sourcePath)), timeoutMs, `onDidChange for ${sourcePath}`);
 }
 
-/** Replaces alpha's `.history` with the tracked fixture's, as every test file expects to find it. */
+/**
+ * Brings alpha's `.history` back to the tracked fixture's, as every test file expects to find it. Only what differs is
+ * touched: files and folders the fixture lacks are removed, missing files and files with other bytes are written, equal
+ * files are left alone. A fresh copy of every file made a burst of watcher events per test, and each armed a sweep check.
+ */
 export function restoreAlphaHistory(alphaRoot: string): void {
-  const history = join(alphaRoot, PROJECT_HISTORY_FOLDER);
-  rmSync(history, { recursive: true, force: true });
-  cpSync(TRACKED_ALPHA_HISTORY, history, { recursive: true });
+  mirrorTree(TRACKED_ALPHA_HISTORY, join(alphaRoot, PROJECT_HISTORY_FOLDER));
+}
+
+/** Makes the folder `target` hold what the folder `source` holds, names and bytes, writing only what differs. */
+function mirrorTree(source: string, target: string): void {
+  const targetStat = lstatSync(target, { throwIfNoEntry: false });
+  if (targetStat !== undefined && !targetStat.isDirectory()) {
+    rmSync(target, { recursive: true, force: true });
+  }
+  if (targetStat === undefined || !targetStat.isDirectory()) {
+    mkdirSync(target);
+  }
+  const wanted = new Map(readdirSync(source, { withFileTypes: true }).map((entry) => [entry.name, entry]));
+  // A link or an entry of the other kind goes too, so the loop below writes through no link and meets no folder at a file name.
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
+    const want = wanted.get(entry.name);
+    const sameKind = want !== undefined && (want.isDirectory() ? entry.isDirectory() : entry.isFile());
+    if (!sameKind) {
+      rmSync(join(target, entry.name), { recursive: true, force: true });
+    }
+  }
+  for (const entry of wanted.values()) {
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (entry.isDirectory()) {
+      mirrorTree(from, to);
+      continue;
+    }
+    const bytes = readFileSync(from);
+    if (!existsSync(to) || !readFileSync(to).equals(bytes)) {
+      writeFileSync(to, bytes);
+    }
+  }
 }
 
 /**

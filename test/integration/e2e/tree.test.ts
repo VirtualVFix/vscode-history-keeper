@@ -80,10 +80,15 @@ describe('e2e: the History view', function () {
 
   afterEach(async () => {
     try {
-      await cleanupE2e(env, cleanup);
-    } finally {
-      env = undefined;
+      // The Explorer comes back first, while the test's files still exist: shown after the cleanup deleted a file it was
+      // still revealing, VS Code 1.81's Explorer throws "Data tree node not found".
       await commands.executeCommand('workbench.view.explorer');
+    } finally {
+      try {
+        await cleanupE2e(env, cleanup);
+      } finally {
+        env = undefined;
+      }
     }
   });
 

@@ -28,6 +28,7 @@ import {
   cleanupTree,
   fileRows,
   freshSource,
+  freshSourceSeen,
   rowIds,
   runFilter,
   saveAt,
@@ -130,7 +131,7 @@ describe('tree: refresh', function () {
 
     it('marks a file deleted in VS Code as deleted under All', async () => {
       const { tree } = env;
-      const source = freshSource(env.alpha.root, 'deleted');
+      const source = await freshSourceSeen(env.alpha.root, 'deleted');
       await saveAt(env, source, wholeSecond(60));
       await runFilter(tree, COMMANDS.filterAll);
       await waitForRows(tree, (rows) => fileRows(rows).some((row) => row.node.sourcePath === source && !row.node.deleted), 'the file row');
@@ -144,7 +145,7 @@ describe('tree: refresh', function () {
 
     it('marks a file deleted with node fs, outside VS Code, as deleted under All', async () => {
       const { tree } = env;
-      const source = freshSource(env.alpha.root, 'deleted-fs');
+      const source = await freshSourceSeen(env.alpha.root, 'deleted-fs');
       await saveAt(env, source, wholeSecond(60));
       await runFilter(tree, COMMANDS.filterAll);
       await waitForRows(tree, (rows) => fileRows(rows).some((row) => row.node.sourcePath === source && !row.node.deleted), 'the file row');
