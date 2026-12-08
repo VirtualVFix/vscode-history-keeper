@@ -109,6 +109,29 @@ export class BoundaryFileSystem implements HistoryFileSystem {
     return this.deps.fs.realPath(path);
   }
 
+  async syncFile(path: string): Promise<void> {
+    await this.assertInside(path, true, 'write');
+    return this.deps.fs.syncFile(path);
+  }
+
+  async syncFolder(path: string): Promise<void> {
+    await this.assertInside(path, true, 'write');
+    return this.deps.fs.syncFolder(path);
+  }
+
+  async linkNew(existing: string, newPath: string): Promise<void> {
+    // Neither end is followed at its last name, so only the folders around them count, as for a rename.
+    await this.assertInside(existing, false, 'move');
+    await this.assertInside(newPath, false, 'move');
+    return this.deps.fs.linkNew(existing, newPath);
+  }
+
+  async createNew(path: string, data: Uint8Array): Promise<void> {
+    // A link at the name makes the create fail, so only the folders above it count.
+    await this.assertInside(path, false, 'write');
+    return this.deps.fs.createNew(path, data);
+  }
+
   /** Throws the refusal's text when `path` leaves its root. */
   private async assertInside(path: string, followLeaf: boolean, action: Action): Promise<void> {
     const refusal = await this.refusal(path, followLeaf, action);

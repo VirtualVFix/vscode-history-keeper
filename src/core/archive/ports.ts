@@ -10,6 +10,11 @@ export interface FileStamp {
   readonly size: number;
   /** Milliseconds since the epoch. */
   readonly mtimeMs: number;
+  /**
+   * How many names the file has (`nlink`). More than one means another name shares these bytes, so an in-place change
+   * through this name would change the other one too.
+   */
+  readonly links: number;
 }
 
 /** One open file. The archive layer opens one by path for each lock hold and never reuses it across holds. */

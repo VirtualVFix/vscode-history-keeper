@@ -48,7 +48,7 @@ export interface ArchiveWriter {
 const CACHE_LIMIT = 16;
 
 /** The stamp of a hold that has no file open yet, or whose file it deleted. */
-const NO_STAMP: FileStamp = { dev: 0n, ino: 0n, size: 0, mtimeMs: 0 };
+const NO_STAMP: FileStamp = { dev: 0n, ino: 0n, size: 0, mtimeMs: 0, links: 0 };
 
 /** Does nothing: the handler for a rejection that doesn't matter. */
 export function noop(): void {

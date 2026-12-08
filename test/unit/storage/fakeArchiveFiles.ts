@@ -214,11 +214,11 @@ export class FakeArchiveFiles implements ArchiveFiles {
     }
     const key = `${kind}:${this.fs.identityOf(filePath)}`;
     if (this.zeroFolderInodes) {
-      return { dev: 1n, ino: 0n, size: 0, mtimeMs: this.clock.time };
+      return { dev: 1n, ino: 0n, size: 0, mtimeMs: this.clock.time, links: 1 };
     }
     const ino = this.otherInodes.get(key) ?? this.newIno();
     this.otherInodes.set(key, ino);
-    return { dev: 1n, ino, size: 0, mtimeMs: this.clock.time };
+    return { dev: 1n, ino, size: 0, mtimeMs: this.clock.time, links: 1 };
   }
 
   async readSmall(filePath: string, max: number): Promise<Uint8Array | undefined> {
@@ -319,8 +319,10 @@ export class FakeArchiveFiles implements ArchiveFiles {
     return this.lastMtime;
   }
 
+  /** `links` counts the live names that share the inode's number (a `link` made them), at least the inode's own while it is live. */
   private stampOf(inode: Inode): FileStamp {
-    return { dev: 1n, ino: inode.ino, size: inode.data.length, mtimeMs: inode.mtimeMs };
+    const live = [...this.inodes.values()].filter((other) => other.ino === inode.ino && other.at !== undefined).length;
+    return { dev: 1n, ino: inode.ino, size: inode.data.length, mtimeMs: inode.mtimeMs, links: live };
   }
 
   /**

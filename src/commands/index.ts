@@ -41,6 +41,8 @@ export interface CommandDeps {
   locale(): string | undefined;
   /** Unpack Archives turns archives off itself, and tells the `off` question so it doesn't ask about that change. */
   readonly archiveOff: ArchiveOffNotice;
+  /** A version of `path` was kept: an outside file joins the recent list of watched outside files, as after a save. */
+  noteOutsideVersion(path: string): void;
 }
 
 /** Runs `spec` so it never throws: a failure is logged and shown as "Couldn't <action>: <reason>". */

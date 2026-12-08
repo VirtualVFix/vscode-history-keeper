@@ -289,7 +289,9 @@ export class MemoryArchiveFiles implements ArchiveFiles {
   }
 
   private stampOf(inode: Inode): FileStamp {
-    return { dev: 1n, ino: inode.ino, size: inode.data.length, mtimeMs: inode.mtimeMs };
+    // The names that lead to this inode now; a handle on an unlinked inode reports none, as fstat does.
+    const links = [...this.names.values()].filter((other) => other === inode).length;
+    return { dev: 1n, ino: inode.ino, size: inode.data.length, mtimeMs: inode.mtimeMs, links };
   }
 
   private refuseLink(inode: Inode, op: MemoryOp, path: string): void {

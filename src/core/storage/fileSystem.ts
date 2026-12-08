@@ -62,4 +62,28 @@ export interface HistoryFileSystem {
    * (see `realPath.ts`) when a part exists but can't be resolved: a link loop, a dangling link, a denied lookup.
    */
   realPath(path: string): Promise<string>;
+  /**
+   * Flushes a file's data to the disk (`fsync`), so a crash after it returns keeps the bytes. Says nothing about the
+   * file's name: `syncFolder` of its folder makes the name durable. Rejects when nothing is at the path.
+   */
+  syncFile(path: string): Promise<void>;
+  /**
+   * Flushes a folder's entries to the disk, so a name created, renamed or removed in it survives a crash. Does nothing
+   * where the platform can't (Windows) and on a file system that refuses to flush a folder (EPERM, EISDIR, EINVAL,
+   * EBADF). Any other failure rejects: the caller must then treat the names in the folder as not yet durable.
+   */
+  syncFolder(path: string): Promise<void>;
+  /**
+   * Gives the file `existing` a second name, `newPath`, as a hard link: never replaces anything and never goes into a
+   * folder or through a link at `newPath`. Rejects with an EEXIST error when anything is at `newPath` (a file, a folder,
+   * a link), with the platform's error where hard links aren't supported (EPERM, ENOTSUP, ENOSYS, EXDEV), and creates
+   * no parent folder. The one exclusive publication primitive of the port: what is placed is bound to that exact name.
+   */
+  linkNew(existing: string, newPath: string): Promise<void>;
+  /**
+   * Creates a new file at `path` with `data` (O_CREAT, O_EXCL, O_NOFOLLOW): rejects with an EEXIST error when anything is
+   * at `path`, a link included, and creates no parent folder. For where `linkNew` isn't supported: the name is bound
+   * exclusively, but a crash during the write can leave it with part of `data`.
+   */
+  createNew(path: string, data: Uint8Array): Promise<void>;
 }

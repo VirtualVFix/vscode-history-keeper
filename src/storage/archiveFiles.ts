@@ -43,7 +43,7 @@ async function wrapped<T>(path: string, action: string, run: () => Promise<T>): 
 
 /** The stamp of stats taken with `{ bigint: true }`: microsecond mtime keeps two writes in one millisecond apart. */
 function stampOf(stats: BigIntStats): FileStamp {
-  return { dev: stats.dev, ino: stats.ino, size: Number(stats.size), mtimeMs: Number(stats.mtimeNs / 1000n) / 1000 };
+  return { dev: stats.dev, ino: stats.ino, size: Number(stats.size), mtimeMs: Number(stats.mtimeNs / 1000n) / 1000, links: Number(stats.nlink) };
 }
 
 function linkError(path: string): NodeJS.ErrnoException {

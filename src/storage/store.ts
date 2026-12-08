@@ -2,7 +2,7 @@
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
-import type { HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
+import type { ContentIdentity, HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
@@ -197,8 +197,8 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.sweep();
   }
 
-  versionMovedFrom(versionPath: string): Promise<Version | undefined> {
-    return this.core.versionMovedFrom(versionPath);
+  versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined> {
+    return this.core.versionMovedFrom(versionPath, expected);
   }
 
   /** Resolves when no migration, intake, sweep or unpack is running or waiting. For the integration tests, through the test hooks only. */

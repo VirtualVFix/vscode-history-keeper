@@ -1,6 +1,6 @@
 // `HistoryFileSystem` over `workspace.fs`, so reading and writing work on local and remote file systems alike. Only
 // `realPath` needs a local path: `workspace.fs` can't resolve links.
-import { promises as nodeFs } from 'node:fs';
+import { constants, promises as nodeFs } from 'node:fs';
 import * as nodePath from 'node:path';
 import { FileSystemError, FileType, Uri, workspace, type FileStat } from 'vscode';
 import type { EntryStat, HistoryFileSystem } from '../core/storage/fileSystem';
@@ -9,6 +9,12 @@ import { resolveRealPath } from '../core/storage/realPath';
 
 /** Error codes that mean "there is nothing at this path". */
 const MISSING_CODES = new Set(['FileNotFound', 'FileNotADirectory', 'ENOENT', 'ENOTDIR']);
+
+/** Creates a file only where nothing is, a link at the name included. Windows has no O_NOFOLLOW, and O_EXCL never follows a link there either. */
+const CREATE_NEW = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
+
+/** Error codes of a file system that can't flush a folder: the names are as durable as it makes them. */
+const FOLDER_SYNC_UNSUPPORTED = new Set(['EPERM', 'EISDIR', 'EINVAL', 'EBADF']);
 
 /** Whether an error from `workspace.fs` means the path doesn't exist. */
 function isMissing(error: unknown): boolean {
@@ -118,6 +124,45 @@ export function createVscodeFileSystem(): HistoryFileSystem {
     },
     async createDirectory(path) {
       await fs.createDirectory(Uri.file(path));
+    },
+    // `workspace.fs` has neither fsync nor hard links. Storage paths are local (see `realPath`), so these use `node:fs`.
+    async syncFile(path) {
+      const file = await nodeFs.open(path, 'r');
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    },
+    async syncFolder(path) {
+      if (process.platform === 'win32') {
+        return;
+      }
+      try {
+        const folder = await nodeFs.open(path, 'r');
+        try {
+          await folder.sync();
+        } finally {
+          await folder.close();
+        }
+      } catch (error) {
+        // Some file systems can't flush a folder; that is not a failure of the names in it.
+        if (!FOLDER_SYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '')) {
+          throw error;
+        }
+      }
+    },
+    linkNew(existing, newPath) {
+      // link(2) never replaces `newPath` and never follows or enters what is there: anything at the name is EEXIST.
+      return nodeFs.link(existing, newPath);
+    },
+    async createNew(path, data) {
+      const file = await nodeFs.open(path, CREATE_NEW, 0o644);
+      try {
+        await file.writeFile(data);
+      } finally {
+        await file.close();
+      }
     },
     realPath(path) {
       // Storage folders are local paths, and `workspace.fs` has no way to resolve links.

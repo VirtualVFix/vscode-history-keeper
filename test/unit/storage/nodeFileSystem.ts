@@ -120,6 +120,44 @@ export class NodeFileSystem implements HistoryFileSystem {
     await fsp.mkdir(folderPath, { recursive: true });
   }
 
+  async syncFile(filePath: string): Promise<void> {
+    const file = await fsp.open(filePath, 'r');
+    try {
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+  }
+
+  async syncFolder(folderPath: string): Promise<void> {
+    if (process.platform === 'win32') {
+      return;
+    }
+    try {
+      const folder = await fsp.open(folderPath, 'r');
+      try {
+        await folder.sync();
+      } finally {
+        await folder.close();
+      }
+    } catch (error) {
+      // As the VS Code adapter: a file system that can't flush a folder is not a failure.
+      const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
+      if (!['EPERM', 'EISDIR', 'EINVAL', 'EBADF'].includes(code)) {
+        throw error;
+      }
+    }
+  }
+
+  async linkNew(existing: string, newPath: string): Promise<void> {
+    await fsp.link(existing, newPath);
+  }
+
+  async createNew(filePath: string, data: Uint8Array): Promise<void> {
+    // 'wx' is O_CREAT | O_EXCL: a link at the name counts as taken and is never followed.
+    await fsp.writeFile(filePath, data, { flag: 'wx' });
+  }
+
   async realPath(target: string): Promise<string> {
     return resolveRealPath(
       target,

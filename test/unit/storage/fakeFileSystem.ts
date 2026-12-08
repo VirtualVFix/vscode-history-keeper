@@ -17,9 +17,13 @@ export type FsOperation =
   | 'deleteEmptyFolder'
   | 'readDirectory'
   | 'createDirectory'
-  | 'realPath';
+  | 'realPath'
+  | 'syncFile'
+  | 'syncFolder'
+  | 'linkNew'
+  | 'createNew';
 
-/** One call to the fake, in order. `to` is set for `rename`. */
+/** One call to the fake, in order. `to` is set for `rename` and `linkNew`. */
 export interface FsCall {
   readonly op: FsOperation;
   readonly path: string;
@@ -27,7 +31,7 @@ export interface FsCall {
 }
 
 /** Operations that change the disk. */
-export const WRITE_OPERATIONS: readonly FsOperation[] = ['writeFile', 'rename', 'delete', 'deleteFile', 'deleteEmptyFolder', 'createDirectory'];
+export const WRITE_OPERATIONS: readonly FsOperation[] = ['writeFile', 'rename', 'delete', 'deleteFile', 'deleteEmptyFolder', 'createDirectory', 'linkNew', 'createNew'];
 
 interface FakeFile {
   readonly data: Uint8Array;
@@ -503,6 +507,67 @@ export class FakeFileSystem implements HistoryFileSystem {
       throw new Error(`ENOENT: can't resolve ${somePath}`);
     }
     return this.real(somePath, false);
+  }
+
+  /** Logged; the fake disk is always durable, so it only checks that a file or a link to one is there. `failNext` makes it fail. */
+  async syncFile(filePath: string): Promise<void> {
+    this.log({ op: 'syncFile', path: filePath });
+    if (!this.files.has(this.key(filePath))) {
+      throw Object.assign(new Error(`ENOENT: no such file: ${filePath}`), { code: 'ENOENT' });
+    }
+  }
+
+  /** Logged; does nothing else, as on a disk that keeps every name. `failNext` makes it fail. */
+  async syncFolder(folderPath: string): Promise<void> {
+    this.log({ op: 'syncFolder', path: folderPath });
+  }
+
+  /**
+   * A hard link as link(2) makes one: EEXIST when anything is at `newPath` (a file, a folder, a link, checked after any
+   * `onNext` change), ENOENT when no file is at `existing` or the parent of `newPath` is missing, EXDEV across volumes.
+   * The new name gets a copy of the bytes: the fake has no shared inodes, so a later write through one name doesn't show
+   * through the other.
+   */
+  async linkNew(existingPath: string, newPath: string): Promise<void> {
+    this.log({ op: 'linkNew', path: existingPath, to: newPath });
+    const to = this.resolveLink(newPath);
+    if (this.entryAt(to) !== undefined) {
+      throw Object.assign(new Error(`EEXIST: something is already at ${newPath}`), { code: 'EEXIST' });
+    }
+    const file = this.files.get(this.key(existingPath));
+    if (file === undefined || this.folders.has(this.key(existingPath))) {
+      throw Object.assign(new Error(`ENOENT: no such file: ${existingPath}`), { code: 'ENOENT' });
+    }
+    if (!this.isFolder(path.posix.dirname(to))) {
+      throw Object.assign(new Error(`ENOENT: no such folder: ${path.posix.dirname(newPath)}`), { code: 'ENOENT' });
+    }
+    if (this.crossesVolumes(this.resolveLink(existingPath), to)) {
+      throw Object.assign(new Error(`EXDEV: cross-device link not permitted: ${existingPath} -> ${newPath}`), { code: 'EXDEV' });
+    }
+    this.files.set(this.fold(to), { data: new Uint8Array(file.data), mtime: file.mtime, name: to });
+  }
+
+  /**
+   * An exclusive create: EEXIST when anything is at `filePath` (a link included, checked after any `onNext` change),
+   * ENOENT when its parent folder is missing. `failWritePartWay` applies, as to `writeFile`.
+   */
+  async createNew(filePath: string, data: Uint8Array): Promise<void> {
+    this.log({ op: 'createNew', path: filePath });
+    const at = this.resolveLink(filePath);
+    if (this.entryAt(at) !== undefined) {
+      throw Object.assign(new Error(`EEXIST: something is already at ${filePath}`), { code: 'EEXIST' });
+    }
+    if (!this.isFolder(path.posix.dirname(at))) {
+      throw Object.assign(new Error(`ENOENT: no such folder: ${path.posix.dirname(filePath)}`), { code: 'ENOENT' });
+    }
+    const partialIndex = this.partialWrites.findIndex((entry) => entry.match(filePath, data));
+    const [partial] = partialIndex >= 0 ? this.partialWrites.splice(partialIndex, 1) : [];
+    partial?.before?.();
+    const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
+    this.files.set(this.fold(at), { data: written, mtime: this.tick(), name: at });
+    if (partial !== undefined) {
+      throw new Error(`EIO: injected write failure part way: ${filePath}`);
+    }
   }
 
   // Internals.

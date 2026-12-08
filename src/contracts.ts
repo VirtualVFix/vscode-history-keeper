@@ -43,9 +43,11 @@ export interface SaveRequest {
    */
   readonly versionDir?: string;
   /**
-   * Whether the file got history when the user was asked, by `enabled`, `exclude` and the storage roots. When the file's
-   * eligibility is another one at write time (a setting changed while the save waited), nothing is kept and the reason
-   * is `eligibilityChanged`. Checked with `versionDir`, before the source is read.
+   * Whether the file got history when the user was asked, or when an automatic request (an original, a save, a disk
+   * capture) was allowed, by `enabled`, `exclude` and the storage roots. When the file's eligibility is another one at
+   * write time (a setting changed while the save waited in a queue), nothing is kept and the reason is
+   * `eligibilityChanged`. Checked with `versionDir`, before the source is read, before a request is held for its merge
+   * window, and again when a held request is written. Checkpoints pass none.
    */
   readonly eligibility?: HistoryEligibility;
 }
@@ -84,6 +86,14 @@ export type SaveOutcome =
       readonly purged: number;
     }
   | { readonly saved: false; readonly reason: SkipReason };
+
+/** What tells one version's bytes from another's: their size and CRC-32. */
+export interface ContentIdentity {
+  /** Bytes. */
+  readonly size: number;
+  /** CRC-32 of the bytes, unsigned. */
+  readonly crc32: number;
+}
 
 /** What a storage move or a relocate left at its old place. */
 export interface MoveReport {
@@ -202,9 +212,11 @@ export interface HistoryStore extends Disposable {
   sweep(): Promise<void>;
   /**
    * The archived version that a plain version file at `versionPath` became when the sweep or migration moved it into its
-   * month's archive: the entry of that name in that month's archives of the same storage root. Undefined when there is none.
+   * month's archive: the entry of that name in that month's archives of the same storage root. With `expected`, only an
+   * entry with that size and CRC-32 counts, in whichever part of the month holds it, so a different revision of the same
+   * name is never taken for the moved one. Undefined when there is none.
    */
-  versionMovedFrom(versionPath: string): Promise<Version | undefined>;
+  versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined>;
   /**
    * Turns every archive in the storage roots of this window that may be written back into plain version files, never
    * replacing a file that is there: such a version stays in its archive and is reported in `left`. Each archive is then

@@ -10,7 +10,7 @@ export interface RecordedCall {
 }
 
 /** The port methods that change the disk. */
-export const MUTATING_METHODS: ReadonlySet<string> = new Set(['writeFile', 'rename', 'createDirectory', 'deleteFile', 'deleteEmptyFolder']);
+export const MUTATING_METHODS: ReadonlySet<string> = new Set(['writeFile', 'rename', 'createDirectory', 'deleteFile', 'deleteEmptyFolder', 'linkNew', 'createNew']);
 
 /** A port over `inner` and the calls made on it, in order. */
 export interface RecordingFileSystem {

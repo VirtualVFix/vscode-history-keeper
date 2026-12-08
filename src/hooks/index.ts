@@ -145,6 +145,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
       persist: trackPersistence,
       locale: () => resolveLocale(readSettings().dateLocale, env.language),
       archiveOff,
+      noteOutsideVersion: (path) => diskCapture.noteOutsideVersion(path),
     }),
   );
 

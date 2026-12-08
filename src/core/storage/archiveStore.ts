@@ -2,7 +2,7 @@
 // leaves them. It wraps the layer's port in the boundary guard, finds the rules of each volume once, and keeps the
 // baselines that tell a watcher event what changed in an archive since the store last looked.
 import type { PlatformPath } from 'node:path';
-import type { Log } from '../../contracts';
+import type { ContentIdentity, Log } from '../../contracts';
 import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '../../model';
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
@@ -1084,10 +1084,15 @@ export class ArchiveStore {
     return false;
   }
 
-  /** The version at `entryName` in the first archive of `month` in `storageRoot` that holds it, as a version of `sourcePath`. */
-  async versionOfEntry(storageRoot: string, month: string, entryName: string, sourcePath: string): Promise<Version | undefined> {
+  /**
+   * The version at `entryName` in the first archive of `month` in `storageRoot` that holds it, as a version of `sourcePath`.
+   * With `expected`, the first that holds it with that size and CRC-32: another part's entry of the name is another revision.
+   */
+  async versionOfEntry(storageRoot: string, month: string, entryName: string, sourcePath: string, expected?: ContentIdentity): Promise<Version | undefined> {
+    const matches = (entry: ArchiveEntry): boolean =>
+      entry.name === entryName && (expected === undefined || (entry.size === expected.size && entry.crc32 === expected.crc32));
     for (const { archivePath } of await this.archivesOfMonth(storageRoot, month)) {
-      if ((await this.directoryOf(archivePath))?.entries.some((entry) => entry.name === entryName) === true) {
+      if ((await this.directoryOf(archivePath))?.entries.some(matches) === true) {
         return this.versionAt(archivePath, entryName, sourcePath);
       }
     }

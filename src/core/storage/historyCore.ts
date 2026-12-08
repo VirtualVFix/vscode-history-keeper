@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
 import type {
+  ContentIdentity,
   HistoryChange,
   HistoryEligibility,
   Log,
@@ -813,15 +814,16 @@ export class HistoryCore {
 
   /**
    * The archived version that the plain version file at `versionPath` became when an intake moved it: the entry of that
-   * name in the archives of that version's month, in the same storage root. Whether or not the plain file is still there.
+   * name in the archives of that version's month, in the same storage root, and with `expected` only one with that size
+   * and CRC-32. Whether or not the plain file is still there.
    */
-  async versionMovedFrom(versionPath: string): Promise<Version | undefined> {
+  async versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined> {
     this.beginOperation();
     const plain = this.plainVersionAt(versionPath);
     if (this.archiveStore === undefined || plain === undefined) {
       return undefined;
     }
-    return this.archiveStore.versionOfEntry(plain.storageRoot, plain.month, plain.entryName, plain.sourcePath);
+    return this.archiveStore.versionOfEntry(plain.storageRoot, plain.month, plain.entryName, plain.sourcePath, expected);
   }
 
   /**
