@@ -9,7 +9,7 @@ import { COMMANDS } from '../../../src/constants';
 import type { HistoryStore, SaveOutcome, SaveRequest } from '../../../src/contracts';
 import { DEFAULT_SETTINGS } from '../../../src/model';
 import { stubInput } from '../commands/helpers';
-import { Cleanup, closeAllEditors, editAndSave, hooksFixture, recordMessages, sleep, versionsOf, versionText, waitFor, type HooksFixture } from './helpers';
+import { Cleanup, closeAllEditors, hooksFixture, recordMessages, sleep, versionsOf, versionText, waitFor, type HooksFixture } from './helpers';
 import { DISK_VERSION_TIMEOUT_MS, hasVersionWith, writeUntilSeen } from './outsideWatch';
 import { hooksFile, settle } from './scenario';
 
@@ -181,19 +181,37 @@ describe('automatic versions of a file whose eligibility changed in the store qu
     await saveSettings(false, SAVE_WINDOW_S);
     const file = hooksFile('alpha', prefix, '.txt');
     cleanup.writeFile(store, file, 'on disk\n');
-    // The first save is written at once and opens the window.
-    await editAndSave(hooks, file, 'opens the window\n');
+    // Each step's time since the test began, so a miss tells a slow settings write from a save slow to reach the store.
+    const start = Date.now();
+    const steps: string[] = [];
+    const mark = (step: string): void => {
+      steps.push(`${step} +${Date.now() - start} ms`);
+    };
+    // The first save is written at once and opens the window. `idle()` would wait for the window to close too, and the
+    // test needs it open, so wait for the first version itself.
+    await editAndSaveHeld(file, 'opens the window\n');
+    mark('first saved');
+    await waitFor(async () => (await versionsOf(store, file)).length > 0, 'setup not reached: the first save to keep its version at once', 3000);
+    mark('first version');
     const [first] = await versionsOf(store, file);
     assert.ok(first?.kind === 'save', 'setup not reached: the first save kept no version');
+    steps.push(`first version time +${first.time - start} ms`);
     const windowEnd = first.time + SAVE_WINDOW_S * 1000;
     // A second later, so the next save can't replace the first one by name.
     await sleep(1100);
     const gate = holdSaves(store, file);
 
+    mark('paused');
     await editAndSaveHeld(file, 'saved before the exclusion\n');
+    mark('saved');
     await untilHeld(gate, 'save');
+    mark('held in the store');
     await excludeByPrefix(prefix);
-    assert.ok(Date.now() < windowEnd - WINDOW_MARGIN_MS, 'setup not reached: the window was about to end before the save was let go');
+    mark('excluded');
+    assert.ok(
+      Date.now() < windowEnd - WINDOW_MARGIN_MS,
+      `setup not reached: the window was about to end before the save was let go (${steps.join(', ')}; window ${SAVE_WINDOW_S} s)`,
+    );
     const outcome = await release(gate);
     await hooks.idle();
 
