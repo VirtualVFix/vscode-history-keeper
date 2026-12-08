@@ -338,7 +338,7 @@ async function writeRestored(
 }
 
 async function restore(deps: CommandDeps, arg: unknown): Promise<void> {
-  const target = await resolveTarget(deps.store, arg);
+  const target = await resolveTarget(deps.store, arg, deps.served);
   if (target === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
@@ -384,7 +384,7 @@ async function pickDeletedFile(deps: CommandDeps): Promise<string | undefined> {
 
 async function restoreDeleted(deps: CommandDeps, arg: unknown): Promise<void> {
   // A row or a history document names the file. With no argument the user picks one: the active editor is not the point here.
-  const target = await targetFromArg(deps.store, arg);
+  const target = await targetFromArg(deps.store, arg, deps.served);
   const path = target === undefined ? await pickDeletedFile(deps) : sourcePathOf(target);
   if (path === undefined) {
     return;

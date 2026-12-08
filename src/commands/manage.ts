@@ -59,14 +59,14 @@ async function saveCheckpoint(deps: CommandDeps): Promise<void> {
 }
 
 async function deleteVersion(deps: CommandDeps, clicked: unknown, selected: unknown): Promise<void> {
-  const versions = await resolveVersions(deps.store, clicked, selected);
+  const versions = await resolveVersions(deps.store, clicked, selected, deps.served);
   if (versions.length > 0) {
     await deps.store.deleteVersions(versions);
   }
 }
 
 async function deleteFileHistory(deps: CommandDeps, arg: unknown): Promise<void> {
-  const target = await resolveTarget(deps.store, arg);
+  const target = await resolveTarget(deps.store, arg, deps.served);
   if (target === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
