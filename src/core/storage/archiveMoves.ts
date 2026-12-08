@@ -13,7 +13,7 @@ import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
 import { addFoldersUpToRoot, errnoOf, syncPlainPair } from './durable';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
-import { parseVersionFileName, versionFileName } from './names';
+import { orphanSidecarNames, parseVersionFileName, versionFileName } from './names';
 import { sameBytes } from './rules';
 import type { FolderDeps } from './versionFolder';
 import { foldFolder, type VolumeRules } from './volume';
@@ -811,7 +811,7 @@ export class ArchiveMover {
       // Sidecar entries of versions that are gone label nothing: they don't keep an archive alive. Records the layer can't
       // read stay in the file, so only an archive with nothing but entries of ours is deleted.
       const leaving = new Set(drop);
-      const orphans = [...live.keys()].filter((name) => name.endsWith(META_SUFFIX) && !leaving.has(name) && !live.has(name.slice(0, -META_SUFFIX.length)));
+      const orphans = orphanSidecarNames(live.keys(), leaving);
       if (drop.length + orphans.length === w.directory.records.length) {
         await w.deleteArchive();
       } else {

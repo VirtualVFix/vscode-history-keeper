@@ -1,5 +1,6 @@
 // Version file names: `<name>_<yyyyMMddHHmmss><ext>`, the `.history` folder format.
 import { META_SUFFIX } from '../../model';
+import { entryFileName } from './archivePaths';
 
 /** A file name split like Node's `path.parse`: the extension starts at the last dot, unless it starts the name. */
 export interface NameParts {
@@ -109,6 +110,18 @@ export function versionNameOfSidecar(fileName: string): string | undefined {
   }
   const versionName = fileName.slice(0, -META_SUFFIX.length);
   return parseVersionFileName(versionName) === undefined ? undefined : versionName;
+}
+
+/**
+ * The entries of an archive that are sidecars of versions it no longer holds, which label nothing and don't keep the archive
+ * alive. Only a last path segment that is a version name plus `.meta.json` counts (HK-62): any other record that happens to
+ * end in `.meta.json` belongs to something else, keeps its bytes, and keeps the archive. `leaving` are the names about to go.
+ */
+export function orphanSidecarNames(liveNames: Iterable<string>, leaving: ReadonlySet<string>): string[] {
+  const live = new Set(liveNames);
+  return [...live].filter(
+    (name) => !leaving.has(name) && versionNameOfSidecar(entryFileName(name)) !== undefined && !live.has(name.slice(0, -META_SUFFIX.length)),
+  );
 }
 
 /** Suffix of the temp files `saveVersion` writes before renaming them to the version name. */

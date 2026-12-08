@@ -16,6 +16,7 @@ import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex'
 import { contentIdentityOf } from './contentIdentity';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
 import type { HistoryFileSystem } from './fileSystem';
+import { orphanSidecarNames } from './names';
 import { buildVersion } from './versionFolder';
 import { newestFirst, sameBytes } from './rules';
 import { MAX_SIDECAR_BYTES, parseSidecar, sameMeta, serializeSidecar, sidecarEntryTooLarge } from './sidecar';
@@ -969,8 +970,9 @@ export class ArchiveStore {
     }
     // Sidecar entries of versions that are gone label nothing: they don't keep an archive alive, and go with it.
     const leaving = new Set(names);
-    const orphans = [...live].filter((name) => name.endsWith(META_SUFFIX) && !leaving.has(name) && !live.has(name.slice(0, -META_SUFFIX.length)));
-    // Records the layer can't read stay in the file, so only an archive with nothing but our entries is deleted.
+    const orphans = orphanSidecarNames(live, leaving);
+    // Records the layer can't read, and foreign records (a `.meta.json` that is no version's sidecar), stay in the file, so
+    // only an archive with nothing but our entries is deleted.
     if (names.length + orphans.length === writer.directory.records.length) {
       await writer.deleteArchive();
       return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions };

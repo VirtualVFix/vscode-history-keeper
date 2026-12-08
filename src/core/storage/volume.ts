@@ -27,6 +27,11 @@ function flipCase(text: string): string {
   return [...text].map((char) => (char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase())).join('');
 }
 
+/** A name with its normalization and case folded, to match the entries of a listing against a spelling whatever the disk stored. */
+function caseKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
 /** A folder name as the volume compares it: normalized and lower-cased as far as the volume folds. */
 export function foldFolder(folder: string, rules: VolumeRules): string {
   const normalized = rules.foldsUnicode ? folder.normalize('NFC') : folder;
@@ -68,7 +73,10 @@ export class VolumeCache {
   /**
    * Whether the same folder answers to its name in the other case. Looks at the root, or at the nearest folder above it
    * that exists, since a root is made by its first save. A name that has no letter in it tells nothing: the folder above
-   * is tried. A probe that fails counts as a volume that keeps case.
+   * is tried. Something at the swapped spelling proves nothing by its type or mtime, since a distinct folder can share
+   * both. The listing of the parent decides: two entries whose names match either spelling are two entries (a disk that keeps
+   * case), exactly one, still there on a second look, is one entry reached by both spellings. Any other evidence, and a probe that fails, count as a
+   * volume that keeps case.
    */
   private async probeCase(storageRoot: string): Promise<boolean> {
     const { fs, path } = this.deps;
@@ -80,8 +88,20 @@ export class VolumeCache {
         if (stat === undefined) {
           continue;
         }
-        const other = await fs.stat(path.join(path.dirname(current), flipped));
-        return other !== undefined && other.type === stat.type && other.mtime === stat.mtime;
+        const parent = path.dirname(current);
+        const swapped = path.join(parent, flipped);
+        if ((await fs.stat(swapped)) === undefined) {
+          return false;
+        }
+        // Entries are matched by key, not by either spelling: a folder stored in a third case (`Alpha` when asked about
+        // `alpha`) or in another normalization (NFD on macOS) lists under neither. Both spellings go in the set because a
+        // name may not survive the swap (`ıd` swaps to `ID`, which lower-cases to `id`): the entries of two distinct
+        // folders then have two keys and count twice, where one key alone would find one of them.
+        const keys = new Set([caseKey(name), caseKey(flipped)]);
+        const matching = (await fs.readDirectory(parent)).filter(([entry]) => keys.has(caseKey(entry)));
+        // One entry may still be a listing taken while a sibling went away, or from a stale cache: both spellings must
+        // still be there, since the answer is kept for the session.
+        return matching.length === 1 && (await fs.stat(current)) !== undefined && (await fs.stat(swapped)) !== undefined;
       }
     } catch {
       return false;

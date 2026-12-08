@@ -14,7 +14,7 @@ import { addFoldersUpToRoot, publishNew, syncFolders, syncPlainPair } from './du
 import type { ListedEntryType } from './fileSystem';
 import { listedAt, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
-import { parseVersionFileName } from './names';
+import { orphanSidecarNames, parseVersionFileName } from './names';
 import { sameBytes } from './rules';
 import type { FolderDeps } from './versionFolder';
 
@@ -168,11 +168,12 @@ export class ArchiveUnpacker {
 
   /**
    * Takes `drop` out of the archive. Sidecar entries of versions that are gone label nothing, so they don't keep an archive
-   * alive; records the archive layer can't read stay in the file, so only an archive with nothing but entries of ours is deleted.
+   * alive; records the archive layer can't read and foreign records (a `.meta.json` that is no version's sidecar) stay in the
+   * file, so only an archive with nothing but entries of ours is deleted.
    */
   private async removeExtracted(w: ArchiveWriter, live: ReadonlyMap<string, ArchiveEntry>, drop: readonly string[]): Promise<void> {
     const leaving = new Set(drop);
-    const orphans = [...live.keys()].filter((name) => name.endsWith(META_SUFFIX) && !leaving.has(name) && !live.has(name.slice(0, -META_SUFFIX.length)));
+    const orphans = orphanSidecarNames(live.keys(), leaving);
     if (drop.length + orphans.length === w.directory.records.length) {
       // Also an archive with no version in it at all: nothing but sidecars of gone versions, or no records.
       await w.deleteArchive();

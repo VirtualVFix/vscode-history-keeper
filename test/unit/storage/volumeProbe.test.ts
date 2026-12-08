@@ -28,6 +28,13 @@ const LOWER = '/w/alpha/src/a.ts';
 const UPPER_ENTRY = `Src/a_${T1}.ts`;
 const LOWER_ENTRY = `src/a_${T2}.ts`;
 
+/** `cafe` plus a combining accent (NFD, as macOS stores it) and the precomposed spelling (NFC, as a path from the host arrives). */
+const CAFE_NFD = 'café';
+const CAFE_NFC = 'café';
+
+/** A folder named with a dotless i: lower-casing the case swap of `ıd` (`ID`) gives `id`, which is not `ıd`. */
+const DOTLESS = '/w/ıd';
+
 /**
  * The fake disk with folder mtimes a test sets: the plain fake stamps every folder 0, so a test can't tell "the same
  * mtime" from "no mtime" with it. A folder without a stamp keeps the fake's own answer. Every other call is the fake's.
@@ -44,6 +51,20 @@ class StampedFolders extends FakeFileSystem {
     const found = await super.stat(filePath);
     const mtime = this.stamps.get(filePath);
     return found?.type === 'directory' && mtime !== undefined ? { ...found, mtime } : found;
+  }
+}
+
+/**
+ * A case-insensitive disk that also folds Unicode normalization, as macOS does: it keeps a name as it was created (here in
+ * NFD) and answers a stat of the NFC spelling. The plain fake compares code points, so it can't tell the two spellings.
+ */
+class NormalizingDisk extends FakeFileSystem {
+  constructor() {
+    super({ caseInsensitive: true });
+  }
+
+  override async stat(filePath: string): Promise<EntryStat | undefined> {
+    return super.stat(filePath.normalize('NFD'));
   }
 }
 
@@ -100,6 +121,42 @@ describe('VolumeCache: the case probe', () => {
     const fs = new FakeFileSystem({ caseInsensitive: true });
     fs.writeOutside(`${PROJECT}/src/a.ts`, 'source');
     assert.equal(await foldsCase(fs), true);
+  });
+
+  it('HK-61: says a volume folds case when the folder is stored in another case than the probed spelling (guard)', async () => {
+    const fs = new FakeFileSystem({ caseInsensitive: true });
+    fs.writeOutside(`/w/alpha/.History/src/main_${T1}.ts`, 'in the root');
+    assert.equal(await foldsCase(fs), true);
+  });
+
+  it('HK-61: says a volume keeps case apart when two distinct folders have names that are no case swap of each other, like a dotless i and I', async () => {
+    // Matching by the lower-cased name alone sees one entry (`ıd`) and takes it for a folder both spellings reach.
+    const fs = new StampedFolders();
+    fs.writeOutside(`${DOTLESS}/notes.txt`, 'one folder');
+    fs.writeOutside('/w/ID/notes.txt', 'another folder');
+    fs.stampFolder(DOTLESS, SAME_MTIME);
+    fs.stampFolder('/w/ID', SAME_MTIME);
+    assert.equal(await foldsCase(fs, `${DOTLESS}/.history`), false);
+  });
+
+  it('HK-61: says a volume folds case when the folder is stored in NFD and the probed spelling is NFC (guard)', async () => {
+    // The two names are told apart only by their code points: an editor that normalizes the file would make the test vacuous.
+    assert.equal(CAFE_NFD, CAFE_NFD.normalize('NFD'), 'setup: the NFD name is decomposed');
+    assert.equal(CAFE_NFC, CAFE_NFC.normalize('NFC'), 'setup: the NFC name is precomposed');
+    assert.notEqual(CAFE_NFD, CAFE_NFC, 'setup: the two spellings differ');
+    const fs = new NormalizingDisk();
+    fs.writeOutside(`/w/${CAFE_NFD}/src/a.ts`, 'source');
+    assert.equal(await foldsCase(fs, `/w/${CAFE_NFC}/.history`), true);
+  });
+
+  it('HK-61: says a volume keeps case apart when the swapped spelling is gone between the stat and the listing', async () => {
+    const fs = distinctTwinOfRoot();
+    fs.onNext(
+      'readDirectory',
+      (call) => call.path === '/w/alpha',
+      () => fs.deleteOutside(SWAPPED_ROOT),
+    );
+    assert.equal(await foldsCase(fs), false);
   });
 });
 
