@@ -34,8 +34,9 @@ import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, window
 import { ArchiveIntake, batchesOf, INTAKE_CHUNK_SIZE, QUIET_MS, type IntakeKind, type PlainPair } from './archiveIntake';
 import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer } from './archiveMoves';
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
-import { ArchiveStore, identityOf, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
+import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
+import { matchesIdentity } from './contentIdentity';
 import { eligibilityOfVerdict } from './eligibility';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
@@ -2427,8 +2428,7 @@ export class HistoryCore {
       if (stat?.type !== 'file' || stat.size !== identity.size) {
         return false;
       }
-      const found = identityOf(await this.fs.readFile(filePath));
-      return found.size === identity.size && found.crc32 === identity.crc32;
+      return matchesIdentity(await this.fs.readFile(filePath), identity);
     } catch {
       return false;
     }

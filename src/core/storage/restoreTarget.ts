@@ -3,7 +3,9 @@
 // answer the version may have moved (a sweep or a storage move) or been replaced by another revision of the same name.
 // A candidate counts only when the bytes read from it match the identity, and those bytes are what gets written.
 import type { ContentIdentity } from '../../contracts';
-import { crc32 } from '../archive/crc32';
+import { contentIdentityOf, matchesIdentity } from './contentIdentity';
+
+export { matchesIdentity };
 
 /** What Restore knows of the picked version: where it was, and the size and CRC-32 of its bytes. */
 export interface PickedIdentity extends ContentIdentity {
@@ -22,12 +24,7 @@ export type CandidateStep<V> = () => Promise<readonly V[]>;
 
 /** The identity of the version at `versionPath` that holds `bytes`. */
 export function identityOf(versionPath: string, bytes: Uint8Array): PickedIdentity {
-  return { versionPath, size: bytes.byteLength, crc32: crc32(bytes) };
-}
-
-/** Whether `bytes` have the size and CRC-32 of `identity`. */
-export function matchesIdentity(bytes: Uint8Array, identity: ContentIdentity): boolean {
-  return bytes.byteLength === identity.size && crc32(bytes) === identity.crc32;
+  return { versionPath, ...contentIdentityOf(bytes) };
 }
 
 /**

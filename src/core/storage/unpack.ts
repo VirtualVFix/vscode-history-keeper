@@ -10,7 +10,7 @@ import { checkNewName } from '../archive/names';
 import { ArchiveError } from '../archive/ports';
 import { entryFileName, isArchiveRelatedName, versionPathOfEntry } from './archivePaths';
 import type { MoveKit } from './archiveStore';
-import { folderChain, publishNew, syncFolders } from './durable';
+import { addFoldersUpToRoot, publishNew, syncFolders, syncPlainPair } from './durable';
 import type { ListedEntryType } from './fileSystem';
 import { listedAt, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
@@ -130,7 +130,7 @@ export class ArchiveUnpacker {
       const why = await this.extract(w, storageRoot, entry, sidecar);
       if (why === undefined) {
         const target = versionPathOfEntry(storageRoot, entry.name, this.deps.path);
-        folderChain(this.deps.path, this.deps.path.dirname(target), storageRoot).forEach((folder) => folders.add(folder));
+        addFoldersUpToRoot(folders, this.deps.path, target, storageRoot);
         drop.push(entry.name);
         if (sidecar !== undefined) {
           drop.push(sidecar.name);
@@ -246,7 +246,7 @@ export class ArchiveUnpacker {
         return `${target} holds a different version or label with the same name.`;
       }
       // Found, not written: a twin of a crashed unpack, whose bytes may not have reached the disk.
-      await this.syncFiles(target, label === undefined ? undefined : sidecarPath);
+      await syncPlainPair(this.deps, target, label === undefined ? undefined : sidecarPath);
       return undefined;
     }
     const labelOutcome = await this.placeLabel(sidecarPath, labelThere, label);
@@ -267,14 +267,6 @@ export class ArchiveUnpacker {
       await this.deps.fs.syncFile(sidecarPath);
     }
     return undefined;
-  }
-
-  /** Flushes the bytes of the version at `target` and of its sidecar at `sidecarPath`, when it has one. */
-  private async syncFiles(target: string, sidecarPath: string | undefined): Promise<void> {
-    await this.deps.fs.syncFile(target);
-    if (sidecarPath !== undefined) {
-      await this.deps.fs.syncFile(sidecarPath);
-    }
   }
 
   /**

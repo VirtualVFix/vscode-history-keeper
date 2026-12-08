@@ -63,7 +63,7 @@ export function asDirectory(archive: ParsedArchive, stamp: FileStamp, tunables: 
 }
 
 /** Same file, same bytes as far as a stamp can tell. */
-function sameStamp(a: FileStamp, b: FileStamp): boolean {
+export function sameStamp(a: FileStamp, b: FileStamp): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 

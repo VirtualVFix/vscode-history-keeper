@@ -520,7 +520,7 @@ Use it before a refactor, a migration, a mass rename or any edit you may have to
 
 1. Set the variables and find the folder, once for each file you will touch, and run `zip-tools`. When a view is still there, run `view-drop` first: the block refuses to write inside it.
 2. Skip a file that is bigger than `historyKeeper.maxFileSizeMB`, a file inside a history folder, and a file that holds secrets, like `.env` or a key, unless the user asks. A copy goes into the history folder, which may not be ignored by git.
-3. Write the note: one short line that says why, with no double quotes or backslashes.
+3. Write the note: one short line that says why, with no double quotes or backslashes. The extension cuts a note to its first 1,000 characters when it reads it, so keep it far shorter.
 4. Write the sidecar, then the version, each to a temp name that ends in `.hk-tmp`, and link them into place with `ln`, which fails when the name exists. The sidecar goes first (Rule 10). Before the `ln`, look for the name in the month's archive too, because `ln` can't see it (Rule 8). When the name was taken, in the folder or in the archive, start again at the next second. When an archive still can't be listed after four tries, the block writes nothing and prints `can't read <ZIP>, no checkpoint written: <file>`. The example block does the same, and tries its listing four times, with a second between the tries.
 5. Check that the version and its `.meta.json` are both there, in the folder, or in the month's archive. Right after the block they are in the folder, and it lists them. Once the extension has moved the pair into the archive (Rule 10), look for both names in the output of `zip_names`.
 6. Do your edit. Tell the user which files you checkpointed, and what the note says. The History view shows each one with a bookmark icon in purple.
@@ -742,7 +742,7 @@ fi
    | Key | Rule |
    |-----|------|
    | `kind` | One of the kinds below. Left out means `save` |
-   | `note` | Optional. One line, no double quotes or backslashes. Shows as the row's description. Leave the key out when there is none |
+   | `note` | Optional. One line, no double quotes or backslashes. Shows as the row's description. The extension cuts a note to its first 1,000 characters when it reads it, and leaves the file as it is. Leave the key out when there is none |
    | `source` | `"agent"` on everything you write. Any other value is dropped. Never write it on a version the user made |
 
    | Kind | Made by | What you do |
@@ -753,7 +753,7 @@ fi
    | `beforeRestore` | The extension, for the content a restore replaced | Read only |
    | `checkpoint` | Save Checkpoint, or you | Write these, with `"source": "agent"` |
 
-   A version needs a sidecar only for a kind other than `save`, a note or a source. A sidecar that isn't valid JSON, isn't an object or has an unknown `kind` is ignored with one line in the Output channel, and its version counts as a `save`.
+   A version needs a sidecar only for a kind other than `save`, a note or a source. A sidecar that isn't valid JSON, isn't an object or has an unknown `kind` is ignored with one line in the Output channel, and its version counts as a `save`. A sidecar larger than 64 KiB (65,536 bytes) is ignored too, without being read, and its version gets the default label: it counts as a `save`, so it has no `source`, no purple icon and no sweep into an archive. The sidecar of a checkpoint is a few lines, so this matters only for a sidecar that something else wrote. Never write one near that size.
 10. Write a checkpoint in this order, so the extension never reads half a file. The sidecar goes first, because the version shows up in the History view as soon as its name appears, and it must have its kind and note by then.
     1. Write the sidecar to a temp name: `<version file name>.meta.json.<unique>.hk-tmp`.
     2. Write the version's copy to a temp name: `<version file name>.<unique>.hk-tmp`.
@@ -761,7 +761,7 @@ fi
     4. Delete the temp names. The linked files stay.
     5. When the version's link fails, the extension saved a version at that name in the meantime. Delete your sidecar at that name if it still holds your text, since the extension may have written its own there, and start again at the next second. On any other failure, delete your temp files and leave the folder as it was.
 
-    A checkpoint stays a plain file: you never write into an archive (Rule 20). The extension finds a plain version whose sidecar has `"source": "agent"` and moves the pair into the month's archive once both files have been quiet for 2 seconds. It does this when it sees the files change, at start and on Refresh, so a checkpoint can sit in the folder for a while, and the same version can be in the folder and in the archive for a moment (Rule 19). A checkpoint stays plain while `historyKeeper.storage.archive` is `off`, and in a project's own `.history` while the user hasn't trusted the workspace.
+    A checkpoint stays a plain file: you never write into an archive (Rule 20). The extension finds a plain version whose sidecar has `"source": "agent"` and moves the pair into the month's archive once both files have been quiet for 2 seconds. It checks the pair again right before it moves it, and leaves a pair that was changed or replaced after it was chosen, for example by a version of the user at that name, until a later pass finds it quiet and still yours. It does this when it sees the files change, at start and on Refresh, so a checkpoint can sit in the folder for a while, and the same version can be in the folder and in the archive for a moment (Rule 19). A checkpoint stays plain while `historyKeeper.storage.archive` is `off`, and in a project's own `.history` while the user hasn't trusted the workspace.
 
     The extension ignores names that end in `.hk-tmp`, and a temp name never looks like a version name. Don't end a temp name in `.tmp` or `.json`: `Makefile_20261205103000.tmp` is the name of a version of a file called `Makefile.tmp`. The checkpoint block in scenario 3 does all of this. When it prints "no checkpoint written" and no version with that name appeared, the folder may not support hard links, as on some FAT, exFAT or network drives: tell the user, or ask them to run History: Save Checkpoint... in VS Code. If your run stops halfway, delete the `.hk-tmp` files of yours that are left.
 11. A VS Code window with the project open watches the storage roots it uses, so a version or a sidecar you write shows in the History view within a moment, with its kind and note, with no refresh. One limit: on VS Code builds where that watcher follows `files.watcherExclude`, such as 1.81, a version you write into a project's `.history` shows only after the user runs Refresh, once the question about ignoring `.history` has added `**/.history/**` there. Folder mode and `_external` are not affected. Another limit on 1.81: after VS Code's own file watcher process restarts, a storage root outside the workspace folders (folder mode, `_external`) is no longer watched until the window reloads, so what you write there shows after Refresh, and the extension moves your checkpoint into its archive then. A version you write is always kept: `mergeWindow` holds back neither a checkpoint nor an agent version, and a version held for the end of a window never replaces yours, it is skipped. Only another version written at once in the same second replaces it (Rule 8). It is a version like any other when the purge runs: `daysLimit` drops it when it gets old (30 days by default), and `maxVersionsPerFile` drops the oldest first.
@@ -937,7 +937,7 @@ In `folder` mode, only the folders change. `vdir` is `<storage folder>/alpha-<ha
 - [ ] You found the settings (Rule 2), the mode and the storage folder (Rules 3 to 5), or asked the user.
 - [ ] The version folder of each file is the one Rule 6 gives. You checked it with `ls`.
 - [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it, in the folder or in the month's archive.
-- [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note and `"source": "agent"`. The sidecar was linked into place before the version.
+- [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note (far under 1,000 characters, where the extension cuts it) and `"source": "agent"`. The sidecar was linked into place before the version.
 - [ ] You wrote temp files that end in `.hk-tmp`, linked them into place with `ln` and deleted the temp names. No `.hk-tmp` file of yours is left in the folder.
 - [ ] Before each `ln`, you looked for the name in the month's archive and its later parts (Rule 8).
 - [ ] You read archives only through a view or the helpers (`zip_versions`, `zip_get`), never with `zipgrep`, and you ran `view-drop` before you wrote anything.

@@ -13,6 +13,7 @@ import { isPlainRequest } from '../rules/versionWindow';
 import { GuardedArchiveFiles } from './archiveBoundary';
 import { EntryReader } from './archiveEntryReader';
 import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex';
+import { contentIdentityOf } from './contentIdentity';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
 import type { HistoryFileSystem } from './fileSystem';
 import { buildVersion } from './versionFolder';
@@ -152,11 +153,6 @@ export interface PlainTwin {
   readonly path: string;
   readonly data: ContentIdentity;
   readonly sidecar: ContentIdentity | undefined;
-}
-
-/** The size and CRC-32 of `bytes`. */
-export function identityOf(bytes: Uint8Array): ContentIdentity {
-  return { size: bytes.byteLength, crc32: crc32(bytes) };
 }
 
 /** What `changedEntries` says: the names that changed, or `all` when the archive was shown with no baseline and anything may have changed. */
@@ -357,16 +353,20 @@ export class ArchiveStore {
     }
   }
 
-  /** `directoryOf`, telling a missing archive (undefined) from one whose versions can't be listed. */
+  /**
+   * `directoryOf`, telling a missing archive (undefined) from one whose versions can't be listed. An archive read here is
+   * remembered as `shown`.
+   */
   private async readDirectory(archivePath: string): Promise<ArchiveDirectory | undefined | 'unreadable'> {
-    const found = await this.readDirectoryOnce(archivePath);
+    const found = await this.readOrRebuild(archivePath);
     if (typeof found === 'object') {
       this.shown.add(archivePath);
     }
     return found;
   }
 
-  private async readDirectoryOnce(archivePath: string): Promise<ArchiveDirectory | undefined | 'unreadable'> {
+  /** The directory of `archivePath` as the archive layer reads it, a broken archive rebuilt first (see `rebuilt`). */
+  private async readOrRebuild(archivePath: string): Promise<ArchiveDirectory | undefined | 'unreadable'> {
     try {
       return await this.archives.read(archivePath);
     } catch (error) {
@@ -645,7 +645,7 @@ export class ArchiveStore {
       if (archivedMeta === undefined || label === undefined || !sameMeta(archivedMeta, label.meta)) {
         return undefined;
       }
-      return { path: twin, data: identityOf(data), sidecar: label.identity };
+      return { path: twin, data: contentIdentityOf(data), sidecar: label.identity };
     } catch {
       return undefined;
     }
@@ -681,7 +681,7 @@ export class ArchiveStore {
       return undefined;
     }
     const parsed = parseSidecar(decoder.decode(bytes));
-    return { meta: parsed.ok ? parsed.meta : { kind: 'save' }, identity: identityOf(bytes) };
+    return { meta: parsed.ok ? parsed.meta : { kind: 'save' }, identity: contentIdentityOf(bytes) };
   }
 
   // Changes

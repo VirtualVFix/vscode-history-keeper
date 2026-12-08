@@ -10,8 +10,8 @@ import type { FolderDeps } from './versionFolder';
 /** Errors of a hard link that mean the volume has no hard links, so the file is created at its name instead. */
 const LINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'ENOSYS']);
 
-/** The errno code of a Node error, or of the error it wraps. */
-function errnoOf(error: unknown): string | undefined {
+/** The errno code of a Node error, or of the error it wraps (a port error keeps the Node error as its `cause`). */
+export function errnoOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) {
     return undefined;
   }
@@ -22,7 +22,7 @@ function errnoOf(error: unknown): string | undefined {
 }
 
 /** `from` and each folder above it up to `root`, `root` included, deepest first. Only `root` when `from` is not inside it. */
-export function folderChain(path: PlatformPath, from: string, root: string): string[] {
+function folderChain(path: PlatformPath, from: string, root: string): string[] {
   const chain: string[] = [];
   let current = from;
   while (current !== root && isInside(current, root, path)) {
@@ -31,6 +31,21 @@ export function folderChain(path: PlatformPath, from: string, root: string): str
   }
   chain.push(root);
   return chain;
+}
+
+/** Adds to `folders` the folder that holds `filePath` and each folder above it up to `root`, for `syncFolders`. */
+export function addFoldersUpToRoot(folders: Set<string>, path: PlatformPath, filePath: string, root: string): void {
+  for (const folder of folderChain(path, path.dirname(filePath), root)) {
+    folders.add(folder);
+  }
+}
+
+/** Flushes the bytes of the plain version at `versionPath`, then those of its sidecar at `sidecarPath` when it has one. */
+export async function syncPlainPair(deps: FolderDeps, versionPath: string, sidecarPath: string | undefined): Promise<void> {
+  await deps.fs.syncFile(versionPath);
+  if (sidecarPath !== undefined) {
+    await deps.fs.syncFile(sidecarPath);
+  }
 }
 
 /**

@@ -10,7 +10,7 @@ import { ArchiveError, type ArchiveHandle, type FileStamp } from '../archive/por
 import { NameSpace } from '../archive/writeSupport';
 import { archivePathOf, entryFileName, entryFolder, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
-import { folderChain, syncFolders } from './durable';
+import { addFoldersUpToRoot, errnoOf, syncFolders, syncPlainPair } from './durable';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { parseVersionFileName, versionFileName } from './names';
@@ -203,17 +203,6 @@ function batchesOf(plans: readonly Planned[]): Planned[][] {
 /** Whether `a` and `b` are the same entry as far as a directory can tell: size and CRC-32. */
 function sameEntry(a: ArchiveEntry, b: ArchiveEntry): boolean {
   return a.size === b.size && a.crc32 === b.crc32;
-}
-
-/** The errno code of a Node error, or of the error a port error wraps. */
-function errnoOf(error: unknown): string | undefined {
-  if (typeof error !== 'object' || error === null) {
-    return undefined;
-  }
-  if ('code' in error && typeof error.code === 'string') {
-    return error.code;
-  }
-  return 'cause' in error ? errnoOf(error.cause) : undefined;
 }
 
 /** Whether `error` says an entry of an archive can't be read (it fails its CRC-32, or isn't there). */
@@ -688,8 +677,7 @@ export class ArchiveMover {
       const why = await this.placePlain(toRoot, plan, pair.data, pair.sidecarData);
       if (why === undefined) {
         landing.gone.push(plan);
-        const target = versionPathOfEntry(toRoot, plan.to, this.deps.path);
-        folderChain(this.deps.path, this.deps.path.dirname(target), toRoot).forEach((folder) => landing.folders.add(folder));
+        addFoldersUpToRoot(landing.folders, this.deps.path, versionPathOfEntry(toRoot, plan.to, this.deps.path), toRoot);
       } else {
         landing.clashed.push({ plan, why });
       }
@@ -716,7 +704,7 @@ export class ArchiveMover {
         return `${target} holds a different version or label with the same name.`;
       }
       // Found, not written: left by an earlier attempt, so its bytes may not have reached the disk.
-      await this.syncPlain(target, sidecarData === undefined ? undefined : label);
+      await syncPlainPair(this.deps, target, sidecarData === undefined ? undefined : label);
       return undefined;
     }
     const ownLabel = sidecarData !== undefined && labelThere === 'file' && (await this.fileHolds(label, sidecarData));
@@ -729,7 +717,8 @@ export class ArchiveMover {
     if ((await this.placeVersion(target, data, label, sidecarData)) === 'taken') {
       return `${target} was taken meanwhile.`;
     }
-    await this.syncPlain(target, sidecarData === undefined ? undefined : label);
+    // The bytes are flushed before the move removes them from the source, so the names a crash keeps hold them.
+    await syncPlainPair(this.deps, target, sidecarData === undefined ? undefined : label);
     return undefined;
   }
 
@@ -754,14 +743,6 @@ export class ArchiveMover {
       await takeBackLabelCopy(this.deps, label, sidecarData);
     }
     return 'taken';
-  }
-
-  /** Flushes the bytes of the plain version at `target` and of its label at `label` when it has one, so the names a crash keeps hold the bytes. */
-  private async syncPlain(target: string, label: string | undefined): Promise<void> {
-    await this.deps.fs.syncFile(target);
-    if (label !== undefined) {
-      await this.deps.fs.syncFile(label);
-    }
   }
 
   /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */

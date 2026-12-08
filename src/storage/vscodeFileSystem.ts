@@ -26,6 +26,16 @@ function isMissing(error: unknown): boolean {
   return /EntryNotFound|FileNotFound|FileNotADirectory|ENOENT|ENOTDIR/.test(text);
 }
 
+/** Opens `path` for reading, flushes it to the disk (`fsync`) and closes it: for a file and a folder alike. */
+async function syncPath(path: string): Promise<void> {
+  const handle = await nodeFs.open(path, 'r');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 /** The port of storage over `workspace.fs` and `Uri.file`. */
 export function createVscodeFileSystem(): HistoryFileSystem {
   const fs = workspace.fs;
@@ -126,25 +136,15 @@ export function createVscodeFileSystem(): HistoryFileSystem {
       await fs.createDirectory(Uri.file(path));
     },
     // `workspace.fs` has neither fsync nor hard links. Storage paths are local (see `realPath`), so these use `node:fs`.
-    async syncFile(path) {
-      const file = await nodeFs.open(path, 'r');
-      try {
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+    syncFile(path) {
+      return syncPath(path);
     },
     async syncFolder(path) {
       if (process.platform === 'win32') {
         return;
       }
       try {
-        const folder = await nodeFs.open(path, 'r');
-        try {
-          await folder.sync();
-        } finally {
-          await folder.close();
-        }
+        await syncPath(path);
       } catch (error) {
         // Some file systems can't flush a folder; that is not a failure of the names in it.
         if (!FOLDER_SYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '')) {

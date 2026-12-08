@@ -9,6 +9,27 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Fixed Restore writing another version than the one you picked. Restore now checks the bytes it is about to write against the version you were asked about, and follows it when a sweep or a move put it elsewhere. When it is gone or was replaced by another version of the same name, nothing is restored, no safety version is kept, and a warning says so.
+- Fixed Unpack Archives writing over a file that appears at the name while it unpacks. Each plain file is created only where nothing is. The count it reports now counts the same version in two projects twice.
+- Fixed versions being lost when power fails during a conversion. Before Unpack Archives, the start-up move into zips or a storage move removes a zip or a plain copy, the versions and their folders are flushed to disk first. When that fails, the zip or the plain copy stays where it is.
+- Fixed a failed move of history from a zip to plain files leaving a label behind that blocked the retry. The move takes back what it placed, and a retry finishes the version and its label.
+- Fixed a held save replacing a checkpoint that another window wrote in the same second while the save waited. The save is skipped, as for a checkpoint of this window.
+- Fixed plain copies with other labels hiding behind a zip's version of the same bytes. A plain copy with another note or kind is a version of its own: it shows, and Delete Version on the zip's row keeps it. A plain copy that the delete set aside, and that can't go back because something else took its name, stays under a temp name, and the Output channel names it.
+- Fixed a zip that two names share through hard links changing under both names. It is copied to a file of its own before the first write.
+- Fixed a save, a rewrite or a repair producing a zip whose own reader refuses it, when the list of entry names in it grows past 64 MB. The write stops before it changes the zip, and the version goes to the next part of the month.
+- Fixed a failed repair being remembered as permanent damage. A lock that timed out or a disk error no longer stops later reads and saves from using the zip.
+- Fixed the start-up move reading whole batches of versions into memory with no size limit. It now works in batches of at most 32 MB, and a version with its label larger than that stays plain, without being read.
+- Fixed the sweep of agent checkpoints taking a pair that changed after the sweep chose it. The sweep checks each pair again before it moves it, and leaves a pair that a user version replaced, or one that was written to again.
+- Fixed a label file over 64 KiB being read into memory when History lists versions. Such a label is ignored and its version counts as a `save`. A note longer than 1,000 characters is cut to that when it is read. The file on disk is not changed.
+- Fixed the History view keeping deleted versions after the first change to a zip that was already listed, until a manual Refresh.
+- Fixed listing a project's versions opening and checking each zip again for every label. A listing reads each zip once.
+- Fixed Windows paths that differ only in letter case, like `C:\work` and `c:\work`, getting separate merge windows and separate history lookups. They share one.
+- Fixed a queued save or change on disk keeping a file after you excluded it, or turned history off, while it waited. The rules are checked again before the write. Save Checkpoint still keeps the file.
+- Fixed a change on disk to an outside file being kept after you turned off `historyKeeper.watchOutsideFiles`, or after the file left the watched files. Bytes read before it left are dropped too.
+- Fixed a file that only got a checkpoint from Save Checkpoint dropping out of the watched outside files when its tab closed. It stays watched, as after a save.
+- Changed the agents guide: a label over 64 KiB is ignored and a note is cut to 1,000 characters, so an agent keeps both short. A checkpoint in a plain `.history` is moved into the monthly archives only while its label still says it is the agent's, and it stays a plain file when its label is larger than 64 KiB.
+
 ## 0.2.0
 - Changed where new versions go: into one zip per storage folder and month, `history-YYYY-MM.zip`, instead of one file each. A very busy month continues in `history-YYYY-MM.2.zip`, then `.3.zip`. Versions that are plain files are still read, and the History view shows both.
 - Added `historyKeeper.storage.archive`, `monthly` by default. `off` writes new versions as plain files, and still shows the versions that are already in zips.

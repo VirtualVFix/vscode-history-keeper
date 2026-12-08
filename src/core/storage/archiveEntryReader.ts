@@ -2,7 +2,8 @@
 // directory was read at, and each entry is read from that handle. The size, CRC-32 and local header checks stay with the
 // reader the archive layer uses. Without this, each of a month's thousands of labels would open and stamp the file again.
 import type { ArchiveDirectory, ArchiveEntry } from '../archive/archives';
-import type { ArchiveFiles, ArchiveHandle, FileStamp } from '../archive/ports';
+import { sameStamp } from '../archive/hold';
+import type { ArchiveFiles, ArchiveHandle } from '../archive/ports';
 import { readEntryData, type ReadCaps } from '../archive/reader';
 
 /** What a read session needs: the archive's port, the directory the entries come from, and how an entry is read when the session can't. */
@@ -14,11 +15,6 @@ export interface EntryReaderDeps {
   readonly caps: ReadCaps;
   /** The archive layer's own read of one entry: it looks at the file again, and is used when this session doesn't trust its handle. */
   readonly fallback: (entry: ArchiveEntry) => Promise<Uint8Array>;
-}
-
-/** Same file, same bytes as far as a stamp can tell. */
-function sameStamp(a: FileStamp, b: FileStamp): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
 /**
