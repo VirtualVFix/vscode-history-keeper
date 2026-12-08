@@ -15,6 +15,12 @@ const MAX_SIDECAR_READS = 2;
  * never one per listed entry.
  */
 const MAX_REAL_PATHS = 20;
+/**
+ * How long a test on the 1,000-version fixture may take. Alone it takes about 50 ms, but late in a full unit run on
+ * Node 22 one took over 2 s, mocha's default, with other test containers sharing the CPU: the fixture's cost grows with
+ * what ran before it in the process, while the counts it checks stay the same.
+ */
+const LARGE_FIXTURE_TIMEOUT_MS = 30_000;
 
 /** The version path of `main.ts` at a timestamp. */
 function mainAt(timestamp: string): string {
@@ -55,7 +61,9 @@ function sidecarReads(h: Harness): string[] {
     .filter((filePath) => filePath.endsWith('.meta.json'));
 }
 
-describe('HistoryCore.saveVersion: sidecar reads on a file with many versions (HK-29)', () => {
+describe('HistoryCore.saveVersion: sidecar reads on a file with many versions (HK-29)', function () {
+  this.timeout(LARGE_FIXTURE_TIMEOUT_MS);
+
   it(`HK-29: a changed save with no count limit reads at most ${MAX_SIDECAR_READS} of ${VERSIONS} sidecars`, async () => {
     const h = harness({ settings: { daysLimit: 0, maxVersionsPerFile: 0 } });
     writeCheckpoints(h.fs, VERSIONS, 60 * SECOND, 60 * SECOND);
@@ -95,7 +103,9 @@ describe('HistoryCore.saveVersion: sidecar reads on a file with many versions (H
   });
 });
 
-describe('HistoryCore.saveVersion: what stays right with name-only retention (HK-29)', () => {
+describe('HistoryCore.saveVersion: what stays right with name-only retention (HK-29)', function () {
+  this.timeout(LARGE_FIXTURE_TIMEOUT_MS);
+
   it('HK-29: a save inside the merge window does not replace a newest checkpoint with a note', async () => {
     const h = harness({ settings: { daysLimit: 0, maxVersionsPerFile: 0, mergeWindow: 60 } });
     const paths = writeCheckpoints(h.fs, VERSIONS, 60 * SECOND, 10 * SECOND);
@@ -174,7 +184,9 @@ describe('HistoryCore.saveVersion: what stays right with name-only retention (HK
   });
 });
 
-describe('HistoryCore.saveVersion: real paths resolved on a file with many versions (M2)', () => {
+describe('HistoryCore.saveVersion: real paths resolved on a file with many versions (M2)', function () {
+  this.timeout(LARGE_FIXTURE_TIMEOUT_MS);
+
   /** The real paths resolved since the call log was last cleared. */
   function realPathCalls(h: Harness): number {
     return h.fs.callsOf('realPath').length;

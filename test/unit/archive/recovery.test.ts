@@ -413,7 +413,9 @@ describe('archive writer: recoverArchive decides before it writes', () => {
     const h = await onBytes(bytes);
     await rejectsWith(recoverArchive(h.ctx), 'broken');
     assertNothingWritten(h, bytes);
-  }).timeout(60_000);
+    // 0.1 s on macOS, but 8-17 s late in a full unit run on Node 22 in Linux, and over 60 s with other test containers
+    // sharing the CPU: the cost grows with what ran before it in the process.
+  }).timeout(180_000);
 
   it('syncs the folder after the damaged copy is synced and before the archive is truncated', async () => {
     const h = await onBytes(tornAppend([A, B, C], [D], 40));

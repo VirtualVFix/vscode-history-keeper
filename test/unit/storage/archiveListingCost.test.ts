@@ -107,8 +107,16 @@ async function afterOneAppend(h: ArchiveHarness): Promise<void> {
   h.archive.files.clearCalls();
 }
 
+/**
+ * How long one listing test of the 5,000-version month may take. Alone it takes 0.1 s on macOS and 0.2-0.6 s in Linux on
+ * Node 22, but late in a full unit run on Node 22 the same test took up to 58 s, and over 60 s with other test
+ * containers sharing the CPU: the fixture's cost grows with what ran before it in the process, while the counts it
+ * checks stay the same. About three times the slowest pass seen.
+ */
+const LISTING_TEST_TIMEOUT_MS = 180_000;
+
 describe('HK-51: the project listing of a labeled month of 5,000 versions', function () {
-  this.timeout(60000);
+  this.timeout(LISTING_TEST_TIMEOUT_MS);
 
   it('HK-51: opens the archive a bounded number of times in a cold listing, not once per label', async () => {
     const h = labeledHarness();
