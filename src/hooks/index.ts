@@ -59,7 +59,7 @@ export interface HooksActivation extends SectionActivation {
 }
 
 /** Sets up the save hooks, the `historykeeper:` documents and every version and file command. */
-export const activateHooks = ((context, store, selection, log): HooksActivation => {
+export const activateHooks = ((context, store, selection, log, served): HooksActivation => {
   const inTest = context.extensionMode === ExtensionMode.Test;
   const ui = createDefaultUi();
   const logged: string[] = [];
@@ -126,7 +126,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
 
   context.subscriptions.push(
     compareSelection,
-    new HistoryDocuments(store, recordingLog),
+    new HistoryDocuments(store, served, recordingLog),
     ignoreQuestion,
     saveHooks,
     diskCapture,
@@ -135,6 +135,7 @@ export const activateHooks = ((context, store, selection, log): HooksActivation 
     archiveOff,
     ...registerCommands({
       store,
+      served,
       selection: hooksSelection,
       ui,
       log: recordingLog,

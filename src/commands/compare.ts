@@ -49,7 +49,7 @@ async function compareFileWithPickedVersion(deps: CommandDeps, sourcePath: strin
 }
 
 async function compareToCurrent(deps: CommandDeps, arg: unknown): Promise<void> {
-  const target = await resolveTarget(deps.store, arg);
+  const target = await resolveTarget(deps.store, arg, deps.served);
   if (target === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
   } else if (target.kind === 'version') {
@@ -61,7 +61,7 @@ async function compareToCurrent(deps: CommandDeps, arg: unknown): Promise<void> 
 }
 
 async function compareToPrevious(deps: CommandDeps, arg: unknown): Promise<void> {
-  const version = await resolveVersion(deps.store, arg);
+  const version = await resolveVersion(deps.store, arg, deps.served);
   if (version === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
@@ -75,7 +75,7 @@ async function compareToPrevious(deps: CommandDeps, arg: unknown): Promise<void>
 }
 
 async function compareToActive(deps: CommandDeps): Promise<void> {
-  const target = await resolveTarget(deps.store, undefined);
+  const target = await resolveTarget(deps.store, undefined, deps.served);
   if (target === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
@@ -84,7 +84,7 @@ async function compareToActive(deps: CommandDeps): Promise<void> {
 }
 
 async function selectForCompare(deps: CommandDeps, arg: unknown): Promise<void> {
-  const version = await resolveVersion(deps.store, arg);
+  const version = await resolveVersion(deps.store, arg, deps.served);
   if (version !== undefined) {
     deps.compareSelection.set(version);
   }
@@ -96,7 +96,7 @@ async function compareWithSelected(deps: CommandDeps, arg: unknown): Promise<voi
     deps.ui.info('Pick a version with Select for Compare first.');
     return;
   }
-  const version = await resolveVersion(deps.store, arg);
+  const version = await resolveVersion(deps.store, arg, deps.served);
   if (version === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
@@ -149,7 +149,7 @@ async function showAll(deps: CommandDeps): Promise<void> {
 }
 
 async function showCurrent(deps: CommandDeps, arg: unknown): Promise<void> {
-  const target = await resolveTarget(deps.store, arg);
+  const target = await resolveTarget(deps.store, arg, deps.served);
   if (target === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;
@@ -165,7 +165,7 @@ async function showCurrent(deps: CommandDeps, arg: unknown): Promise<void> {
 
 /** Opens a version as its read-only history document. */
 async function openVersion(deps: CommandDeps, arg: unknown, viewColumn: ViewColumn | undefined): Promise<void> {
-  const version = await resolveVersion(deps.store, arg);
+  const version = await resolveVersion(deps.store, arg, deps.served);
   if (version === undefined) {
     deps.ui.info(NO_ACTIVE_FILE);
     return;

@@ -1,6 +1,7 @@
 // Interfaces between the sections. Storage (A) implements `HistoryStore`; Hooks and commands (B) and the Tree view (C) use it.
 // Every doc comment here is part of the contract. Changes go through the manager.
 import type { Disposable, Event, ExtensionContext } from 'vscode';
+import type { ServedVersions } from './documents/servedVersions';
 import type { FileHistory, FileLocation, ProjectInfo, StorageMode, Version, VersionKind, VersionSource } from './model';
 
 /** Where sections write warnings: the "History Keeper" output channel. A `LogOutputChannel` fits. */
@@ -84,6 +85,14 @@ export type SaveOutcome =
       readonly purged: number;
     }
   | { readonly saved: false; readonly reason: SkipReason };
+
+/** What tells one version's bytes from another's: their size and CRC-32. */
+export interface ContentIdentity {
+  /** Bytes. */
+  readonly size: number;
+  /** CRC-32 of the bytes, unsigned. */
+  readonly crc32: number;
+}
 
 /** What a storage move or a relocate left at its old place. */
 export interface MoveReport {
@@ -202,9 +211,11 @@ export interface HistoryStore extends Disposable {
   sweep(): Promise<void>;
   /**
    * The archived version that a plain version file at `versionPath` became when the sweep or migration moved it into its
-   * month's archive: the entry of that name in that month's archives of the same storage root. Undefined when there is none.
+   * month's archive: the entry of that name in that month's archives of the same storage root. With `expected`, only an
+   * entry with that size and CRC-32 counts, in whichever part of the month holds it, so a different revision of the same
+   * name is never taken for the moved one. Undefined when there is none.
    */
-  versionMovedFrom(versionPath: string): Promise<Version | undefined>;
+  versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined>;
   /**
    * Turns every archive in the storage roots of this window that may be written back into plain version files, never
    * replacing a file that is there: such a version stays in its archive and is reported in `left`. Each archive is then
@@ -274,9 +285,9 @@ export interface TreeActivation extends SectionActivation {
 /** `activateStorage` in `src/storage/index.ts`. */
 export type ActivateStorage = (context: ExtensionContext, log: Log) => StorageActivation;
 /** `activateTree` in `src/tree/index.ts`. */
-export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log) => TreeActivation;
+export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log, served: ServedVersions) => TreeActivation;
 /** `activateHooks` in `src/hooks/index.ts`. */
-export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log) => SectionActivation;
+export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log, served: ServedVersions) => SectionActivation;
 
 /** What `activate` returns. Integration tests get it from `extensions.getExtension(EXTENSION_ID).exports`. */
 export interface HistoryKeeperApi {

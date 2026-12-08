@@ -1,12 +1,15 @@
 // The Current File filter: it follows the active editor, maps a history document to its source file, shows files
 // outside every project, and sets the view's context keys and description.
 import * as assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { Uri, window, workspace } from 'vscode';
+import { basename, join } from 'node:path';
+import { commands, Uri, window, workspace, type TextDocument } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
 import { PROJECT_HISTORY_FOLDER } from '../../../src/model';
-import { showNotebook } from '../commands/helpers';
-import { savedVersion, waitFor } from '../storage/helpers';
+import { historyUri } from '../../../src/shared/historyUri';
+import { showNotebook, versionTarget, waitForActiveEditor } from '../commands/helpers';
+import { archivedAt, assertArchived } from '../storage/archiveHelpers';
+import { folderRoot, savedVersion, tempDir, timestampOf, track, unique, useFolderMode, waitFor, wholeSecond } from '../storage/helpers';
+import { allGone, archivedPathOf, dateFiles, writeAgentCheckpoint } from '../storage/intakeHelpers';
 import {
   cleanupTree,
   fixNow,
@@ -241,5 +244,83 @@ describe('tree: Current File', function () {
       'Current File lists versions of another file',
     );
     assert.equal(tree.state().currentFileHasHistory, true);
+  });
+
+  describe('a history document of a version the sweep moved', () => {
+    const NOTE = 'Before the sweep';
+    let id: string;
+    /** alpha's storage root in the temp storage folder. */
+    let root: string;
+    /** The test's source file in alpha/src, with one archived version that made the root. */
+    let source: string;
+
+    beforeEach(async () => {
+      id = unique();
+      await useFolderMode(env.store, tempDir('current-moved'));
+      source = freshSource(env.alpha.root, 'current-moved');
+      assertArchived(await saveAt(env, source, wholeSecond(120)), 'setup: the first version');
+      root = folderRoot(env.store.target.folder, env.alpha);
+    });
+
+    /**
+     * Writes an agent's checkpoint of the source holding `text` as plain files, opens its history document as the History
+     * view's Open does, waits until Current File shows the source, then lets the sweep move the checkpoint into the
+     * month's archive. The document is not opened again.
+     */
+    async function sweptDocument(text: string): Promise<{ archivedPath: string; time: number; document: TextDocument }> {
+      const time = wholeSecond(30);
+      const versionPath = join(root, 'src', `${basename(source, '.ts')}_${timestampOf(time)}.ts`);
+      const written = writeAgentCheckpoint(versionPath, text, NOTE);
+      written.forEach((path) => track(path));
+      // Busy for a while, so no sweep the watcher times takes it before the document is open.
+      dateFiles(written, 5);
+      const version = await env.store.versionAt(versionPath);
+      assert.ok(version, `setup: the store has no version at ${versionPath}`);
+      await commands.executeCommand(COMMANDS.open, versionTarget(version));
+      await waitForActiveEditor(historyUri(versionPath));
+      const document = window.activeTextEditor?.document;
+      assert.ok(document, 'setup: no active editor');
+      await waitForDescription(env.tree, basename(source));
+
+      dateFiles(written, -10);
+      await env.store.sweep();
+      await waitFor(() => allGone(written), 15000, `the sweep to move ${versionPath} into the archive`);
+      const archivedPath = archivedPathOf(root, versionPath);
+      assert.ok(archivedAt(archivedPath), `setup: no month's archive at ${archivedPath}`);
+      assert.equal(window.activeTextEditor?.document, document, 'setup: the history document is no longer the active editor');
+      return { archivedPath, time, document };
+    }
+
+    /** Has the History view read the active editor and the disk again, and waits until it is idle. */
+    async function refreshed(): Promise<void> {
+      await commands.executeCommand(COMMANDS.refresh);
+      await env.tree.idle();
+    }
+
+    it("HK-48: keeps showing the source's history, with the checkpoint's row from the archive, while a history document of a plain agent checkpoint the sweep moved stays active", async () => {
+      const { tree } = env;
+      const { archivedPath } = await sweptDocument(`agent ${id}: café ✓\n`);
+
+      await refreshed();
+
+      assert.equal(tree.state().description, basename(source));
+      assert.equal(tree.state().currentFileHasHistory, true);
+      assert.ok(versionPaths(await tree.rows()).includes(archivedPath), `no row of ${archivedPath}`);
+    });
+
+    it('HK-48: shows no file while a history document is active whose name the archive now holds with other bytes', async () => {
+      const { tree } = env;
+      const swept = await sweptDocument(`agent ${id}: first\n`);
+      const replacement = savedVersion(
+        await env.store.saveVersion(source, { kind: 'checkpoint', note: NOTE, content: new TextEncoder().encode(`user ${id}: other bytes\n`), time: swept.time, force: true }),
+      );
+      assert.equal(replacement.versionPath, swept.archivedPath, 'setup: the other checkpoint is not under the same name in the archive');
+      assert.equal(swept.document.getText(), `agent ${id}: first\n`, 'setup: the open document was read again and shows the other checkpoint');
+
+      await refreshed();
+
+      assert.equal(tree.state().description, undefined, `Current File shows ${String(tree.state().description)}`);
+      assert.equal(tree.state().currentFileHasHistory, false);
+    });
   });
 });

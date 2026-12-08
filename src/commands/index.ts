@@ -3,6 +3,7 @@ import { commands, type Disposable } from 'vscode';
 import { HOOK_COMMANDS } from '../constants';
 import type { HistoryStore, Log, VersionSelection } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
+import type { ServedVersions } from '../documents/servedVersions';
 import type { Version } from '../model';
 import type { HooksUi } from '../hooks/ui';
 import { compareCommands } from './compare';
@@ -21,6 +22,8 @@ export interface CompareSelection {
 /** What the commands need from the rest of section B. */
 export interface CommandDeps {
   readonly store: HistoryStore;
+  /** What the history documents were served, so a command on a swept document finds its archived version. */
+  readonly served: ServedVersions;
   /** The History view's selection, for Compare Selected from the palette. */
   readonly selection: VersionSelection;
   readonly ui: HooksUi;
