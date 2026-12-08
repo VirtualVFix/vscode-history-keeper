@@ -6,7 +6,7 @@ import { META_SUFFIX, type VersionMeta } from '../../model';
 import type { ArchiveDirectory, ArchiveEntry } from '../archive/archives';
 import { entryFileName, entryFolder } from './archivePaths';
 import { parseVersionFileName, type ParsedVersionName } from './names';
-import { MAX_SIDECAR_BYTES, parseSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, parseSidecar, sidecarEntryTooLarge } from './sidecar';
 import { foldFolder, type VolumeRules } from './volume';
 
 /** A version entry of an archive, its name parsed. */
@@ -64,15 +64,11 @@ export class ArchiveIndex {
     return this.byName.get(entryName);
   }
 
-  /** The entry called `name`, if the archive holds one. */
-  entryNamed(name: string): ArchiveEntry | undefined {
-    return this.entries.get(name);
-  }
-
   /**
    * The meta of a version's sidecar entry, read once through `read` and kept. A version without one is a plain save, and
    * so is one whose sidecar can't be read or understood, with a warning naming `label`. A sidecar entry that records more
-   * than `MAX_SIDECAR_BYTES` is a plain save too, and is neither read nor inflated: its recorded size is checked first.
+   * than `MAX_SIDECAR_BYTES`, or stores more than `MAX_SIDECAR_STORED_BYTES`, is a plain save too, and is neither read nor
+   * inflated: its recorded sizes are checked first.
    */
   metaOf(version: IndexedVersion, label: string, read: (entry: ArchiveEntry) => Promise<Uint8Array>, log: Log): Promise<VersionMeta> {
     const entry = version.hasSidecar ? this.entries.get(version.entry.name + META_SUFFIX) : undefined;
@@ -89,7 +85,7 @@ export class ArchiveIndex {
 
   private async readMeta(entry: ArchiveEntry, label: string, read: (entry: ArchiveEntry) => Promise<Uint8Array>, log: Log): Promise<VersionMeta> {
     const sidecarPath = `${label}${META_SUFFIX}`;
-    if (entry.size > MAX_SIDECAR_BYTES) {
+    if (sidecarEntryTooLarge(entry)) {
       log.debug(`Didn't read the sidecar ${sidecarPath}: it is larger than ${MAX_SIDECAR_BYTES} bytes.`);
       return { kind: 'save' };
     }

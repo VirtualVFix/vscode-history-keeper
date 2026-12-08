@@ -2,6 +2,7 @@
 // tried again later, so the archive is listed and saves go into it once the reason is gone. Only an archive that can't
 // be rebuilt at all stays marked as damaged until its file changes.
 import * as assert from 'node:assert/strict';
+import { CENTRAL_HEADER_LENGTH, LOCAL_EXTRA_LENGTH } from '../../../src/core/archive/format';
 import { lockPathOf } from '../../../src/core/archive/names';
 import { tornZipBytes } from '../archive/lockTestKit';
 import { NOW_STAMP, harness, pathsOf, savedVersion, utf8, type ArchiveHarness } from './helpers';
@@ -96,6 +97,39 @@ describe('HistoryCore archives: a repair that failed for a passing reason (HK-42
       await listWithFileError(h);
       const outcome = savedVersion(await save(h, 'v1'));
       assert.equal(outcome.version.versionPath, `${ARCHIVE}/${ENTRY}`);
+    });
+  });
+
+  describe('a torn archive whose rebuilt directory would pass the read budget', () => {
+    /** Entries with names long enough that four of them need more directory than the budget allows. */
+    const LONG_BASE = 'n'.repeat(120);
+    const OVER_ENTRIES = [1, 2, 3, 4].map((day) => `src/${LONG_BASE}_2026120${day}100000.ts`);
+    const RECORD_BYTES = CENTRAL_HEADER_LENGTH + utf8(OVER_ENTRIES[0] ?? '').byteLength + LOCAL_EXTRA_LENGTH;
+
+    /** December's archive: four whole local entries and no directory, a torn append whose rebuild would hold four records. */
+    function overBudget(): ArchiveHarness {
+      const h = harness({ archive: { tunables: { readMaxDirectoryBytes: 3 * RECORD_BYTES } } });
+      h.fs.writeOutside(ARCHIVE, tornZipBytes(OVER_ENTRIES.map((name, i) => ({ name, data: `v${i}` }))));
+      return h;
+    }
+
+    it('HK-42: a second listing of the same unchanged archive does not take its lock or rewrite anything around it', async () => {
+      const h = overBudget();
+      await h.core.listVersions(SRC);
+      const before = h.fs.bytes(ARCHIVE);
+      h.archive.files.clearCalls();
+      await h.core.listVersions(SRC);
+      assert.deepEqual(h.archive.files.writesAround(ARCHIVE), []);
+      assert.deepEqual(h.fs.bytes(ARCHIVE), before, 'the archive is as it was');
+    });
+
+    it('HK-42: a save next to it stays plain without trying the archive again while its file is unchanged', async () => {
+      const h = overBudget();
+      await h.core.listVersions(SRC);
+      h.archive.files.clearCalls();
+      const outcome = savedVersion(await save(h, 'v1'));
+      assert.equal(outcome.version.versionPath, PLAIN);
+      assert.deepEqual(h.archive.files.writesAround(ARCHIVE), []);
     });
   });
 

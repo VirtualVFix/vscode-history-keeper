@@ -192,6 +192,14 @@ describe('HistoryCore archives: a plain pair and an archived pair with the same 
     assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
   });
 
+  it('HK-35: lists the plain pair as a row of its own when its sidecar is too large to read, next to the archived row of the same bytes', async () => {
+    const h = archived();
+    // Padded with spaces, which JSON allows after the value: one byte over the 64 KiB a sidecar may have.
+    const oversized = JSON.stringify({ kind: 'checkpoint', note: 'too large to read' }) + ' '.repeat(64 * 1024);
+    sideBySideLabeled(h, { text: 'same bytes', label: oversized }, { text: 'same bytes' });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
   it('HK-35: deletes the plain pair with the archived row when the archived sidecar only says save and the plain pair has none', async () => {
     const h = archived();
     sideBySideLabeled(h, { text: 'same bytes' }, { text: 'same bytes', label: sidecarText({ kind: 'save' }) });

@@ -10,6 +10,19 @@ export type SidecarResult = { readonly ok: true; readonly meta: VersionMeta } | 
  */
 export const MAX_SIDECAR_BYTES = 64 * 1024;
 
+/**
+ * The most bytes an archived sidecar entry may store, whatever size its record claims. The reader takes `compressedSize`
+ * bytes into memory before it inflates, and a record can claim a small `size` with a huge `compressedSize`. Deflate's
+ * worst case grows data by far less than 2x (stored blocks add about 5 bytes per 64 KiB), so a real sidecar of at most
+ * `MAX_SIDECAR_BYTES` never stores more than this.
+ */
+export const MAX_SIDECAR_STORED_BYTES = 2 * MAX_SIDECAR_BYTES;
+
+/** Whether an archived sidecar entry is too large to read: it records more than `MAX_SIDECAR_BYTES`, or stores more than `MAX_SIDECAR_STORED_BYTES`. */
+export function sidecarEntryTooLarge(entry: { readonly size: number; readonly compressedSize: number }): boolean {
+  return entry.size > MAX_SIDECAR_BYTES || entry.compressedSize > MAX_SIDECAR_STORED_BYTES;
+}
+
 /** The most code points of a note that are kept in memory and shown. The sidecar on disk is never cut. */
 export const MAX_NOTE_CODE_POINTS = 1000;
 

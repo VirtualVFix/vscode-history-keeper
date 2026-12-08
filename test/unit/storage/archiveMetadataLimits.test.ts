@@ -4,7 +4,7 @@
 import * as assert from 'node:assert/strict';
 import type { Version } from '../../../src/model';
 import { zipLayout, type ZipItem } from '../archive/lockTestKit';
-import { ALPHA, NOW, sidecarText, utf8, type ArchiveHarness } from './helpers';
+import { ALPHA, NOW, SECOND, sidecarText, stamp, utf8, type ArchiveHarness } from './helpers';
 import { archived, writePlain } from './intakeFakes';
 
 const ROOT = '/w/alpha/.history';
@@ -274,6 +274,66 @@ describe('HK-38: notes longer than 1,000 characters', () => {
     await h.core.listFiles(ALPHA);
     await h.core.listVersions(SRC);
     assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), sidecar);
+  });
+});
+
+describe('HK-38: archived sidecar entries that record a small size but store a lot', () => {
+  /** The most bytes a sidecar entry may store: twice the bytes of a sidecar that is read (the manager's bound). */
+  const STORED_LIMIT = 2 * SIDECAR_LIMIT;
+  /** The size the forged record claims. */
+  const CLAIMED_SIZE = 10;
+
+  /**
+   * Plants December's archive with `main.ts`'s version and a sidecar entry that stores `stored` bytes while its directory
+   * record claims `CLAIMED_SIZE`, as a project-supplied archive can. Returns where the sidecar entry starts.
+   */
+  function plantForged(h: ArchiveHarness, entry: string, stored: number): number {
+    const layout = zipLayout([
+      { name: entry, data: 'main, archived' },
+      { name: entry + META, data: paddedSidecar(stored) },
+    ]);
+    const bytes = new Uint8Array(layout.bytes);
+    // The second central record follows the first (46 bytes and the name); its uncompressed size is at offset 24.
+    const secondRecord = layout.directoryOffset + 46 + utf8(entry).byteLength;
+    new DataView(bytes.buffer).setUint32(secondRecord + 24, CLAIMED_SIZE, true);
+    h.fs.writeOutside(ARCHIVE, bytes);
+    const [, sidecarOffset] = layout.offsets;
+    assert.ok(sidecarOffset !== undefined, 'setup: the sidecar entry has no offset');
+    return sidecarOffset;
+  }
+
+  it('HK-38: lists the version with the default label and never reads a sidecar entry that stores more than twice 64 KiB', async () => {
+    const h = archived();
+    const offset = plantForged(h, ENTRY, STORED_LIMIT + 1);
+    assertDefaultLabel(await listedInProject(h, ARCHIVED));
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'the listing read the sidecar entry');
+  });
+
+  it('HK-38: gives versionAt the default label and never reads a sidecar entry that stores more than twice 64 KiB', async () => {
+    const h = archived();
+    const offset = plantForged(h, ENTRY, STORED_LIMIT + 1);
+    assertDefaultLabel(await h.core.versionAt(ARCHIVED));
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'versionAt read the sidecar entry');
+  });
+
+  it('HK-38: a held save never reads a same-second sidecar entry that stores more than twice 64 KiB, and takes it for a plain version', async () => {
+    const h = archived({ settings: { mergeWindow: 5 } });
+    const heldEntry = `src/main_${stamp(2026, 12, 4, 12, 0, 2)}.ts`;
+    h.now = NOW;
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('first'), time: NOW });
+    h.now = NOW + 2 * SECOND + 400;
+    await h.core.saveVersion(SRC, { kind: 'save', content: utf8('held'), time: NOW + 2 * SECOND + 400 });
+    const offset = plantForged(h, heldEntry, STORED_LIMIT + 1);
+    h.archive.files.clearCalls();
+    await h.core.flushHeld();
+    assert.equal(readsAt(h, ARCHIVE, offset), 0, 'the locked check read the sidecar entry');
+  });
+
+  it('HK-38: still reads a sidecar entry that stores exactly twice 64 KiB while it records a small size', async () => {
+    const h = archived();
+    const offset = plantForged(h, ENTRY, STORED_LIMIT);
+    await listedInProject(h, ARCHIVED);
+    assert.ok(readsAt(h, ARCHIVE, offset) > 0, 'the listing did not look at the sidecar entry');
   });
 });
 

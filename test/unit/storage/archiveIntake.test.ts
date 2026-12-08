@@ -2063,3 +2063,77 @@ describe('HK-47: a pair that changed between the sweep selection and the load', 
     assert.deepEqual(await checkpointEntries(h), [AG_ENTRY, AG_ENTRY + META]);
   });
 });
+
+// HK-37: a pair is read only as long as it was measured.
+
+describe('HK-37: a pair that changed size between the measure and the read', () => {
+  /** Runs `action` once, right before the first read of `filePath`: after the batch measured it by stat. */
+  function beforeReadOf(h: ArchiveHarness, filePath: string, action: () => void): { readonly ran: () => boolean } {
+    let ran = false;
+    h.fs.onNext(
+      'readFile',
+      (call) => call.path === filePath,
+      () => {
+        ran = true;
+        action();
+      },
+    );
+    return { ran: () => ran };
+  }
+
+  /** The entry names of the November archive, none when it was never written. */
+  async function novemberNames(h: ArchiveHarness): Promise<string[]> {
+    return (await h.archive.names(NOVEMBER)) ?? [];
+  }
+
+  it('HK-37: leaves a version plain that grew between the measure and the read, and writes nothing of it to the archive', async () => {
+    const h = archived();
+    seed(h, [MAIN_NOV]);
+    const hook = beforeReadOf(h, MAIN_NOV.plain, () => h.fs.writeOutside(MAIN_NOV.plain, `${MAIN_NOV.text}, and then a lot more than it was`));
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the version was never read');
+    assert.equal(h.fs.text(MAIN_NOV.plain), `${MAIN_NOV.text}, and then a lot more than it was`);
+    assert.deepEqual(await novemberNames(h), []);
+  });
+
+  it("HK-37: leaves a pair plain when its sidecar grew between the measure and the read", async () => {
+    const h = archived();
+    seed(h, [MAIN_DEC]);
+    const grown = `${LABEL}${' '.repeat(200)}`;
+    const hook = beforeReadOf(h, MAIN_DEC.plain + META, () => h.fs.writeOutside(MAIN_DEC.plain + META, grown));
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the sidecar was never read');
+    assert.equal(h.fs.text(MAIN_DEC.plain), MAIN_DEC.text);
+    assert.equal(h.fs.text(MAIN_DEC.plain + META), grown);
+    assert.deepEqual((await h.archive.names(ARCHIVE)) ?? [], []);
+  });
+
+  it('HK-37: says at debug level that it skipped the pair, by its path', async () => {
+    const h = archived();
+    seed(h, [MAIN_NOV]);
+    beforeReadOf(h, MAIN_NOV.plain, () => h.fs.writeOutside(MAIN_NOV.plain, `${MAIN_NOV.text}, and then a lot more than it was`));
+    await h.core.migrate();
+    assert.ok(h.log.debugs.includes(`Skipped ${MAIN_NOV.plain}: its size changed since it was measured.`), JSON.stringify(h.log.debugs));
+  });
+
+  it('HK-37: still moves the other pairs of the same month when one grew', async () => {
+    const h = archived();
+    seed(h, [MAIN_DEC, UTIL_DEC, README_DEC]);
+    beforeReadOf(h, README_DEC.plain, () => h.fs.writeOutside(README_DEC.plain, `${README_DEC.text}, and then a lot more than it was`));
+    await h.core.migrate();
+    assert.equal(h.fs.isFile(README_DEC.plain), true);
+    assert.deepEqual([...((await h.archive.names(ARCHIVE)) ?? [])].sort(), expectedNames([MAIN_DEC, UTIL_DEC], ARCHIVE));
+    assertPlainGone(h, [MAIN_DEC, UTIL_DEC]);
+  });
+
+  it('HK-37: still moves a pair whose files are as they were measured', async () => {
+    const h = archived();
+    seed(h, [MAIN_NOV]);
+    const hook = beforeReadOf(h, MAIN_NOV.plain, () => undefined);
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the version was never read');
+    assert.equal(h.fs.isFile(MAIN_NOV.plain), false);
+    assert.deepEqual(await novemberNames(h), [MAIN_NOV.entry]);
+    assert.equal(await h.archive.text(NOVEMBER, MAIN_NOV.entry), MAIN_NOV.text);
+  });
+});

@@ -199,7 +199,7 @@ describe('HK-31: a move of archived versions into plain files of another root', 
   it('HK-31: keeps the moved versions in the source archives when the sync of the new destination folder fails', async () => {
     const { h, disk } = seeded();
     disk.failFolderSyncs(`${BETA_ROOT}/src`);
-    await h.core.moveHistory(SRC, BETA_SRC).catch(() => undefined);
+    await h.core.moveHistory(SRC, BETA_SRC);
     assert.deepEqual(
       { december: await h.archive.names(ARCHIVE), november: await h.archive.names(NOVEMBER) },
       { december: [T2_ENTRY, T2_ENTRY + META, `src/util_${T2}.ts`], november: [NOV_ENTRY] },
@@ -207,10 +207,39 @@ describe('HK-31: a move of archived versions into plain files of another root', 
     assert.deepEqual(disk.violations, []);
   });
 
+  it('HK-31 names each source archive that stays, and goes on to the next one, when the sync of the new destination folder fails', async () => {
+    const { h, disk } = seeded();
+    disk.failFolderSyncs(`${BETA_ROOT}/src`);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    for (const archivePath of [NOVEMBER, ARCHIVE]) {
+      assert.notDeepEqual(
+        h.log.warnings.filter((line) => line.includes(archivePath) && line.includes('its versions stay here')),
+        [],
+        `no warning says that ${archivePath} keeps its versions`,
+      );
+    }
+  });
+
+  it('HK-31 still moves the next source archive when the sync of the new destination folder fails once', async () => {
+    const { h, disk } = seeded();
+    // November is the first archive the move lands; the failure is the only one, so December lands after it.
+    h.fs.failNext('syncFolder', (call) => call.path === `${BETA_ROOT}/src`);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(
+      { december: await h.archive.names(ARCHIVE), november: await h.archive.names(NOVEMBER) },
+      { december: [`src/util_${T2}.ts`], november: [NOV_ENTRY] },
+    );
+    assert.notDeepEqual(
+      h.log.warnings.filter((line) => line.includes(NOVEMBER) && line.includes('its versions stay here')),
+      [],
+    );
+    assert.deepEqual(disk.violations, []);
+  });
+
   it('HK-31: keeps the moved versions in the source archives when the sync of the destination storage root fails', async () => {
     const { h, disk } = seeded();
     disk.failFolderSyncs(BETA_ROOT);
-    await h.core.moveHistory(SRC, BETA_SRC).catch(() => undefined);
+    await h.core.moveHistory(SRC, BETA_SRC);
     assert.deepEqual(
       { december: await h.archive.names(ARCHIVE), november: await h.archive.names(NOVEMBER) },
       { december: [T2_ENTRY, T2_ENTRY + META, `src/util_${T2}.ts`], november: [NOV_ENTRY] },

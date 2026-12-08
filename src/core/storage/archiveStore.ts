@@ -18,7 +18,7 @@ import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf,
 import type { HistoryFileSystem } from './fileSystem';
 import { buildVersion } from './versionFolder';
 import { newestFirst, sameBytes } from './rules';
-import { MAX_SIDECAR_BYTES, parseSidecar, sameMeta, serializeSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, parseSidecar, sameMeta, serializeSidecar, sidecarEntryTooLarge } from './sidecar';
 import { foldFolder, VolumeCache, type VolumeRules } from './volume';
 
 /** What the store needs to keep versions in monthly archives. Without it the store reads and writes plain versions only. */
@@ -384,7 +384,9 @@ export class ArchiveStore {
   /**
    * A broken archive read again after a rebuild, where the store may write it. Undefined, with a warning, when that fails
    * or isn't allowed. Only a verdict about the file is remembered (it is `broken` or `unreadable` after the rebuild's own
-   * look): a lock another window held or a file error is gone later, so the next read tries again.
+   * look, or the rebuilt directory is `full`: more than a reader accepts, which depends on the bytes alone and costs a lock
+   * and a scan of every local header to find out): a lock another window held or a file error is gone later, so the next
+   * read tries again. A `full` can only come from the rebuild here, never from an append, which this method doesn't run.
    */
   private async rebuilt(archivePath: string): Promise<ArchiveDirectory | undefined> {
     const root = this.deps.path.dirname(archivePath);
@@ -395,7 +397,7 @@ export class ArchiveStore {
           await this.archives.recover(archivePath);
           return await this.archives.read(archivePath);
         } catch (error) {
-          if (error instanceof ArchiveError && (error.kind === 'broken' || error.kind === 'unreadable')) {
+          if (error instanceof ArchiveError && (error.kind === 'broken' || error.kind === 'unreadable' || error.kind === 'full')) {
             this.unrebuildable.set(archivePath, stamp);
           }
           this.deps.log.debug(`Couldn't rebuild ${archivePath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -599,12 +601,20 @@ export class ArchiveStore {
     return newestFirst([...kept, ...archived.map((found) => found.version)]);
   }
 
-  /** Whether one of `archived` holds the bytes and the label of the plain `version`. Reads the plain file only when a size and a label match. */
+  /**
+   * Whether one of `archived` holds the bytes and the label of the plain `version`. Reads the plain file only when a size
+   * and a label match. A plain sidecar that is no file or is too large to read is no label to compare, as in `plainTwinOf`:
+   * the pair is its own row, so a delete of the archived row, which keeps that pair, doesn't leave it hidden.
+   */
   private async hasTwin(version: Version, archived: readonly ArchivedVersion[]): Promise<boolean> {
     const { fs } = this.deps;
     const stat = await fs.stat(version.versionPath);
     const candidates = archived.filter((found) => found.entry.size === stat?.size && sameMeta(found.version, version));
     if (candidates.length === 0) {
+      return false;
+    }
+    const sidecar = await fs.stat(version.versionPath + META_SUFFIX);
+    if (sidecar !== undefined && (sidecar.type !== 'file' || sidecar.size > MAX_SIDECAR_BYTES)) {
       return false;
     }
     let bytes: Uint8Array;
@@ -841,7 +851,7 @@ export class ArchiveStore {
 
   /** The label a sidecar entry gives: `save` for one that is too large, can't be read or doesn't parse, as in a listing. */
   private async metaOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta> {
-    if (sidecar.size > MAX_SIDECAR_BYTES) {
+    if (sidecarEntryTooLarge(sidecar)) {
       return { kind: 'save' };
     }
     try {

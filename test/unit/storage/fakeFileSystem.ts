@@ -68,6 +68,8 @@ interface RenameGap {
 interface PartialWrite {
   readonly match: (filePath: string, data: Uint8Array) => boolean;
   readonly before: (() => void) | undefined;
+  /** The errno code the error carries, or none for the plain EIO one. */
+  readonly code: string | undefined;
 }
 
 /** An outside change that runs once, right before the first call it matches. */
@@ -75,6 +77,14 @@ interface Interleave {
   readonly ops: readonly FsOperation[];
   readonly match: (call: FsCall) => boolean;
   readonly action: () => void;
+}
+
+/** The error of a write that stopped part way: EIO without a `code`, or the errno the test asked for. */
+function partialWriteError(partial: PartialWrite, filePath: string): Error {
+  if (partial.code === undefined) {
+    return new Error(`EIO: injected write failure part way: ${filePath}`);
+  }
+  return Object.assign(new Error(`${partial.code}: injected write failure part way: ${filePath}`), { code: partial.code });
 }
 
 const encoder = new TextEncoder();
@@ -317,10 +327,11 @@ export class FakeFileSystem implements HistoryFileSystem {
   /**
    * Makes the next `writeFile` that `match` accepts, by path and bytes, stop part way, as a write to a full or lost disk
    * does: `before` runs first (an outside change, like `onNext`), then the first half of the bytes lands at the path and
-   * the call rejects. Those bytes stay. Matching by bytes finds a payload whatever name the code writes it under.
+   * the call rejects. Those bytes stay. Matching by bytes finds a payload whatever name the code writes it under. With
+   * `code` the error carries that errno code (ENOSPC for a full disk); without it, it is the plain EIO one.
    */
-  failWritePartWay(match: (filePath: string, data: Uint8Array) => boolean, before?: () => void): void {
-    this.partialWrites.push({ match, before });
+  failWritePartWay(match: (filePath: string, data: Uint8Array) => boolean, before?: () => void, code?: string): void {
+    this.partialWrites.push({ match, before, code });
   }
 
   /**
@@ -366,7 +377,7 @@ export class FakeFileSystem implements HistoryFileSystem {
     const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
     this.files.set(this.key(filePath), { data: written, mtime: this.tick(), name: existing?.name ?? this.real(filePath) });
     if (partial !== undefined) {
-      throw new Error(`EIO: injected write failure part way: ${filePath}`);
+      throw partialWriteError(partial, filePath);
     }
   }
 
@@ -593,7 +604,7 @@ export class FakeFileSystem implements HistoryFileSystem {
     const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
     this.files.set(this.fold(at), { data: written, mtime: this.tick(), name: at });
     if (partial !== undefined) {
-      throw new Error(`EIO: injected write failure part way: ${filePath}`);
+      throw partialWriteError(partial, filePath);
     }
   }
 

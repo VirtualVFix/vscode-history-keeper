@@ -4,6 +4,7 @@
 // bytes stays under the old name and is named (HK-06, HK-07); a locked archive keeps its entries; an untrusted source
 // root refuses the whole rename; a destination that takes no archives gets plain pairs.
 import * as assert from 'node:assert/strict';
+import type { StorageTarget } from '../../../src/contracts';
 import type { ProjectInfo } from '../../../src/model';
 import { zipBytes, type ZipItem } from '../archive/lockTestKit';
 import { ARCHIVE_WRITE_OPS, portError, type ArchiveCall } from './fakeArchiveFiles';
@@ -1051,6 +1052,107 @@ describe('HistoryCore archives: a rename into a storage root that the move creat
     assert.notDeepEqual(syncsOf(h, BETA_PARENT), [], 'setup: the move never synced the folder above the root');
     assert.deepEqual(await namesIn(h, ARCHIVE), [entry('main', T2), entry('util', T2)].sort());
     assert.notDeepEqual(warningsNaming(h, ARCHIVE, 'its versions stay here'), []);
+  });
+
+  it('HK-31 syncs the folder above a root that the plain moves create before it removes a plain or an archived source', async () => {
+    const h = seeded();
+    const plainSource = plainAt('main', T1);
+    h.fs.writeOutside(plainSource, 'plain one');
+    h.fs.writeOutside(plainSource + META, CHECKPOINT);
+    const archiveBefore = h.fs.bytes(ARCHIVE);
+    // What the sources look like at the moment the folder above the new root is synced for the first time.
+    let atSync: { plainStillThere: boolean; archiveWhole: boolean } | undefined;
+    h.archive.files.before = (call: ArchiveCall): void => {
+      if (atSync === undefined && call.op === 'syncFolder' && call.path === BETA_PARENT) {
+        const archiveNow = h.fs.bytes(ARCHIVE);
+        atSync = {
+          plainStillThere: h.fs.isFile(plainSource) && h.fs.isFile(plainSource + META),
+          archiveWhole: archiveBefore !== undefined && archiveNow !== undefined && Buffer.from(archiveBefore).equals(Buffer.from(archiveNow)),
+        };
+      }
+    };
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.equal(h.fs.text(`${BETA_ROOT}/src/main_${T1}.ts`), 'plain one', 'setup: the plain version should have moved to beta');
+    assert.deepEqual(await namesIn(h, BETA_ARCHIVE), [entry('main', T2)], 'setup: the archived version should have landed in beta');
+    assert.deepEqual(atSync, { plainStillThere: true, archiveWhole: true });
+  });
+});
+
+describe('HistoryCore archives: a storage move into a root that does not exist yet (HK-31)', () => {
+  const NEXT = '/data2';
+  /** A storage folder under a folder that doesn't exist either: the root, and the folder it sits in, are both new. */
+  const DEEP = `${NEXT}/deep`;
+  const SOURCE_ROOT = `${DATA}/alpha-${ALPHA_HASH}`;
+  const NEXT_ROOT = `${NEXT}/alpha-${ALPHA_HASH}`;
+  const SOURCE_NOVEMBER = `${SOURCE_ROOT}/history-2026-11.zip`;
+  const SOURCE_DECEMBER = `${SOURCE_ROOT}/history-2026-12.zip`;
+  const NEXT_NOVEMBER = `${NEXT_ROOT}/history-2026-11.zip`;
+  const NEXT_DECEMBER = `${NEXT_ROOT}/history-2026-12.zip`;
+
+  /** A window in folder mode under /data: alpha's root holds its project.json and, unless `empty`, November's archive. /data2 has no root of alpha's. */
+  function folderWindow(empty = false): ArchiveHarness {
+    const h = archived({
+      settings: { storageMode: 'folder', storageFolder: DATA },
+      moveJournal: { read: (): unknown => undefined, write: (): Promise<void> => Promise.resolve() },
+    });
+    h.fs.writeOutside(`${SOURCE_ROOT}/project.json`, identity(ALPHA));
+    if (!empty) {
+      h.archive.plant(SOURCE_NOVEMBER, [{ name: entry('main', T_NOV), data: 'november' }]);
+    }
+    return h;
+  }
+
+  /** Switches the window's storage folder to `folder` (/data2 unless given) with Move. */
+  function moveToNext(h: ArchiveHarness, folder = NEXT): Promise<unknown> {
+    const target: StorageTarget = { mode: 'folder', folder };
+    h.settings = { ...h.settings, storageFolder: folder };
+    return h.core.applyStorageSettings(true, target);
+  }
+
+  /** The places in the archive port's call record where the folder `folder` was synced. */
+  function syncsOf(h: ArchiveHarness, folder: string): number[] {
+    return h.archive.files.calls.flatMap((call, at) => (call.op === 'syncFolder' && call.path === folder ? [at] : []));
+  }
+
+  it('HK-31 syncs the folder above the new root before the published source archive is deleted', async () => {
+    const h = folderWindow();
+    await moveToNext(h);
+    assert.ok(h.fs.isFile(NEXT_NOVEMBER) && !h.fs.isFile(SOURCE_NOVEMBER), 'setup: the archive should have moved to /data2');
+    const deleted = h.archive.files.calls.findIndex((call) => call.op === 'unlink' && call.path === SOURCE_NOVEMBER);
+    const [synced] = syncsOf(h, NEXT);
+    assert.ok(deleted >= 0, 'setup: the source archive should have been deleted');
+    assert.ok(synced !== undefined && synced < deleted, `no syncFolder of ${NEXT} before the source archive was deleted`);
+  });
+
+  it('HK-31 syncs every new folder above the root, deepest first, before the published source archive is deleted', async () => {
+    const h = folderWindow();
+    await moveToNext(h, DEEP);
+    assert.ok(h.fs.isFile(`${DEEP}/alpha-${ALPHA_HASH}/history-2026-11.zip`) && !h.fs.isFile(SOURCE_NOVEMBER), 'setup: the archive should have moved under /data2/deep');
+    const deleted = h.archive.files.calls.findIndex((call) => call.op === 'unlink' && call.path === SOURCE_NOVEMBER);
+    const [deepSynced] = syncsOf(h, DEEP);
+    const [nextSynced] = syncsOf(h, NEXT);
+    assert.ok(deleted >= 0, 'setup: the source archive should have been deleted');
+    assert.ok(deepSynced !== undefined && nextSynced !== undefined, `${DEEP} and ${NEXT} must both be synced`);
+    assert.ok(deepSynced < nextSynced && nextSynced < deleted, `expected ${DEEP}, then ${NEXT}, then the deletion; got ${deepSynced}, ${nextSynced}, ${deleted}`);
+  });
+
+  it('HK-31 does not sync the folder above a destination root that existed before the move', async () => {
+    const h = folderWindow();
+    h.fs.writeOutside(`${NEXT_ROOT}/project.json`, identity(ALPHA));
+    await moveToNext(h);
+    assert.ok(h.fs.isFile(NEXT_NOVEMBER) && !h.fs.isFile(SOURCE_NOVEMBER), 'setup: the archive should have moved to /data2');
+    assert.deepEqual(syncsOf(h, NEXT), []);
+  });
+
+  it('HK-31 names the archive that stays when a merge into the destination archive cannot sync the destination root', async () => {
+    const h = folderWindow(true);
+    h.archive.plant(SOURCE_DECEMBER, [{ name: entry('main', T2), data: 'source two' }]);
+    h.fs.writeOutside(`${NEXT_ROOT}/project.json`, identity(ALPHA));
+    h.archive.plant(NEXT_DECEMBER, [{ name: entry('other', T1), data: 'dest other' }]);
+    h.archive.files.failNext('syncFolder', NEXT_ROOT, portError('EIO', 'syncFolder', NEXT_ROOT));
+    await moveToNext(h).catch(() => undefined);
+    assert.deepEqual(await namesIn(h, SOURCE_DECEMBER), [entry('main', T2)], 'the source archive must keep its version');
+    assert.notDeepEqual(warningsNaming(h, SOURCE_DECEMBER, 'its versions stay here'), []);
   });
 });
 

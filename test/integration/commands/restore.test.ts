@@ -760,7 +760,10 @@ describe('restore commands', () => {
     });
   });
 
-  describe('Restore Version... of a file that gets no history', () => {
+  describe('Restore Version... of a file that gets no history', function () {
+    // Two waits of up to 12 s for a setting to reach a loaded 1.81 window can follow each other in one test: past mocha's
+    // 20 s default, a slow run would fail on the timeout instead of the setup step that names what didn't happen.
+    this.timeout(40000);
     const WITHOUT_COPY = 'Restore Without a Copy';
     const KEEP_COPY = 'Restore and Keep a Copy';
 
@@ -905,7 +908,7 @@ describe('restore commands', () => {
       await waitFor(
         () => (workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
         'the exclude setting to reach this window',
-        // Under mocha's 20 s test timeout, so a slow setting still fails with this message.
+        // Well under this suite's 40 s test timeout, so a slow setting still fails with this message.
         12000,
       );
     }

@@ -584,12 +584,20 @@ export class ArchiveIntake {
     }
   }
 
-  /** The bytes of a measured pair, or undefined when a file is gone or can't be read, or (a sweep pair) is no longer the agent pair that was selected: the pair is left for the next pass. */
-  private async load({ pair, version }: MeasuredPair): Promise<LoadedPair | undefined> {
+  /**
+   * The bytes of a measured pair, or undefined when a file is gone or can't be read, when a file is not the size it was
+   * measured at (it was grouped by that size, so reading it whole could pass the batch budget), or (a sweep pair) is no
+   * longer the agent pair that was selected: the pair is left for the next pass.
+   */
+  private async load({ pair, version, sidecar: sidecarStat }: MeasuredPair): Promise<LoadedPair | undefined> {
     const { fs } = this.deps;
     try {
       const data = await fs.readFile(pair.versionPath);
       const sidecar = pair.sidecarPath === undefined ? undefined : await fs.readFile(pair.sidecarPath);
+      if (data.byteLength !== version.size || (sidecar !== undefined && sidecar.byteLength !== sidecarStat?.size)) {
+        this.deps.log.debug(`Skipped ${pair.versionPath}: its size changed since it was measured.`);
+        return undefined;
+      }
       if (pair.agentSeen !== undefined && !(await this.stillAgentPair(pair, pair.agentSeen, sidecar))) {
         this.deps.log.debug(`Skipped ${pair.versionPath}: it is no longer the agent pair the sweep selected.`);
         return undefined;

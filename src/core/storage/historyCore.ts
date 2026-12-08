@@ -32,7 +32,7 @@ import { parseArchiveFileName } from '../archive/names';
 import { historyVerdict } from '../rules/historyRules';
 import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, windowKey, type OpenWindow } from '../rules/versionWindow';
 import { ArchiveIntake, batchesOf, INTAKE_CHUNK_SIZE, QUIET_MS, type IntakeKind, type PlainPair } from './archiveIntake';
-import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer } from './archiveMoves';
+import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer, type RootBirth } from './archiveMoves';
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
@@ -706,10 +706,16 @@ export class HistoryCore {
         // What moved here so far: kept outside the `try`, so a failure part way still leaves what moved before it known.
         const here = { folder: false, file: false };
         try {
+          // Whether the destination root is new is decided before anything writes to it: the plain moves below create it.
+          const birth = this.mover === undefined ? undefined : await this.mover.birthOf(to.storageRoot);
+          if (this.mover !== undefined && birth?.pending === true && from.storageRoot !== to.storageRoot && (await this.holdsPlainHistory(from, type))) {
+            // A plain move removes its source by renaming it into the root: the root's name is durable before the first one goes.
+            await this.mover.createRoot(to.storageRoot, birth);
+          }
           here.folder = type !== 'file' && (await moveFolderVersions(this.folderDeps, from, to));
           here.file = type !== 'directory' && (await moveFileVersions(this.folderDeps, await this.plainVersionsAt(from), from, to));
           // The plain versions moved first: they are the ones a rename can't lose, and the archived ones take their locks one by one.
-          await this.moveArchivedHistory(oldPath, newPath, type, from, to, here);
+          await this.moveArchivedHistory(oldPath, newPath, type, from, to, here, birth);
         } catch (error) {
           // A place that fails must not keep the others from moving: the history would sit under two names. The first
           // failure is thrown once they are done.
@@ -1163,11 +1169,20 @@ export class HistoryCore {
     return false;
   }
 
+  /** Whether the place `from` holds plain history that a rename of the file or folder moves: versions of the file, or the folder's own storage folder. */
+  private async holdsPlainHistory(from: FileLocation, type: EntryType | undefined): Promise<boolean> {
+    if (type !== 'directory' && (await this.plainVersionsAt(from)).length > 0) {
+      return true;
+    }
+    return type !== 'file' && (await this.fs.stat(this.path.join(from.versionDir, this.path.basename(from.sourcePath)))) !== undefined;
+  }
+
   /**
    * Moves the archived versions of the file or folder at `oldPath` that one place of its root holds: renamed in their
    * archives when the new path is in the same storage root, else into the other root's archives, or into plain files where
    * that root takes no archives (`storage.archive` off, or a root this window may not write). Records which kinds moved in
-   * `moved` as it goes, so a failure part way still says what moved before it.
+   * `moved` as it goes, so a failure part way still says what moved before it. `birth` says whether the destination root
+   * was missing before the rename began.
    */
   private async moveArchivedHistory(
     oldPath: string,
@@ -1176,9 +1191,10 @@ export class HistoryCore {
     from: FileLocation,
     to: FileLocation,
     moved: { folder: boolean; file: boolean },
+    birth: RootBirth | undefined,
   ): Promise<void> {
     const { archiveStore: store, mover } = this;
-    if (store === undefined || mover === undefined) {
+    if (store === undefined || mover === undefined || birth === undefined) {
       return;
     }
     const takesArchives = this.deps.settings().storageArchive === 'monthly' && mover.mayChange(to.storageRoot);
@@ -1186,7 +1202,7 @@ export class HistoryCore {
       const count =
         from.storageRoot === to.storageRoot
           ? await mover.renameWithin(from.storageRoot, renamer)
-          : await mover.moveAcross(from.storageRoot, to.storageRoot, renamer, takesArchives);
+          : await mover.moveAcross(from.storageRoot, to.storageRoot, renamer, takesArchives, birth);
       moved[kind] ||= count > 0;
     }
   }
@@ -1202,8 +1218,14 @@ export class HistoryCore {
       return moveStorageRoot(this.folderDeps, move);
     }
     const holdsArchiveFiles = (await this.fs.readDirectory(move.from)).some(([name, type]) => isArchiveFile(name, type));
+    // Whether `to` is new is decided before the plain merge creates it (it does, entry by entry, while archives follow).
+    const birth = await mover.birthOf(move.to);
+    if (holdsArchiveFiles && birth.pending && move.from !== move.to && !isInside(move.to, move.from, this.path)) {
+      // The plain entries leave `from` by rename, and the archives after them: the root's name is durable before the first goes.
+      await mover.createRoot(move.to, birth);
+    }
     const moved = await moveStorageRoot(this.folderDeps, { ...move, ctx: { ...move.ctx, skipTop: isArchiveFile, entryByEntry: holdsArchiveFiles } });
-    await mover.moveArchiveFiles(move.from, move.to, move.ctx.left);
+    await mover.moveArchiveFiles(move.from, move.to, move.ctx.left, birth);
     return moved;
   }
 

@@ -526,6 +526,102 @@ describe('HistoryCore unpack: a plain file already at the path (HK-01)', () => {
   });
 });
 
+describe('HistoryCore unpack: an exclusive create that fails where the volume has no hard links (HK-01)', () => {
+  const target = plainMain(T_DEC2);
+
+  /** December with one version of main.ts, on a volume that refuses the hard link that publishes it. */
+  function withoutHardLinks(): ArchiveHarness {
+    const h = archived();
+    h.archive.plant(DECEMBER, [{ name: mainEntry(T_DEC2), data: 'archived' }]);
+    h.fs.failNext('linkNew', (call: FsCall) => call.to === target, 'EPERM');
+    return h;
+  }
+
+  /** Whether the exclusive create of the version's name was reached, so a test knows its failure was armed on the right path. */
+  function created(h: ArchiveHarness): boolean {
+    return h.fs.callsOf('createNew').some((call) => call.path === target);
+  }
+
+  /** The state a later Unpack needs: nothing at the name, the version still in the archive. */
+  async function assertNothingLeft(h: ArchiveHarness): Promise<void> {
+    assert.equal(h.fs.isFile(target), false, 'a partial or unflushed file stays at the version name');
+    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2)]);
+  }
+
+  /** A second Unpack on the same disk: the version must come out with its bytes and no conflict. */
+  async function assertRetryUnpacks(h: ArchiveHarness): Promise<void> {
+    const report = await h.core.unpack();
+    assert.deepEqual({ extracted: report.extracted, left: [...report.left] }, { extracted: 1, left: [] });
+    assert.equal(h.fs.text(target), 'archived');
+    assert.equal(h.fs.isFile(DECEMBER), false);
+  }
+
+  it('HK-01: leaves no file at the version name when the exclusive create stops part way (ENOSPC), and keeps the version in the archive', async () => {
+    const h = withoutHardLinks();
+    h.fs.failWritePartWay((filePath) => filePath === target, undefined, 'ENOSPC');
+    await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    await assertNothingLeft(h);
+  });
+
+  it('HK-01: still reports the failed exclusive create in left, with its error', async () => {
+    const h = withoutHardLinks();
+    h.fs.failWritePartWay((filePath) => filePath === target, undefined, 'ENOSPC');
+    const report = await h.core.unpack();
+    assert.deepEqual([...report.left], [through(DECEMBER, mainEntry(T_DEC2))]);
+    const [line = ''] = warningsNaming(h, through(DECEMBER, mainEntry(T_DEC2)));
+    assert.ok(line.includes('ENOSPC'), JSON.stringify(h.log.warnings));
+  });
+
+  it('HK-01: unpacks the version on the next run after an exclusive create stopped part way', async () => {
+    const h = withoutHardLinks();
+    h.fs.failWritePartWay((filePath) => filePath === target, undefined, 'ENOSPC');
+    await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    await assertRetryUnpacks(h);
+  });
+
+  it('HK-01: leaves no file at the version name when flushing the exclusively created file fails, and keeps the version in the archive', async () => {
+    const h = withoutHardLinks();
+    h.fs.failNext('syncFile', (call: FsCall) => call.path === target);
+    const report = await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    await assertNothingLeft(h);
+    assert.deepEqual([...report.left], [through(DECEMBER, mainEntry(T_DEC2))]);
+  });
+
+  it('HK-01: unpacks the version on the next run after flushing the exclusively created file failed', async () => {
+    const h = withoutHardLinks();
+    h.fs.failNext('syncFile', (call: FsCall) => call.path === target);
+    await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    await assertRetryUnpacks(h);
+  });
+
+  it('HK-01: leaves a file that another writer put at the name after the failure, and says why at debug level', async () => {
+    const h = withoutHardLinks();
+    h.fs.failWritePartWay((filePath) => filePath === target, undefined, 'ENOSPC');
+    h.fs.onNext('readFile', (call: FsCall) => call.path === target, () => h.fs.writeOutside(target, 'arrived late'));
+    await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    assert.equal(h.fs.text(target), 'arrived late', 'a file that is not ours was deleted');
+    assert.ok(
+      h.log.debugs.some((line) => line.includes(target)),
+      JSON.stringify(h.log.debugs),
+    );
+  });
+
+  it('HK-01: deletes nothing at the name when the exclusive create finds it taken', async () => {
+    const h = withoutHardLinks();
+    const arrival = arriveAtPublish(h, target, () => h.fs.writeOutside(target, 'arrived late'));
+    await h.core.unpack();
+    assert.ok(arrival.ran(), 'setup: nothing arrived at the publish of the version');
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    assert.equal(h.fs.text(target), 'arrived late');
+    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2)]);
+  });
+});
+
 describe("HistoryCore unpack: a sidecar path taken by another label", () => {
   const FOREIGN_META = sidecarText({ kind: 'checkpoint', note: 'someone else' });
 

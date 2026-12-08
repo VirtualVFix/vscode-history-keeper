@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import type { PlatformPath } from 'node:path';
 import { isInside } from './layout';
 import { tempFileName } from './names';
+import { sameBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
 import type { FolderDeps } from './versionFolder';
 
@@ -63,8 +64,10 @@ export async function syncFolders(deps: FolderDeps, folders: Iterable<string>): 
  * Puts `data` at `to` only where nothing is, bound to that exact name: writes it to a staged name that only this call owns,
  * flushes it, and gives it the name `to` with a hard link, which fails when anything (a file, a folder, a link) is there and
  * never goes into a folder. Where the volume has no hard links (EPERM, ENOTSUP, ENOSYS), `to` is created exclusively with the
- * bytes instead and flushed. The staged name is deleted either way. Returns 'taken', with nothing changed at `to`, when
- * something is there; any other failure is rethrown. Unlike `placeNew`, there is no gap between a check and the publish.
+ * bytes instead and flushed; when that create or flush fails, the file this call created is deleted again (when it is still
+ * ours), so only a crash leaves a partial file at `to`. The staged name is deleted either way. Returns 'taken', with nothing
+ * changed at `to`, when something is there; any other failure is rethrown. Unlike `placeNew`, there is no gap between a
+ * check and the publish.
  */
 export async function publishNew(deps: FolderDeps, to: string, data: Uint8Array): Promise<'placed' | 'taken'> {
   const { fs, path } = deps;
@@ -99,8 +102,34 @@ async function bindName(deps: FolderDeps, staged: string, to: string, data: Uint
     if (errnoOf(error) === 'EEXIST') {
       return 'taken';
     }
+    await removeIfOurs(deps, to, data);
     throw error;
   }
-  await fs.syncFile(to);
+  try {
+    await fs.syncFile(to);
+  } catch (error) {
+    await removeIfOurs(deps, to, data);
+    throw error;
+  }
   return 'placed';
+}
+
+/**
+ * Deletes the file at `to` after a failed exclusive create or flush, so no partial or unflushed file stays at the final name
+ * (the next Unpack would see another version there and refuse). Only a file that is still ours goes: its bytes are `data` or
+ * the start of it. Anything else, or a file that can't be read or deleted, stays, with a debug line. Never rejects, so the
+ * error that got us here is the one the caller sees.
+ */
+async function removeIfOurs(deps: FolderDeps, to: string, data: Uint8Array): Promise<void> {
+  const { fs, log } = deps;
+  try {
+    const found = await fs.readFile(to);
+    if (found.byteLength > data.byteLength || !sameBytes(found, data.subarray(0, found.byteLength))) {
+      log.debug(`Left ${to} where it is: it is not the file a failed write of it created.`);
+      return;
+    }
+    await fs.deleteFile(to);
+  } catch (error) {
+    log.debug(`Left ${to} where it is: it could not be checked or deleted after a failed write (${error instanceof Error ? error.message : String(error)}).`);
+  }
 }
