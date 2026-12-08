@@ -3,6 +3,7 @@
 // does. Also the check that a shell script changes no archive. No `vscode` import.
 import { archiveFileName, parseArchiveFileName, stagedLockPath } from '../../../src/core/archive/names';
 import { ARCHIVE_TUNABLES } from '../../../src/core/archive/ports';
+import { QUIET_MS } from '../../../src/core/storage/archiveIntake';
 
 const SAMPLE_MONTH = '2026-12';
 const MIB = 1024 * 1024;
@@ -20,6 +21,15 @@ export function staleLockText(): string {
     throw new Error(`staleMs is ${ARCHIVE_TUNABLES.staleMs}, not a whole number of seconds: the README test needs another unit`);
   }
   return `${seconds} seconds`;
+}
+
+/** How long a plain pair must stay unchanged before the sweep takes it, as the docs write it: `2 seconds`. */
+export function quietText(): string {
+  const seconds = QUIET_MS / 1000;
+  if (!Number.isInteger(seconds)) {
+    throw new Error(`QUIET_MS is ${QUIET_MS}, not a whole number of seconds: the doc tests need another unit`);
+  }
+  return seconds === 1 ? '1 second' : `${seconds} seconds`;
 }
 
 /** The age at which a lock holder deletes an archive's temp file, as the README writes it: `an hour`. */
