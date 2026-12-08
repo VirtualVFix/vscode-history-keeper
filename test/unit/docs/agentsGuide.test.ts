@@ -50,6 +50,11 @@ function missingPhrases(text: string, phrases: readonly Phrase[]): string[] {
   return phrases.filter((phrase) => (typeof phrase === 'string' ? !text.includes(phrase) : !phrase.test(text))).map(String);
 }
 
+/** The places `text` names the `ln` command (HK-01: the guide publishes with `link`): a `ln` code span, or `ln --` and `ln -s`. */
+function lnMentions(text: string): string[] {
+  return [...text.matchAll(/`ln`|`ln [^`]*`|(?:^|[\s(])ln --?\w*/gm)].map((match) => match[0].trim());
+}
+
 /** The top-level items of `## Rules` by number: each item's lines, code included, up to the next top-level number. */
 function rules(): Map<number, string> {
   const found = new Map<number, string[]>();
@@ -516,8 +521,28 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
         assert.deepEqual(missingPhrases(ruleProse(20), ['zip -d', 'zip -u', 'zip -m']), []);
       });
 
-      it("Rule 8 says to look for the name in the month's archive before the ln", () => {
-        assert.deepEqual(missingPhrases(ruleProse(8), [/\barchive\b/i, /\bmonth/i, /\bbefore\b/i, '`ln`']), []);
+      it("HK-01: Rule 8 says to look for the name in the month's archive before the link", () => {
+        assert.deepEqual(missingPhrases(ruleProse(8), [/\barchive\b/i, /\bmonth/i, /\bbefore\b/i, '`link`']), []);
+      });
+
+      for (const rule of [8, 10]) {
+        it(`HK-01: Rule ${rule} names the two-argument link for publishing, never ln`, () => {
+          assert.ok(ruleProse(rule).includes('`link`'), `Rule ${rule} doesn't name \`link\``);
+          assert.deepEqual(lnMentions(ruleProse(rule)), [], `Rule ${rule} still names ln`);
+        });
+      }
+
+      it('HK-44: Rule 19 says a twice: line with a ? can leave a copy in the view, and to build the view again with zip_tool=python3', () => {
+        assert.ok(
+          proseBlocks(ruleProse(19)).some(
+            (block) => missingPhrases(block, ['twice', '`?`', 'python3', /\bcop(y|ies)\b/i, /\b(stays?|left|remains?)\b[^.]*\bview\b/i]).length === 0,
+          ),
+          'no bullet of Rule 19 says a copy of a twice: name may stay in the view and to rebuild it with python3',
+        );
+      });
+
+      it('HK-55: Rule 5 says to confirm the active storage folder, and to ask the user when it is ambiguous', () => {
+        assert.deepEqual(missingPhrases(ruleProse(5), [/\bconfirm/i, /\bask the user\b/i, /\b(ambiguous|unknown|more than one|several|none)\b/i]), []);
       });
 
       it('Rule 10 says checkpoints are still written as plain files, and History Keeper moves them into the archive', () => {
@@ -614,8 +639,13 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
         assert.ok(hasItem([/\barchives?\b/i, /\b(modif\w*|chang\w*|edit\w*)\b/i, /\b(no|not|never)\b/i]));
       });
 
-      it("has an item that you checked the month's archive before each ln", () => {
-        assert.ok(hasItem([/\bmonth/i, /\barchive\b/i, '`ln`']));
+      it("HK-01: has an item that you checked the month's archive before each link", () => {
+        assert.ok(hasItem([/\bmonth/i, /\barchive\b/i, '`link`']));
+      });
+
+      it('HK-01: names link, never ln, as the way temp files go into place', () => {
+        assert.ok(hasItem(['.hk-tmp', '`link`']), 'no item says the temp files were linked into place with `link`');
+        assert.deepEqual(lnMentions(sectionText(guide(), 'Checklist')), [], 'the checklist still names ln');
       });
 
       it('has an item that you deleted checkpoints of your own only while they were plain files', () => {
@@ -625,6 +655,26 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
       it('still says "of yours" in the item about .hk-tmp files', () => {
         assert.ok(hasItem(['.hk-tmp', 'of yours']));
       });
+    });
+
+    it('HK-01: names ln nowhere in its prose, scenario steps and table rows included, only link', () => {
+      assert.deepEqual(lnMentions(withoutCodeBlocks(guide())), []);
+    });
+
+    // HK-55: in project mode locate leaves `folder` empty, so `$folder/_external` can point at `/_external`.
+    it('HK-55: never sends the agent to $folder/_external in its prose, only to <storage folder>/_external or the locate block', () => {
+      const lines = withoutCodeBlocks(guide())
+        .split('\n')
+        .filter((line) => line.includes('`$folder/_external`'));
+      assert.deepEqual(lines, []);
+    });
+
+    it('HK-01: the shell-blocks paragraph or Rule 16 says a system without link, like BusyBox, writes no checkpoint', () => {
+      const candidates = [...proseBlocks(withoutCodeBlocks(guide())).filter((block) => /\bshell blocks\b/i.test(block)), ruleProse(16)];
+      assert.ok(
+        candidates.some((block) => missingPhrases(block, ['BusyBox', /\blink\b/]).length === 0),
+        'neither the shell-blocks paragraph nor Rule 16 names BusyBox and link together',
+      );
     });
 
     describe('shell blocks', () => {

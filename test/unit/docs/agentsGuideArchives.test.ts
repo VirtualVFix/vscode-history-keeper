@@ -27,14 +27,14 @@ import {
   coreFor,
   covers,
   fakeCommand,
-  fakeLn,
+  fakeLink,
   fakeSleep,
   GUIDE_NOTE,
   guidePart,
   keep,
   layoutPath,
   linesOf,
-  lnCalls,
+  linkCalls,
   logLines,
   makeBox,
   output,
@@ -1041,12 +1041,12 @@ for (const shell of shells()) {
         const box = makeBox();
         const { file, store } = await goneFile(box);
         const before = snapshot(store);
-        const fake = fakeLn(box);
+        const fake = fakeLink(box);
         const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore'), rawPart('pid', "printf '%s' \"$$\"")], { shell, fakeBin: true });
         assert.equal(cleanStdout(result, 'deleted-restore'), '');
         assert.equal(fs.readFileSync(file, 'utf8'), 'newest, archived\n');
-        const link = lnCalls(fake).find((args) => args[args.length - 1] === file);
-        assert.ok(link, `the block did not link the target with ln: ${JSON.stringify(lnCalls(fake))}`);
+        const link = linkCalls(fake).find((args) => args[args.length - 1] === file);
+        assert.ok(link, `the block did not link the target into place: ${JSON.stringify(linkCalls(fake))}`);
         assert.equal(link[link.length - 2], `${file}.${cleanStdout(result, 'pid')}.hk-tmp`, 'the linked temp file');
         assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
         assert.deepEqual(snapshot(store), before, 'the store changed');
@@ -1059,12 +1059,12 @@ for (const shell of shells()) {
         await keep(core, file, nov(20), 'november\n');
         await keep(core, file, dec(1), 'december, archived\n');
         const plain = plainVersion(codeLocation(box, file), dec(5), 'newest, plain\n');
-        const fake = fakeLn(box);
+        const fake = fakeLink(box);
         const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore'), rawPart('pid', "printf '%s' \"$$\"")], { shell, fakeBin: true });
         assert.equal(fs.readFileSync(file, 'utf8'), 'newest, plain\n');
         assert.notEqual(fs.statSync(file).ino, fs.statSync(plain).ino, 'the restored file is a hard link to the version');
-        const link = lnCalls(fake).find((args) => args[args.length - 1] === file);
-        assert.ok(link, 'the block did not link the target with ln');
+        const link = linkCalls(fake).find((args) => args[args.length - 1] === file);
+        assert.ok(link, 'the block did not link the target into place');
         assert.equal(link[link.length - 2], `${file}.${cleanStdout(result, 'pid')}.hk-tmp`);
         assert.equal(fs.readFileSync(plain, 'utf8'), 'newest, plain\n', 'the version changed');
         assert.deepEqual(tempFilesUnder(box.dir), []);
@@ -1074,7 +1074,7 @@ for (const shell of shells()) {
         const box = makeBox();
         const { file, store } = await goneFile(box);
         const before = snapshot(store);
-        const fake = fakeLn(box, { on: 'version', content: 'theirs\n' });
+        const fake = fakeLink(box, { on: 'version', content: 'theirs\n' });
         const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore')], { shell, fakeBin: true });
         assert.equal(racedFor(fake), file);
         assert.equal(fs.readFileSync(file, 'utf8'), 'theirs\n', 'the block replaced the file another writer made');
@@ -1411,17 +1411,22 @@ for (const shell of shells()) {
     });
 
     describe('cleanup with archives', () => {
-      it('deletes a plain agent checkpoint and its sidecar, and leaves the archives alone', async () => {
+      it("deletes the session's plain checkpoint and its sidecar, and leaves the archives and the other plain files alone", async () => {
         const box = makeBox();
         const fx = await twoMonths(box);
         const before = snapshot(fx.store);
-        const vname = posix.basename(fx.plain);
-        const result = run(box, [...setAndLocate({ root: box.root, file: fx.file }), assign({ vname }), guidePart('cleanup')], { shell });
-        assert.ok(!fs.existsSync(fx.plain), 'the checkpoint is still there');
-        assert.ok(!fs.existsSync(fx.plain + META_SUFFIX), 'its sidecar is still there');
-        const after = snapshot(fx.store);
-        const gone = [posix.relative(fx.store, fx.plain), posix.relative(fx.store, fx.plain + META_SUFFIX)];
-        assert.deepEqual(after, Object.fromEntries(Object.entries(before).filter(([file]) => !gone.includes(file))));
+        fakeDate(box, STAMPS);
+        fakeSleep(box);
+        const result = run(box, [...zipParts({ root: box.root, file: fx.file }), guidePart('checkpoint'), show('vname'), guidePart('cleanup')], {
+          shell,
+          fakeBin: true,
+        });
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(fx.loc.versionDir, vname);
+        assert.ok(!fs.existsSync(written), 'the checkpoint is still there');
+        assert.ok(!fs.existsSync(written + META_SUFFIX), 'its sidecar is still there');
+        assert.deepEqual(snapshot(fx.store), before);
         assert.ok(!output(result, 'cleanup').stdout.includes(notPlain(vname)), 'it said the checkpoint is not plain');
       });
 
@@ -2095,6 +2100,294 @@ for (const shell of shells()) {
           );
           const result = run(box, [...zipParts({ root: box.root, file: path.join(box.root, 'a.ts') }), show('zip_locale')], { shell, fakeBin: true });
           assert.equal(vars(result)['zip_locale'], expected);
+        });
+      }
+    });
+
+    // HK-01: the two-operand `ln SRC DIR` links into a folder that has the target's name and reports success. The blocks
+    // publish with the two-argument `link`, which fails when anything, a folder included, has the name.
+    describe('HK-01: a folder at the name a block links', () => {
+      /** The name of the version of the file at `loc` at the stamp `index` of STAMPS. */
+      function stampName(loc: FileLocation, index: number): string {
+        return versionFileName(loc, STAMPS[index] ?? '');
+      }
+
+      /** Fails unless `folder` is still a folder with nothing in it. */
+      function assertEmptyFolder(folder: string): void {
+        assert.ok(fs.lstatSync(folder).isDirectory(), `${folder} is no longer a folder`);
+        assert.deepEqual(fs.readdirSync(folder), [], `the block wrote into the folder at ${folder}`);
+      }
+
+      /** Fails unless the only agent checkpoint of `file` is `vname`, at the second stamp, as the code reads it, and no temp file is left. */
+      async function assertNextSecond(box: Box, file: string, vname: string): Promise<void> {
+        const loc = codeLocation(box, file);
+        assert.equal(vname, stampName(loc, 1), 'the block did not take the next second');
+        const agents = (await coreFor(box).listVersions(file)).filter((version) => version.source === 'agent');
+        assert.deepEqual(
+          agents.map((version) => version.versionPath),
+          [path.join(loc.versionDir, vname)],
+        );
+        assert.equal(agents[0]?.note, GUIDE_NOTE);
+        assert.deepEqual(fs.readFileSync(path.join(loc.versionDir, vname)), fs.readFileSync(file));
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+      }
+
+      /** The checkpoint block, or the example block pointed at the box's project, as one part. */
+      const WRITERS: readonly (readonly [string, string, (box: Box, file: string) => Part[]])[] = [
+        ['checkpoint', 'my app', (box, file) => [...zipParts({ root: box.root, file }), guidePart('checkpoint')]],
+        ['example', 'alpha', (box) => [rawPart('checkpoint', block('example').split(EXAMPLE_ROOT).join(box.root))]],
+      ];
+
+      for (const [writer, rootName, parts] of WRITERS) {
+        it(`HK-01: ${writer} leaves a folder at the sidecar name empty, publishes nothing at that second, and takes the next one`, async () => {
+          const box = makeBox(rootName);
+          const file = path.join(box.root, 'src', 'parse.ts');
+          writeFile(file, 'export function parse() {}\n');
+          const loc = codeLocation(box, file);
+          const folder = path.join(loc.versionDir, stampName(loc, 0) + META_SUFFIX);
+          fs.mkdirSync(folder, { recursive: true });
+          fakeDate(box, STAMPS);
+          fakeSleep(box);
+          const result = run(box, [...parts(box, file), show('vname')], { shell, fakeBin: true });
+          assertEmptyFolder(folder);
+          assert.ok(!fs.existsSync(path.join(loc.versionDir, stampName(loc, 0))), 'a version was published at the second whose sidecar name is a folder');
+          await assertNextSecond(box, file, vars(result)['vname'] ?? '');
+        });
+
+        it(`HK-01: ${writer} leaves a folder that takes the version name right before the link empty, takes its sidecar back, and takes the next second`, async () => {
+          const box = makeBox(rootName);
+          const file = path.join(box.root, 'src', 'parse.ts');
+          writeFile(file, 'export function parse() {}\n');
+          const loc = codeLocation(box, file);
+          const fake = fakeLink(box, { on: 'version', folder: true });
+          fakeDate(box, STAMPS);
+          fakeSleep(box);
+          const result = run(box, [...parts(box, file), show('vname')], { shell, fakeBin: true });
+          const taken = racedFor(fake);
+          assert.equal(taken, path.join(loc.versionDir, stampName(loc, 0)));
+          assertEmptyFolder(taken);
+          assert.ok(!fs.existsSync(taken + META_SUFFIX), 'the sidecar of the second the folder took is still there');
+          await assertNextSecond(box, file, vars(result)['vname'] ?? '');
+        });
+      }
+
+      it('HK-01: deleted-restore leaves a folder that takes the file name right before the link empty, and says nothing was restored', async () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'gone.ts');
+        await keep(coreFor(box), file, nov(20), 'old content\n');
+        const store = codeLocation(box, file).storageRoot;
+        const before = snapshot(store);
+        const fake = fakeLink(box, { on: 'version', folder: true });
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('deleted-restore')], { shell, fakeBin: true });
+        assert.equal(racedFor(fake), file);
+        assertEmptyFolder(file);
+        assert.equal(output(result, 'deleted-restore').stdout, `the file exists or can't be written, nothing restored: ${file}\n`);
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+        assert.deepEqual(snapshot(store), before, 'the store changed');
+      });
+    });
+
+    // HK-20: the store reads only regular archive files and never follows a link to one. A month whose archive is a link
+    // is not part of the history: no reader lists it, and its names are no collision for a checkpoint.
+    describe('HK-20: a month whose archive is a link', () => {
+      beforeEach(function () {
+        requireAnyZipTool(this);
+      });
+
+      /** A store with a regular November archive and a December archive that is a link to a zip outside the store. */
+      interface LinkedMonth {
+        readonly core: HistoryCore;
+        readonly loc: FileLocation;
+        readonly store: string;
+        /** The November archive, a regular file the code wrote. */
+        readonly regular: string;
+        /** The December archive, a link. */
+        readonly linked: string;
+        /** The entry only the linked month holds: the file's version at the first of STAMPS. */
+        readonly linkedEntry: string;
+      }
+
+      /** `file` saved by the code in November; a version of it at the first of STAMPS only in a linked December archive. */
+      async function linkedMonth(box: Box, file: string): Promise<LinkedMonth> {
+        const core = coreFor(box, { archive: true });
+        writeFile(file, 'agent copy\n');
+        await keep(core, file, nov(20), 'november\n');
+        const loc = codeLocation(box, file);
+        const store = loc.storageRoot;
+        const linkedEntry = posix.relative(store, path.join(loc.versionDir, versionFileName(loc, STAMPS[0] ?? '')));
+        const target = path.join(box.dir, 'elsewhere', 'history-2026-12.zip');
+        await writeArchive(target, [{ name: linkedEntry, data: 'only in the linked month\n' }]);
+        const linked = path.join(store, 'history-2026-12.zip');
+        fs.symlinkSync(target, linked);
+        const regular = path.join(store, 'history-2026-11.zip');
+        const listed = await core.listVersions(file);
+        assert.deepEqual(
+          listed.map((version) => entryRef(store, version).archivePath),
+          [regular],
+          'the code must read the regular month alone',
+        );
+        return { core, loc, store, regular, linked, linkedEntry };
+      }
+
+      it('HK-20: zips lists the regular month and not the month whose archive is a link', async () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        const fx = await linkedMonth(box, file);
+        const result = run(box, [...zipParts({ root: box.root, file }), rawPart('zips', 'zips')], { shell });
+        assert.deepEqual(linesOf(cleanStdout(result, 'zips')), [fx.regular]);
+      });
+
+      for (const tool of TOOLS) {
+        it(`HK-20: zip_versions lists the versions in the regular month and not the one only a linked month holds, with zip_tool=${tool}`, async function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const file = path.join(box.root, 'src', 'a.ts');
+          const fx = await linkedMonth(box, file);
+          const expected = (await fx.core.listVersions(file)).map((version) => zipVersionLine(fx.store, version));
+          const result = run(box, [...zipParts({ root: box.root, file }, tool), rawPart('versions', 'zip_versions')], { shell });
+          assert.deepEqual(linesOf(cleanStdout(result, 'versions')), expected);
+        });
+
+        it(`HK-20: view leaves out the entries of a linked month, with zip_tool=${tool}`, async function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const file = path.join(box.root, 'src', 'a.ts');
+          const fx = await linkedMonth(box, file);
+          const expected = await layoutOf(fx.core, fx.store, file);
+          const result = run(box, [...viewParts({ root: box.root, file }, { tool }), rawPart('versions', 'versions'), viewVars()], { shell });
+          assert.deepEqual(linesOf(unview(result, cleanStdout(result, 'versions'))), expected);
+          assert.ok(!fs.existsSync(path.join(viewVarsOf(result)['view'] ?? '', fx.linkedEntry)), "the view holds the linked month's entry");
+        });
+      }
+
+      it('HK-20: checkpoint takes a name that only a linked month holds, which is no collision for the store', async () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        const fx = await linkedMonth(box, file);
+        fakeDate(box, STAMPS);
+        fakeSleep(box);
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('checkpoint'), show('vname')], { shell, fakeBin: true });
+        const vname = vars(result)['vname'] ?? '';
+        assert.equal(vname, versionFileName(fx.loc, STAMPS[0] ?? ''), `the block took another second: ${output(result, 'checkpoint').stdout}`);
+        const agent = (await fx.core.listVersions(file)).find((version) => version.source === 'agent');
+        assert.equal(agent?.versionPath, path.join(fx.loc.versionDir, vname));
+      });
+
+      it('HK-20: example takes a name that only a linked month holds, which is no collision for the store', async function () {
+        requireTool(this, 'unzip');
+        const box = makeBox('alpha');
+        const file = path.join(box.root, 'src', 'parse.ts');
+        const fx = await linkedMonth(box, file);
+        fakeDate(box, STAMPS);
+        fakeSleep(box);
+        const script = block('example').split(EXAMPLE_ROOT).join(box.root);
+        const result = run(box, [rawPart('example', script), show('vname')], { shell, fakeBin: true });
+        assert.equal(vars(result)['vname'], versionFileName(fx.loc, STAMPS[0] ?? ''), `the block took another second: ${output(result, 'example').stdout}`);
+      });
+    });
+
+    // HK-44: an archive another tool wrote can hold two records of one exact name. The store reads the last one, the
+    // readers of the guide would stream both or keep the first. The blocks refuse such a name instead.
+    describe('HK-44: a name an archive holds twice', () => {
+      /** The entry the archive holds twice: the newest version of `src/a.ts`. */
+      const TWICE = 'src/a_20261203100000.ts';
+      /** The entry the archive holds once: an older version of `src/a.ts`. */
+      const ONCE = 'src/a_20261201100000.ts';
+      const FIRST = 'first record\n';
+      const SECOND = 'second record\n';
+
+      /** A project store whose December archive holds `TWICE` in two records with distinct bytes, and `ONCE`; `src/a.ts` is deleted. */
+      function twiceStore(box: Box): { file: string; store: string; zip: string } {
+        const store = path.join(box.root, '.history');
+        const zip = path.join(store, 'history-2026-12.zip');
+        writeFile(
+          zip,
+          zipWithModes([
+            { name: TWICE, data: FIRST },
+            { name: ONCE, data: 'older\n' },
+            { name: TWICE, data: SECOND },
+          ]),
+        );
+        return { file: path.join(box.root, 'src', 'a.ts'), store, zip };
+      }
+
+      /** Fails when any file in the box, outside the runner's output, holds the two records one after the other. */
+      function assertNoConcatenation(box: Box): void {
+        const joined = Buffer.from(FIRST + SECOND).toString('base64');
+        const found = Object.entries(snapshot(box.dir))
+          .filter(([relative, content]) => !relative.startsWith('shell out') && content === joined)
+          .map(([relative]) => relative);
+        assert.deepEqual(found, [], 'a file holds both records joined');
+      }
+
+      for (const tool of TOOLS) {
+        it(`HK-44: zip_get refuses an entry the archive holds twice, says so, and doesn't retry, with zip_tool=${tool}`, function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const { file, zip } = twiceStore(box);
+          const sleeps = fakeSleep(box);
+          const out = path.join(box.tmp, 'got');
+          const result = run(box, [...zipParts({ root: box.root, file }, tool), rawPart('get', `zip_get ${shQuote(zip)} ${shQuote(TWICE)} ${shQuote(out)}`)], {
+            shell,
+            fakeBin: true,
+          });
+          const got = output(result, 'get');
+          assert.notEqual(got.status, 0, 'zip_get read an entry the archive holds twice');
+          assert.ok(
+            linesOf(got.stdout + got.stderr).some((line) => line.includes(TWICE) && /\bmore than once\b/.test(line)),
+            `no line says the archive holds ${TWICE} more than once:\n${got.stdout}${got.stderr}`,
+          );
+          assert.deepEqual(logLines(sleeps), [], 'zip_get retried');
+          assertNoConcatenation(box);
+        });
+
+        it(`HK-44: view leaves out a name an archive holds twice and prints twice: with the archive and the entry, with zip_tool=${tool}`, function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const { file, zip } = twiceStore(box);
+          const result = run(box, [...viewParts({ root: box.root, file }, { tool }), viewVars()], { shell });
+          const view = viewVarsOf(result)['view'] ?? '';
+          assert.ok(linesOf(output(result, 'view').stdout).includes(`twice: ${zip}\t${TWICE}`), `no twice: line:\n${output(result, 'view').stdout}`);
+          assert.ok(!fs.existsSync(path.join(view, TWICE)), 'the view holds one of the records');
+          assert.equal(fs.readFileSync(path.join(view, ONCE), 'utf8'), 'older\n', 'the entry the archive holds once is missing');
+          assertNoConcatenation(box);
+        });
+
+        it(`HK-44: view leaves the slot of a name an archive holds twice empty, also when a plain version has that name, with zip_tool=${tool}`, function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const { file, store } = twiceStore(box);
+          writeFile(path.join(store, TWICE), 'plain\n');
+          const result = run(box, [...viewParts({ root: box.root, file }, { tool }), viewVars()], { shell });
+          assert.ok(!fs.existsSync(path.join(viewVarsOf(result)['view'] ?? '', TWICE)), 'the view fills the slot of the name the archive holds twice');
+        });
+
+        it(`HK-44: deleted-restore restores nothing when the newest version is a name the archive holds twice, with zip_tool=${tool}`, function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const { file, store } = twiceStore(box);
+          const before = snapshot(store);
+          fakeSleep(box);
+          const result = run(box, [...zipParts({ root: box.root, file }, tool), guidePart('deleted-restore')], { shell, fakeBin: true });
+          assert.ok(!fs.existsSync(file), `the file was restored: ${JSON.stringify(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '')}`);
+          assert.match(output(result, 'deleted-restore').stdout, /\bnothing restored\b/);
+          assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+          assert.deepEqual(snapshot(store), before, 'the store changed');
+          assertNoConcatenation(box);
+        });
+
+        it(`HK-44: deleted-restore restores nothing when a plain version ties with a name the archive holds twice, with zip_tool=${tool}`, function () {
+          requireTool(this, tool);
+          const box = makeBox();
+          const { file, store } = twiceStore(box);
+          writeFile(path.join(store, TWICE), 'plain\n');
+          const before = snapshot(store);
+          fakeSleep(box);
+          const result = run(box, [...zipParts({ root: box.root, file }, tool), guidePart('deleted-restore')], { shell, fakeBin: true });
+          assert.ok(!fs.existsSync(file), `the file was restored: ${JSON.stringify(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '')}`);
+          assert.match(output(result, 'deleted-restore').stdout, /\bnothing restored\b/);
+          assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+          assert.deepEqual(snapshot(store), before, 'the store changed');
         });
       }
     });

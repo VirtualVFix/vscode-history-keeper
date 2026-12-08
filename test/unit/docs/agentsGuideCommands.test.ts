@@ -16,7 +16,8 @@ import {
   versionNameOfSidecar,
 } from '../../../src/core/storage/names';
 import { parseSidecar, serializeSidecar } from '../../../src/core/storage/sidecar';
-import { DEFAULT_SETTINGS, META_SUFFIX, PROJECT_FILE, type ProjectInfo, type VersionMeta } from '../../../src/model';
+import { DEFAULT_SETTINGS, META_SUFFIX, PROJECT_FILE, type ProjectInfo, type StorageMode, type VersionMeta } from '../../../src/model';
+import { localTime } from '../storage/helpers';
 import {
   assertRaceOutcome,
   assign,
@@ -25,20 +26,22 @@ import {
   byteSorted,
   cleanStdout,
   codeLocation,
+  commandText,
   COVERED,
   coreFor,
   covers,
   defaultStorageFolder,
   fakeCommand,
-  fakeLn,
+  fakeLink,
   fences,
   GUIDE,
   GUIDE_NOTE,
   guidePart,
   guideSection,
   keep,
+  layoutPath,
   linesOf,
-  lnTargets,
+  linkTargets,
   makeBox,
   MARKER,
   MB,
@@ -50,6 +53,7 @@ import {
   rawPart,
   realCommand,
   removeBoxes,
+  requireAnyZipTool,
   run,
   SEARCH_TEXT,
   setAndLocate,
@@ -62,7 +66,9 @@ import {
   storeVersions,
   tempFilesUnder,
   todayAt,
+  treeOf,
   unview,
+  userStorageFolder,
   vars,
   viewParts,
   viewVars,
@@ -72,6 +78,40 @@ import {
   type CoreOptions,
   type RunResult,
 } from './guideShell';
+
+/** Makes the extension's storage folder of the VS Code build `host` under the box's HOME, as that build does when it runs. Returns it. */
+function hostFolder(box: Box, host: string): string {
+  const folder = defaultStorageFolder(box.dir, host);
+  fs.mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+/** Makes the extension's storage folder of a remote VS Code server under `~/.vscode-server/data`. Returns it. */
+function serverFolder(box: Box): string {
+  const folder = userStorageFolder(posix.join(box.dir, '.vscode-server', 'data'));
+  fs.mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+/** The text of `part` on stdout and stderr together, for a message whose stream the guide leaves open. */
+function printedText(result: RunResult, part: string): string {
+  const found = output(result, part);
+  return `${found.stdout}${found.stderr}`;
+}
+
+/** Fails unless the block publishes files with the two-argument `link` utility and never runs `ln` or `mv` (HK-01). */
+function assertPublishesWithLink(body: string): void {
+  const commands = commandText(body);
+  assert.doesNotMatch(commands, /(^|[\s;&|(!])mv\s/m, 'the block runs mv');
+  assert.doesNotMatch(commands, /(^|[\s;&|(!])ln\s/m, 'the block runs ln');
+  assert.match(commands, /(^|[\s;&|(!])link\s/m, 'the block never runs link');
+  assert.doesNotMatch(commands, /(^|[\s;&|(!])link\s+-/m, 'the block gives link an option, which the two-argument form has none of');
+}
+
+/** The first two fields of a `cksum` line, the CRC and the size, which the guide's `vsum` starts with. */
+function cksumFields(line: string): string[] {
+  return line.trim().split(/\s+/).slice(0, 2);
+}
 
 // Tests
 
@@ -312,15 +352,29 @@ for (const shell of shells()) {
         assertLocatesLikeCode(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: '~/hk store' });
       });
 
+      /**
+       * Checks locate against the code for an empty or relative storage folder, with VS Code's own storage folder the
+       * only one under HOME (HK-55): the values must match, and the version folder is the last line it prints.
+       */
+      function assertLocatesInGlobalStorage(box: Box, file: string, options: CoreOptions): Record<string, string> {
+        hostFolder(box, 'Code');
+        const { printed, values } = located(box, file, options);
+        const expected = codeLocation(box, file, options);
+        assert.equal(values['hist'], expected.storageRoot, 'hist');
+        assert.equal(values['vdir'], expected.versionDir, 'vdir');
+        assert.equal(linesOf(printed).at(-1), expected.versionDir, 'the last line it prints');
+        return values;
+      }
+
       it("uses the extension's global storage folder under HOME when the storage folder is empty", () => {
         const box = makeBox();
-        const values = assertLocatesLikeCode(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: '' });
+        const values = assertLocatesInGlobalStorage(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: '' });
         assert.equal(values['folder'], defaultStorageFolder(box.dir));
       });
 
       it('uses the global storage folder for a relative storage folder, as the code does (Rule 5)', () => {
         const box = makeBox();
-        assertLocatesLikeCode(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: 'relative/history' });
+        assertLocatesInGlobalStorage(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: 'relative/history' });
       });
 
       it('gives the same folder as the code for a storage folder with a trailing slash', () => {
@@ -341,7 +395,7 @@ for (const shell of shells()) {
 
       it('puts a file outside the project under _external in the global storage folder when the folder is empty', () => {
         const box = makeBox();
-        assertLocatesLikeCode(box, path.join(box.dir, 'elsewhere', 'todo.md'), { mode: 'project', folder: '' });
+        assertLocatesInGlobalStorage(box, path.join(box.dir, 'elsewhere', 'todo.md'), { mode: 'project', folder: '' });
       });
 
       it('treats a sibling folder whose name starts with the root name as outside the project', () => {
@@ -799,11 +853,11 @@ for (const shell of shells()) {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'a.ts');
         writeFile(file, 'a\n');
-        const fake = fakeLn(box);
+        const fake = fakeLink(box);
         const { values } = checkpoint(box, file, { fakeBin: true });
         const vname = values['vname'] ?? '';
         const vdir = values['vdir'] ?? '';
-        assert.deepEqual(lnTargets(fake), [posix.join(vdir, sidecarFileName(vname)), posix.join(vdir, vname)]);
+        assert.deepEqual(linkTargets(fake), [posix.join(vdir, sidecarFileName(vname)), posix.join(vdir, vname)]);
         assert.deepEqual(tempFilesUnder(box.dir), []);
       });
 
@@ -812,7 +866,7 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'a.ts');
         writeFile(file, 'agent copy\n');
         const userSidecar = serializeSidecar({ kind: 'disk' });
-        const fake = fakeLn(box, { on: 'version', content: 'user save\n', sidecar: userSidecar });
+        const fake = fakeLink(box, { on: 'version', content: 'user save\n', sidecar: userSidecar });
         const { values } = checkpoint(box, file, { fakeBin: true });
         const taken = racedFor(fake);
         assert.equal(fs.readFileSync(taken, 'utf8'), 'user save\n', "the user's version changed");
@@ -825,7 +879,7 @@ for (const shell of shells()) {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'a.ts');
         writeFile(file, 'agent copy\n');
-        const fake = fakeLn(box, { on: 'sidecar', content: 'user save\n' });
+        const fake = fakeLink(box, { on: 'sidecar', content: 'user save\n' });
         checkpoint(box, file, { fakeBin: true });
         const taken = racedFor(fake);
         assert.equal(fs.readFileSync(taken, 'utf8'), 'user save\n', "the user's version changed");
@@ -833,9 +887,22 @@ for (const shell of shells()) {
         await assertRaceOutcome(box, file, taken, 'save');
       });
 
-      it('places the files with ln, not mv, so an existing name is never replaced', () => {
-        assert.doesNotMatch(block('checkpoint'), /(^|[\s;&|])mv\s/m);
-        assert.match(block('checkpoint'), /(^|[\s;&|])ln --/m);
+      it('HK-01: places the files with the two-argument link, never ln or mv', () => {
+        assertPublishesWithLink(block('checkpoint'));
+      });
+
+      it('HK-45: records vsum, the cksum of the version it linked', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'export const a = 1;\n');
+        const result = run(
+          box,
+          [...zipParts({ root: box.root, file }), guidePart('checkpoint'), rawPart('cksum', 'cksum < "$vdir/$vname"'), show('vname', 'vsum')],
+          { shell },
+        );
+        const values = vars(result);
+        assert.notEqual(values['vname'], '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        assert.deepEqual(cksumFields(values['vsum'] ?? ''), cksumFields(cleanStdout(result, 'cksum')), `vsum is "${values['vsum'] ?? ''}"`);
       });
 
       it('never reuses the name of a version that exists, and leaves the user versions as they were', async () => {
@@ -990,9 +1057,19 @@ for (const shell of shells()) {
         assert.deepEqual(viaExample, viaLocate);
       });
 
-      it('places the files with ln, not mv, so an existing name is never replaced', () => {
-        assert.doesNotMatch(block('example'), /(^|[\s;&|])mv\s/m);
-        assert.match(block('example'), /(^|[\s;&|])ln --/m);
+      it('HK-01: places the files with the two-argument link, never ln or mv', () => {
+        assertPublishesWithLink(block('example'));
+      });
+
+      it('HK-45: records vsum, the cksum of the version it linked', () => {
+        const box = makeBox('alpha');
+        const file = path.join(box.root, 'src', 'parse.ts');
+        writeFile(file, 'export function parse() {}\n');
+        const script = block('example').split(EXAMPLE_ROOT).join(box.root);
+        const result = run(box, [rawPart('example', script), rawPart('cksum', 'cksum < "$vdir/$vname"'), show('vname', 'vsum')], { shell });
+        const values = vars(result);
+        assert.notEqual(values['vname'], '', `no checkpoint: ${output(result, 'example').stdout}`);
+        assert.deepEqual(cksumFields(values['vsum'] ?? ''), cksumFields(cleanStdout(result, 'cksum')), `vsum is "${values['vsum'] ?? ''}"`);
       });
 
       it("keeps the user's version and sidecar byte for byte when they appear at the name right before the version link", async () => {
@@ -1000,7 +1077,7 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'parse.ts');
         writeFile(file, 'export function parse() {}\n');
         const userSidecar = serializeSidecar({ kind: 'disk' });
-        const fake = fakeLn(box, { on: 'version', content: 'user save\n', sidecar: userSidecar });
+        const fake = fakeLink(box, { on: 'version', content: 'user save\n', sidecar: userSidecar });
         const script = block('example').split(EXAMPLE_ROOT).join(box.root);
         const result = run(box, [rawPart('example', script), show('vname')], { shell, fakeBin: true });
         const taken = racedFor(fake);
@@ -1176,6 +1253,10 @@ for (const shell of shells()) {
         assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
       });
 
+      it('HK-01: deleted-restore places the file with the two-argument link, never ln or mv', () => {
+        assertPublishesWithLink(block('deleted-restore'));
+      });
+
       it('creates neither the file nor its folder, and says so, when the file has no version', () => {
         const box = makeBox();
         const file = path.join(box.root, 'never dir', 'never.ts');
@@ -1283,47 +1364,99 @@ for (const shell of shells()) {
         return { userCheckpoint, escapedNote, otherAgent };
       }
 
-      /** Every sidecar under `dir` the code reads with `source: agent`. */
-      function agentSidecars(dir: string): string[] {
-        return Object.keys(snapshot(dir))
-          .filter((relative) => relative.endsWith(META_SUFFIX))
-          .map((relative) => path.join(dir, relative))
-          .filter((sidecar) => {
-            const parsed = parseSidecar(fs.readFileSync(sidecar, 'utf8'));
-            return parsed.ok && parsed.meta.source === 'agent';
-          });
+      /**
+       * Runs set, locate, zip-tools and the checkpoint block for `file`, then the lines `change` when given (they see
+       * `$vdir/$vname`, the pair the block wrote), then cleanup, all in one shell. Returns the run and the pair's path.
+       */
+      function checkpointThenCleanup(box: Box, file: string, change?: string): { result: RunResult; written: string } {
+        const result = run(
+          box,
+          [
+            ...zipParts({ root: box.root, file }),
+            guidePart('checkpoint'),
+            show('vname'),
+            ...(change === undefined ? [] : [rawPart('change', change)]),
+            guidePart('cleanup'),
+          ],
+          { shell },
+        );
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        return { result, written: path.join(codeLocation(box, file).versionDir, vname) };
       }
 
-      it("lists every agent sidecar, then deletes this session's checkpoint and its sidecar and nothing else", async () => {
+      it("HK-45: deletes this session's checkpoint and its sidecar and nothing else", async () => {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'a.ts');
-        const { otherAgent } = await mixedHistory(box, file);
+        await mixedHistory(box, file);
         const hist = path.join(box.root, '.history');
         const before = snapshot(hist);
         const versionsBefore = await coreFor(box).listVersions(file);
-        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('checkpoint'), show('vname'), guidePart('cleanup')], { shell });
-        const vname = vars(result)['vname'] ?? '';
-        const written = path.join(codeLocation(box, file).versionDir, vname);
-        const listed = linesOf(cleanStdout(result, 'cleanup'));
-        assert.deepEqual(byteSorted(listed), byteSorted([written + META_SUFFIX, otherAgent + META_SUFFIX]));
+        const { written } = checkpointThenCleanup(box, file);
         assert.ok(!fs.existsSync(written), 'the checkpoint is still there');
         assert.ok(!fs.existsSync(written + META_SUFFIX), 'its sidecar is still there');
         assert.deepEqual(snapshot(hist), before);
         assert.deepEqual(await coreFor(box).listVersions(file), versionsBefore);
       });
 
-      it('lists exactly the sidecars the code reads as source agent, not one whose note quotes it', async () => {
+      it("HK-45: lists no sidecar, neither another agent's nor the user's", async () => {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'a.ts');
         await mixedHistory(box, file);
-        const hist = path.join(box.root, '.history');
-        const vname = 'none_20000101000000.ts';
-        const result = run(box, [...setAndLocate({ root: box.root, file }), assign({ vname }), guidePart('cleanup')], {
-          shell,
-        });
-        const cleanup = output(result, 'cleanup');
-        const listed = linesOf(cleanup.stdout).filter((line) => !line.startsWith(`${vname} `));
-        assert.deepEqual(byteSorted(listed), byteSorted(agentSidecars(hist)));
+        const { result } = checkpointThenCleanup(box, file);
+        const listed = linesOf(output(result, 'cleanup').stdout).filter((line) => line.endsWith(META_SUFFIX));
+        assert.deepEqual(listed, [], 'the block lists sidecars');
+      });
+
+      it('HK-45: no longer picks sidecars by the text "source": "agent"', () => {
+        assert.doesNotMatch(commandText(block('cleanup')), /grep[^\n]*"source": "agent"/);
+      });
+
+      it('HK-45: keeps a pair whose sidecar was rewritten as compact JSON with a top-level source agent, which is not the bytes it wrote', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const compact = JSON.stringify({ kind: 'checkpoint', note: GUIDE_NOTE, source: 'agent' });
+        const parsed = parseSidecar(compact);
+        assert.ok(parsed.ok && parsed.meta.source === 'agent', 'the code must read the compact sidecar as an agent one');
+        const { written } = checkpointThenCleanup(box, file, `printf '%s\\n' ${shQuote(compact)} > "$vdir/$vname.meta.json"`);
+        assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), `${compact}\n`, 'the sidecar is gone or changed');
+        assert.deepEqual(fs.readFileSync(written), fs.readFileSync(file), 'the version is gone or changed');
+      });
+
+      it('HK-45: keeps a pair whose sidecar became a user\'s, with "source": "agent" only inside a nested object', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const nested = `${JSON.stringify({ kind: 'checkpoint', note: 'my own', extra: { source: 'agent' } }, null, 2)}\n`;
+        const parsed = parseSidecar(nested);
+        assert.ok(parsed.ok && parsed.meta.source === undefined, "the code must read the nested sidecar as the user's");
+        const { written } = checkpointThenCleanup(box, file, `printf '%s' ${shQuote(nested)} > "$vdir/$vname.meta.json"`);
+        assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), nested, "the user's sidecar is gone or changed");
+        assert.ok(fs.existsSync(written), "the user's version is gone");
+      });
+
+      it('HK-45: keeps a pair whose version was replaced at the same path after the checkpoint', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const { written } = checkpointThenCleanup(
+          box,
+          file,
+          `printf 'replaced\\n' > "$vdir/$vname.new" && mv -f -- "$vdir/$vname.new" "$vdir/$vname"`,
+        );
+        assert.equal(fs.readFileSync(written, 'utf8'), 'replaced\n', 'the replaced version is gone or changed');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'the sidecar is gone');
+      });
+
+      it("HK-45: keeps a pair whose sidecar was replaced at the same path by another agent's", () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const theirs = serializeSidecar({ kind: 'checkpoint', note: 'another agent', source: 'agent' });
+        const { written } = checkpointThenCleanup(box, file, `printf '%s' ${shQuote(theirs)} > "$vdir/$vname.meta.json"`);
+        assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), theirs, "the other agent's sidecar is gone or changed");
+        assert.ok(fs.existsSync(written), 'the version is gone');
       });
 
       for (const which of ['userCheckpoint', 'escapedNote'] as const) {
@@ -1456,26 +1589,170 @@ for (const shell of shells()) {
           assert.ok(!listed.includes(pastLimitSource), 'the block listed the source 65 levels down, which the store does not read');
           assert.deepEqual(listed, expected);
         });
+      }
+    });
 
-        it(`HK-20: cleanup lists the agent sidecar 64 levels down and not the one 65 levels down, as the store does, in ${mode} mode`, async () => {
+    // HK-55: with an empty historyKeeper.storage.folder, the storage folder is the running VS Code's global storage,
+    // which isn't always the stable build's. The blocks find it, and refuse to guess when there is none or more than one.
+    describe('HK-55: the storage folder of the VS Code that runs', () => {
+      /** The ways a file's versions depend on the storage folder: folder mode, and a file outside the project. */
+      const CASES: readonly (readonly [string, StorageMode, (box: Box) => string])[] = [
+        ['folder mode', 'folder', (box) => path.join(box.root, 'src', 'a.ts')],
+        ['a file outside the project', 'project', (box) => path.join(box.dir, 'elsewhere dir', 'notes.md')],
+      ];
+
+      it('HK-55: locate takes the Code - Insiders storage folder when it is the only one under HOME, and prints it', () => {
+        const box = makeBox();
+        const insiders = hostFolder(box, 'Code - Insiders');
+        const file = path.join(box.root, 'src', 'a.ts');
+        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: '' }), show('folder', 'hist', 'vdir')], { shell });
+        const values = vars(result);
+        const expected = codeLocation(box, file, { mode: 'folder', folder: insiders });
+        assert.equal(values['folder'], insiders, 'folder');
+        assert.equal(values['hist'], expected.storageRoot, 'hist');
+        assert.equal(values['vdir'], expected.versionDir, 'vdir');
+        assert.ok(output(result, 'locate').stdout.includes(insiders), `locate doesn't print the folder:\n${output(result, 'locate').stdout}`);
+      });
+
+      it("HK-55: locate takes a remote server's storage folder under ~/.vscode-server/data when it is the only one", () => {
+        const box = makeBox();
+        const server = serverFolder(box);
+        const file = path.join(box.dir, 'elsewhere dir', 'notes.md');
+        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'project', folder: '' }), show('folder', 'hist', 'vdir')], { shell });
+        const values = vars(result);
+        const expected = codeLocation(box, file, { mode: 'project', folder: server });
+        assert.equal(values['folder'], server, 'folder');
+        assert.equal(values['hist'], expected.storageRoot, 'hist');
+        assert.equal(values['vdir'], expected.versionDir, 'vdir');
+      });
+
+      for (const [what, mode, fileOf] of CASES) {
+        it(`HK-55: a read through the view finds the versions the code keeps in the Code - Insiders storage folder, for ${what}`, async function () {
+          requireAnyZipTool(this);
           const box = makeBox();
-          const options: CoreOptions = { mode, folder: path.join(box.dir, 'store dir') };
-          const store = await depthStore(box, options);
-          const expected = (await storeVersions(box, options))
-            .filter((version) => version.source === 'agent')
-            .map((version) => version.versionPath + META_SUFFIX);
-          const vname = 'none_20000101000000.ts';
-          const result = run(
-            box,
-            [...setAndLocate({ root: box.root, file: store.file, mode, folder: options.folder ?? '' }), assign({ vname }), guidePart('cleanup')],
-            { shell },
-          );
-          const listed = linesOf(output(result, 'cleanup').stdout).filter((line) => !line.startsWith(`${vname} `));
-          assert.ok(listed.includes(store.atLimit + META_SUFFIX), `the block missed the sidecar 64 levels down:\n${listed.join('\n')}`);
-          assert.ok(!listed.includes(store.pastLimit + META_SUFFIX), 'the block listed the sidecar 65 levels down, which the store does not read');
-          assert.deepEqual(byteSorted(listed), byteSorted(expected));
+          const insiders = hostFolder(box, 'Code - Insiders');
+          const file = fileOf(box);
+          writeFile(file, 'now\n');
+          const options: CoreOptions = { mode, folder: insiders, archive: true };
+          const core = coreFor(box, options);
+          await keep(core, file, localTime(2026, 11, 20, 9, 0, 0), 'november\n');
+          await keep(core, file, localTime(2026, 12, 1, 9, 0, 0), 'december\n');
+          const store = codeLocation(box, file, options).storageRoot;
+          const expected = (await core.listVersions(file)).map((version) => layoutPath(store, version));
+          assert.equal(expected.length, 2);
+          const result = run(box, [...viewParts({ root: box.root, file, mode, folder: '' }), rawPart('versions', 'versions'), viewVars()], { shell });
+          assert.deepEqual(linesOf(unview(result, cleanStdout(result, 'versions'))), expected);
+        });
+
+        it(`HK-55: checkpoint writes where the code reads it in the Code - Insiders storage folder, for ${what}`, async () => {
+          const box = makeBox();
+          const insiders = hostFolder(box, 'Code - Insiders');
+          const file = fileOf(box);
+          writeFile(file, 'agent copy\n');
+          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: '' }), guidePart('checkpoint'), show('vname')], { shell });
+          const vname = vars(result)['vname'] ?? '';
+          assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+          const agent = (await coreFor(box, { mode, folder: insiders }).listVersions(file)).find((version) => version.source === 'agent');
+          assert.equal(agent?.versionPath, path.join(codeLocation(box, file, { mode, folder: insiders }).versionDir, vname));
+          assert.ok(!fs.existsSync(defaultStorageFolder(box.dir)), "the block wrote into the stable build's storage folder");
         });
       }
+
+      /** Under HOME: no storage folder of any VS Code build, or two of them. */
+      const UNKNOWN: readonly (readonly [string, (box: Box) => void])[] = [
+        ['no storage folder', () => undefined],
+        [
+          'two storage folders, Code and Code - Insiders',
+          (box) => {
+            hostFolder(box, 'Code');
+            hostFolder(box, 'Code - Insiders');
+          },
+        ],
+      ];
+
+      for (const [what, layout] of UNKNOWN) {
+        it(`HK-55: locate says the storage folder is unknown and leaves hist, vdir and store empty, with ${what}`, () => {
+          const box = makeBox();
+          layout(box);
+          const file = path.join(box.root, 'src', 'a.ts');
+          const result = run(
+            box,
+            [...setAndLocate({ root: box.root, file, mode: 'folder', folder: '' }), show('hist', 'vdir', 'store', 'store_vdir')],
+            { shell },
+          );
+          assert.match(printedText(result, 'locate'), /\bunknown\b/i, 'locate does not say the storage folder is unknown');
+          assert.match(printedText(result, 'locate'), /\bfolder\b/, 'locate does not ask for folder');
+          assert.deepEqual(vars(result), { hist: '', vdir: '', store: '', store_vdir: '' });
+        });
+
+        for (const [where, mode, fileOf] of CASES) {
+          it(`HK-55: checkpoint writes nothing anywhere, with ${what}, for ${where}`, () => {
+            const box = makeBox();
+            layout(box);
+            const file = fileOf(box);
+            writeFile(file, 'agent copy\n');
+            const before = treeOf(box.dir);
+            const result = run(box, [...zipParts({ root: box.root, file, mode, folder: '' }), guidePart('checkpoint'), show('vname')], { shell });
+            assert.deepEqual(treeOf(box.dir), before, `the block wrote: ${output(result, 'checkpoint').stdout}`);
+            assert.ok(!fs.existsSync('/_external'), 'an _external folder appeared at /');
+            assert.equal(vars(result)['vname'], '', 'vname names a checkpoint');
+          });
+        }
+      }
+
+      it('HK-55: view says the storage folder is unknown, leaves no view folder, and keeps view, hist and vdir as they were, with two storage folders', function () {
+        requireAnyZipTool(this);
+        const box = makeBox();
+        hostFolder(box, 'Code');
+        hostFolder(box, 'Code - Insiders');
+        const file = path.join(box.root, 'src', 'a.ts');
+        const result = run(box, [...viewParts({ root: box.root, file, mode: 'folder', folder: '' }), show('view', 'hist', 'vdir')], { shell });
+        assert.match(printedText(result, 'view'), /\bunknown\b/i, `view does not say the storage folder is unknown:\n${printedText(result, 'view')}`);
+        assert.deepEqual(
+          fs.readdirSync(box.tmp).filter((name) => name.startsWith('hk-view.')),
+          [],
+          'a view folder was left in TMPDIR',
+        );
+        assert.deepEqual(vars(result), { view: '', hist: '', vdir: '' });
+      });
+
+      it('HK-55: deleted-restore restores nothing when there are two storage folders, though one holds the history', async () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        hostFolder(box, 'Code - Insiders');
+        const file = path.join(box.root, 'src', 'gone.ts');
+        await keep(coreFor(box, { mode: 'folder', folder: stable }), file, past(0), 'gone\n');
+        const before = treeOf(box.dir);
+        run(box, [...zipParts({ root: box.root, file, mode: 'folder', folder: '' }), guidePart('deleted-restore')], { shell });
+        assert.ok(!fs.existsSync(file), 'the file was restored from a storage folder the block guessed');
+        assert.deepEqual(treeOf(box.dir), before, 'the block wrote something');
+      });
+
+      it("HK-55: cleanup deletes nothing once a second storage folder makes the active one unknown, though the session's pair is there", () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        const insiders = defaultStorageFolder(box.dir, 'Code - Insiders');
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'agent copy\n');
+        const located = { root: box.root, file, mode: 'folder' as const, folder: '' };
+        const result = run(
+          box,
+          [
+            ...zipParts(located),
+            guidePart('checkpoint'),
+            show('vname'),
+            rawPart('second build', `mkdir -p ${shQuote(insiders)}`),
+            ...setAndLocate(located),
+            guidePart('cleanup'),
+          ],
+          { shell },
+        );
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint while only Code's folder was there: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(codeLocation(box, file, { mode: 'folder', folder: stable }).versionDir, vname);
+        assert.ok(fs.existsSync(written), 'the checkpoint was deleted');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'its sidecar was deleted');
+      });
     });
   });
 }

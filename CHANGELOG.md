@@ -9,6 +9,13 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Fixed a history document whose version the background sweep moved into a zip. Compare with Current, Show Current File, Open and the History view's Current File work on it as before, and it never stands for another version of the same name.
+- Fixed Unpack Archives and the question after you switch archives off. When `historyKeeper.storage.archive` changes while the question is open, they unpack nothing and say so.
+- Fixed the question about keeping `.history` out of git. A `.gitignore` that is a link, or isn't a file, is left alone and an error is logged. The question comes again in a later session.
+- Changed the README text on Unpack Archives and Purge Old Versions. They cover the open projects, the old places of a storage move that isn't finished, and `_external`. A project that isn't open keeps its zips, and the README says how to finish it before you go back to 0.1.x.
+- Changed the agents guide. Checkpoints and restored files are linked into place with the two-argument `link`, which never writes into a folder. Zips that are links are skipped, and a name that a zip holds twice is refused. Cleanup deletes only the session's own unchanged checkpoint. The guide finds the storage folder of the VS Code build in use, or asks.
+
 ## 0.2.0
 - Changed where new versions go: into one zip per storage folder and month, `history-YYYY-MM.zip`, instead of one file each. A very busy month continues in `history-YYYY-MM.2.zip`, then `.3.zip`. Versions that are plain files are still read, and the History view shows both.
 - Added `historyKeeper.storage.archive`, `monthly` by default. `off` writes new versions as plain files, and still shows the versions that are already in zips.

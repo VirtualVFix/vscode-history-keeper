@@ -829,6 +829,70 @@ describe('README (README.md)', () => {
     });
   });
 
+  // HK-56: Unpack walks the open projects, their move locations and external storage. A project that isn't open keeps
+  // its zips, which 0.1.x can't read, so every text that sends the user back to 0.1.x says so.
+  describe('HK-56: what Unpack covers before going back to 0.1.x', () => {
+    /** The key phrases of Unpack's scope, each with what it stands for. */
+    const UNPACK_SCOPE: readonly (readonly [string, Phrase])[] = [
+      ['the open projects', /\bopen (projects?|folders?|workspaces?)\b/i],
+      ['their move locations', /\bmov(e|es|ed|ing)\b/i],
+      ['external storage', /`_external`|\bstorage folders?\b/i],
+      ['a project that is not open keeps its zips', /\b(not open|isn't open|closed)\b/i],
+      ['opening it and unpacking there', /\b(open (it|them|that project|the project|each)|(it's|it is|is|are) opened)\b/i],
+      ['the versions named in Left lines', /`Left\b/],
+      ['their clash resolved first', /\b(clash|conflict)/i],
+    ];
+
+    /** What `text` lacks of Unpack's scope, by what each phrase stands for. */
+    function missingScope(text: string): string[] {
+      return UNPACK_SCOPE.filter(([, phrase]) => !hasPhrases(text, [phrase])).map(([what]) => what);
+    }
+
+    it('HK-56: the Monthly archives bullet on going back to 0.1.x says what Unpack covers and how to finish a project that is not open', () => {
+      const bullet = proseBlocks(sectionText(readme(), MONTHLY_ARCHIVES)).find((block) => /\b0\.1\.x\b/.test(block));
+      assert.ok(bullet, 'no paragraph of Monthly archives names 0.1.x');
+      assert.deepEqual(missingScope(bullet), []);
+    });
+
+    it("HK-56: the Commands row of History: Unpack Archives says what it covers and how to finish a project that is not open", () => {
+      const table = docTables(sectionText(readme(), 'Commands')).find((candidate) => candidate.header[0] === 'Command');
+      assert.ok(table, 'no Commands table');
+      const row = table.rows.find((cells) => codeSpans(cells[0] ?? '')[0] === 'historyKeeper.unpackArchives');
+      assert.ok(row, 'no row for historyKeeper.unpackArchives');
+      assert.deepEqual(missingScope(row.join(' | ')), []);
+    });
+
+    it("HK-56: the Limits bullet that 0.1.x doesn't read zips says what Unpack covers and how to finish a project that is not open", () => {
+      const bullet = proseBlocks(sectionText(readme(), 'Limits')).find((block) => /\b0\.1\.x\b/.test(block) && block.includes('Unpack Archives'));
+      assert.ok(bullet, "no Limits bullet says 0.1.x needs Unpack Archives first");
+      assert.deepEqual(missingScope(bullet), []);
+    });
+
+    // Purge Old Versions walks the same roots as Unpack: the open projects, their move locations and `_external`.
+    /** What a Purge text lacks or still says wrong about its scope. */
+    function purgeScopeProblems(text: string): string[] {
+      return [
+        ...(/\bopen\b[^.]{0,40}\b(projects?|folders?)\b/i.test(text) ? [] : ['it does not name the open projects']),
+        ...(text.includes('`_external`') ? [] : ['it does not name `_external`']),
+        ...(/\bevery project\b/i.test(text) ? ['it still says every project'] : []),
+      ];
+    }
+
+    it('HK-56: the File layout text on Purge Old Versions says it covers the open projects and `_external`, not every project', () => {
+      const paragraph = proseBlocks(sectionText(readme(), 'File layout')).find((block) => block.includes('Purge Old Versions'));
+      assert.ok(paragraph, 'no paragraph of File layout names Purge Old Versions');
+      assert.deepEqual(purgeScopeProblems(paragraph), []);
+    });
+
+    it('HK-56: the Commands row of History: Purge Old Versions says it covers the open projects and `_external`, not every project', () => {
+      const table = docTables(sectionText(readme(), 'Commands')).find((candidate) => candidate.header[0] === 'Command');
+      assert.ok(table, 'no Commands table');
+      const row = table.rows.find((cells) => codeSpans(cells[0] ?? '')[0] === 'historyKeeper.purge');
+      assert.ok(row, 'no row for historyKeeper.purge');
+      assert.deepEqual(purgeScopeProblems(row.join(' | ')), []);
+    });
+  });
+
   describe('More extensions', () => {
     /** The More extensions section. */
     function moreSection(): string {
