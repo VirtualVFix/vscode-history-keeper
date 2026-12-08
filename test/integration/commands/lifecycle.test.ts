@@ -274,7 +274,9 @@ describe('deactivation', () => {
       if (open) {
         await window.showTextDocument(await workspace.openTextDocument(Uri.file(path)));
       }
-      const gate = gateReadVersion(cleanup, store, older);
+      // Restore reads the version once before its question, for the size and CRC-32 the answer is about (HK-32): that read
+      // passes, and the one after the answer is held.
+      const gate = gateReadVersion(cleanup, store, older, 1);
       try {
         const running = commands.executeCommand(COMMANDS.restore, versionTarget(older));
         await gate.waitHeld();

@@ -600,7 +600,9 @@ describe('restore commands', () => {
       const warning = warnings()[0] ?? '';
       assert.ok(warning.includes(baseName(path)), `the warning doesn't name the file: ${warning}`);
       assert.ok(warning.includes(formatVersionTime(older.time, TEST_LOCALE)), `the warning doesn't name the version time: ${warning}`);
-      assert.ok(warning.endsWith(' is gone. Nothing was restored.'), `the warning doesn't end with "is gone. Nothing was restored.": ${warning}`);
+      // HK-32 gave this warning one wording for a version that is gone and one whose bytes were replaced.
+      const gone = ' is gone or was replaced. Nothing was restored.';
+      assert.ok(warning.endsWith(gone), `the warning doesn't end with "${gone.trim()}": ${warning}`);
       assert.equal(fs.readFileSync(path, 'utf8'), CURRENT, 'the file was written');
       assert.deepEqual(await beforeRestoreVersions(path), [], 'a beforeRestore version was kept');
     });

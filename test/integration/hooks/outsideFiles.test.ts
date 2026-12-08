@@ -551,7 +551,9 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
     waiting(): number;
     /** How many reads of the file came in so far. */
     reads(): number;
-    /** Lets the held stats go on, and every later one straight through. */
+    /** From now on, every read of the file is counted and then waits until `open()` before it gets the bytes. */
+    holdReads(): void;
+    /** Lets the held stats and reads go on, and every later one straight through. */
     open(): void;
   }
 
@@ -565,6 +567,7 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
       release = resolve;
     });
     let holding = false;
+    let holdingReads = false;
     let waiting = 0;
     let reads = 0;
     const isFile = (uri: Uri): boolean => uri.scheme === 'file' && uri.fsPath === path;
@@ -583,12 +586,16 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
       readFile: async (uri: Uri): Promise<Uint8Array> => {
         if (isFile(uri)) {
           reads += 1;
+          if (holdingReads) {
+            await gate;
+          }
         }
         return real.readFile(uri);
       },
     }));
     const open = (): void => {
       holding = false;
+      holdingReads = false;
       release();
     };
     openGate = open;
@@ -598,6 +605,9 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
       },
       waiting: () => waiting,
       reads: () => reads,
+      holdReads: () => {
+        holdingReads = true;
+      },
       open,
     };
   }
@@ -622,7 +632,7 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
     assert.equal(await hasVersionWith(store, file, 'written after watching was turned off\n'), false, 'the bytes written after the opt-out got a disk version');
   });
 
-  it('HK-43: keeps no disk version of bytes a capture read before watching outside files was turned off during its burst hold', async () => {
+  it('HK-43: keeps no disk version of bytes a capture was reading when watching outside files was turned off, after its burst hold', async () => {
     const { store, hooks } = fixture;
     const file = outsideFile('burst-hold.txt');
     await openWatched(file);
@@ -630,14 +640,18 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
     const gate = gateFile(file);
     const readsBefore = gate.reads();
     const from = hooks.logged.length;
+    // The read is let through only once watching is off. The capture checked membership before it read, so its bytes
+    // come from a read that started while the file was watched, and only the check after the burst hold can drop them.
+    // Waiting for the setting on a loaded window could otherwise outlast the hold, which made this setup a race.
+    gate.holdReads();
 
     await writeUntilSeen(hooks, file, 'read while watched\n');
     await waitFor(() => gate.reads() > readsBefore, 'setup not reached: the capture to read the file', 5000);
-    // The capture now holds the bytes until the burst window of the change closes, about two seconds from here.
     await cleanup.setting('watchOutsideFiles', false);
-    await untilNotWatched(hooks, file, 1500);
+    await untilNotWatched(hooks, file);
     const decided = hooks.logged.slice(from).filter((line) => line.startsWith(`Capture of ${file} `));
     assert.deepEqual(decided, [], 'setup not reached: the capture was decided before watching was turned off');
+    gate.open();
     await settle(hooks, 3000);
 
     assert.equal(await hasVersionWith(store, file, 'read while watched\n'), false, 'the capture kept its bytes after the file left the watched set');

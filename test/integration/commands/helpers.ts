@@ -390,17 +390,23 @@ export type ReadGate = SaveGate;
 
 /**
  * Makes `store.readVersion` wait for `release()` when it reads `version` (matched by its version file) and pass every
- * other read on at once, until clean-up. Tests release it in a `finally`, as with `gateSaveVersion`.
+ * other read on at once, until clean-up. The first `skip` reads of `version` pass too. Tests release it in a `finally`,
+ * as with `gateSaveVersion`.
  */
-export function gateReadVersion(cleanup: Cleanup, store: HistoryStore, version: Version): ReadGate {
+export function gateReadVersion(cleanup: Cleanup, store: HistoryStore, version: Version, skip = 0): ReadGate {
   const readVersion = store.readVersion.bind(store);
   let open: () => void = () => undefined;
   const opened = new Promise<void>((resolve) => {
     open = resolve;
   });
   let held = 0;
+  let passed = 0;
   cleanup.store(store, 'readVersion', async (read: Version): Promise<Uint8Array> => {
     if (read.versionPath === version.versionPath) {
+      if (passed < skip) {
+        passed += 1;
+        return readVersion(read);
+      }
       held += 1;
       await opened;
     }
