@@ -161,6 +161,9 @@ interface FileWindow {
   readonly serial: number;
 }
 
+/** What the watcher reported for a path in a storage root. */
+export type PlainChangeKind = 'create' | 'change' | 'delete';
+
 /** The look the sweep has armed at one folder: its timer, when it is due, and the version files noted in the folder since. */
 interface SweepCheck {
   readonly timer: unknown;
@@ -279,8 +282,10 @@ export class HistoryCore {
   private readonly sweepChecks = new Map<string, SweepCheck>();
   /** The migrations asked for so far, one after the other: a second ask waits for the first instead of walking the same roots. */
   private migration: Promise<void> = Promise.resolve();
-  /** How many migrations, sweeps, sweep checks and Unpacks run now, or wait for the one before them. See `whenIdle`. */
+  /** How many migrations, sweeps, sweep checks, folder looks and Unpacks run now, or wait for the one before them. See `whenIdle`. */
   private activeWork = 0;
+  /** The folders whose look is queued and has not started, so a create event for one of them or below adds no look. */
+  private readonly pendingLooks = new Set<string>();
   /** What `whenIdle` calls wait on: woken whenever work ends or a sweep check goes. */
   private idleWaiters: (() => void)[] = [];
   /** How many `flushHeld` calls are running: no migration batch starts meanwhile, so the drain waits for at most one batch. */
@@ -820,9 +825,22 @@ export class HistoryCore {
    * change (events of one folder share that look): an agent checkpoint that has been quiet since is moved into its month's
    * archive then, any other plain pair is left for the next migration. A path where no file is by then (a delete event, as
    * for the files an intake claimed) is only a stat.
+   *
+   * The create event of a folder gets a look of its own (`queueFolderLook`): on Linux the watcher can report only the
+   * folder, and no event for the files written into it right after, so the checkpoints in it would wait for the next
+   * window start. `kind` is what the watcher reported; without it the event is a change, which a folder never gets a look for.
+   * A folder deleted and created again within one watcher batch can arrive as a change, which gets no look: an accepted gap,
+   * as it is rare and a change event of a path that is no version stays a no-op by design.
    */
-  notePlainChange(changedPath: string): void {
+  notePlainChange(changedPath: string, kind: PlainChangeKind = 'change'): void {
     if (this.archiveStore === undefined || this.disposed) {
+      return;
+    }
+    // A storage root made with the folders and checkpoints in it (`mkdir -p`) is a new folder too, though it has no split.
+    if (kind === 'create' && this.storageRoots().includes(changedPath)) {
+      if (this.mayIntake(changedPath)) {
+        this.queueFolderLook(changedPath, changedPath);
+      }
       return;
     }
     const split = this.splitStorage(changedPath);
@@ -831,8 +849,83 @@ export class HistoryCore {
       return;
     }
     const versionName = versionNameOfSidecar(split.fileName) ?? split.fileName;
-    if (parseVersionFileName(versionName) !== undefined && this.mayIntake(split.storageRoot)) {
-      this.armSweep(this.path.join(this.path.dirname(changedPath), versionName), QUIET_MS, true);
+    if (parseVersionFileName(versionName) !== undefined) {
+      if (this.mayIntake(split.storageRoot)) {
+        this.armSweep(this.path.join(this.path.dirname(changedPath), versionName), QUIET_MS, true);
+      }
+      return;
+    }
+    // An archive and the files the archive layer keeps beside it are never a folder of versions. "Directly in the root" is
+    // decided by the relative path, which the platform compares as it compares paths (without case on Windows).
+    const inRoot = entryFolderOf(split.storageRoot, this.path.dirname(changedPath), this.path) === '';
+    const isArchiveSibling = inRoot && isArchiveRelatedName(split.fileName);
+    if (kind === 'create' && !isArchiveSibling && this.mayIntake(split.storageRoot)) {
+      this.queueFolderLook(changedPath, split.storageRoot);
+    }
+  }
+
+  /**
+   * Has the folder at `folder` looked at once, a tick from now. A create event for a folder or anything under one whose look
+   * is queued adds none: the look lists everything below it, so a burst of events for a moved tree costs one listing of each
+   * folder. A look that has started is not waited for, so a folder created anew after it gets its own. The look is counted
+   * as running from here on, so `whenIdle` waits for it, and a failure is only logged.
+   */
+  private queueFolderLook(folder: string, root: string): void {
+    if ([...this.pendingLooks].some((pending) => isInside(folder, pending, this.path))) {
+      return;
+    }
+    // The look of `folder` covers the queued looks of the folders under it.
+    for (const pending of [...this.pendingLooks]) {
+      if (isInside(pending, folder, this.path)) {
+        this.pendingLooks.delete(pending);
+      }
+    }
+    this.pendingLooks.add(folder);
+    const noted = this.now();
+    this.tracked(() => this.lookAtNewFolder(folder, root, noted)).catch((error: unknown) => {
+      this.deps.log.warn(`Couldn't look at ${folder} for plain versions: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  /**
+   * The look at a new folder, which the watcher may have reported without the files written into it: arms a sweep check for
+   * every version in it and below it, as an event of each would have. It only reads, so it is not a task of the write
+   * queue and never holds up a save. Does nothing once the store is disposed, archives are off or the root may not be written.
+   * `noted` is when the create event came in: the quiet time of the versions found counts from it, as for an event of their own.
+   */
+  private async lookAtNewFolder(folder: string, root: string, noted: number): Promise<void> {
+    // A tick first, so the events a watcher reports together are all queued before the look reads the folder.
+    await Promise.resolve();
+    // Gone from the queue: the look of a folder above it took this one in.
+    const intake = this.intake;
+    if (!this.pendingLooks.delete(folder) || intake === undefined || !this.mayIntake(root)) {
+      return;
+    }
+    this.beginOperation();
+    if ((await this.fs.stat(folder))?.type !== 'directory' || !this.mayIntake(root)) {
+      return;
+    }
+    const versionPaths = await intake.versionPathsUnder(root, folder);
+    if (!this.mayIntake(root)) {
+      return;
+    }
+    // The sweep judges the files' own times when it runs, so a look that came late does not push the sweep later than the
+    // event would have.
+    const delay = Math.max(0, noted + QUIET_MS - this.now());
+    versionPaths.forEach((versionPath) => this.noteForSweep(versionPath, delay));
+  }
+
+  /**
+   * Has the sweep look at the version at `versionPath` in `delay` ms, unless its folder has a check armed already: the path
+   * then only joins that check, which is never moved. A file's own event sets its check by that file's time, and a look that
+   * found the file later must not bring the check earlier than 2 s after that event.
+   */
+  private noteForSweep(versionPath: string, delay: number): void {
+    const armed = this.sweepChecks.get(this.path.dirname(versionPath));
+    if (armed === undefined) {
+      this.armSweep(versionPath, delay, false);
+    } else {
+      armed.versionPaths.add(versionPath);
     }
   }
 

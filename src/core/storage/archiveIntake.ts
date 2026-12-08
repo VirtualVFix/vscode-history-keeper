@@ -318,6 +318,47 @@ export class ArchiveIntake {
     return { take, waiting };
   }
 
+  /**
+   * The paths of the version files that `folder`, a folder in `root` and everything below it hold, each once, whether the
+   * version file or only its sidecar is there. Reads only. The depth limit is the walk's, counted from `root`: a folder
+   * `MAX_DEPTH` levels below it is listed and nothing deeper. A top-level folder named like an archive is the history of a
+   * source folder of that name and is not listed, as in `collect`.
+   */
+  async versionPathsUnder(root: string, folder: string): Promise<string[]> {
+    const { fs, path } = this.deps;
+    const found = new Set<string>();
+    const visit = async (dir: string, depth: number): Promise<void> => {
+      if (depth > MAX_DEPTH || this.deps.stopped()) {
+        return;
+      }
+      for (const [name, type] of await fs.readDirectory(dir)) {
+        if (this.deps.stopped()) {
+          return;
+        }
+        if (type === 'directory') {
+          // A top-level folder named like an archive is a source folder's history, as `collect` leaves it.
+          if (dir === root && parseArchiveFileName(name) !== undefined) {
+            continue;
+          }
+          await visit(path.join(dir, name), depth + 1);
+        } else if (type === 'file') {
+          const versionName = versionNameOfSidecar(name) ?? name;
+          if (!name.endsWith(TEMP_SUFFIX) && parseVersionFileName(versionName) !== undefined) {
+            found.add(path.join(dir, versionName));
+          }
+        }
+      }
+    };
+    // The root itself is level 0, as in `collect`.
+    const relative = entryFolderOf(root, folder, path);
+    const depth = relative === '' ? 0 : relative.split('/').length;
+    if (depth === 1 && parseArchiveFileName(path.basename(folder)) !== undefined) {
+      return [];
+    }
+    await visit(folder, depth);
+    return [...found];
+  }
+
   /** The pair a version file called `name` in `dir` makes with its sidecar, or undefined when it isn't a version name or its sidecar isn't a file. */
   private pairAt(root: string, dir: string, name: string, types: ReadonlyMap<string, string>): PlainPair | undefined {
     const { path } = this.deps;

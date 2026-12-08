@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
 import type { ContentIdentity, HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
-import { HistoryCore, type OrphanRoot } from '../core/storage/historyCore';
+import { HistoryCore, type OrphanRoot, type PlainChangeKind } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
 import { STATE_KEYS } from '../constants';
 import { DEFAULT_STORAGE_SUBFOLDER, PROJECT_HISTORY_FOLDER, type FileHistory, type FileLocation, type ProjectInfo, type Version } from '../model';
@@ -257,9 +257,9 @@ export class VscodeHistoryStore implements HistoryStore {
       const watcher = workspace.createFileSystemWatcher(pattern);
       this.watchers.push(
         watcher,
-        watcher.onDidCreate((uri) => this.handleFileEvent(uri)),
-        watcher.onDidChange((uri) => this.handleFileEvent(uri)),
-        watcher.onDidDelete((uri) => this.handleFileEvent(uri)),
+        watcher.onDidCreate((uri) => this.handleFileEvent(uri, 'create')),
+        watcher.onDidChange((uri) => this.handleFileEvent(uri, 'change')),
+        watcher.onDidDelete((uri) => this.handleFileEvent(uri, 'delete')),
       );
     }
   }
@@ -275,12 +275,17 @@ export class VscodeHistoryStore implements HistoryStore {
     return resolved.filter(({ root, real }) => real !== root);
   }
 
-  private handleFileEvent(uri: UriType): void {
+  /**
+   * Handles one watcher event: tells the core's sweep about the path and queues the change for listeners. `kind` is passed
+   * on because on Linux the create event of a new folder can be the only event for the files written into it right after,
+   * so the core looks into a created folder for the versions an agent wrote there.
+   */
+  private handleFileEvent(uri: UriType, kind: PlainChangeKind): void {
     if (uri.scheme !== 'file') {
       return;
     }
     // A plain version or sidecar that an agent wrote is swept into its archive once it is quiet.
-    this.core.notePlainChange(this.rootPathOf(uri.fsPath) ?? uri.fsPath);
+    this.core.notePlainChange(this.rootPathOf(uri.fsPath) ?? uri.fsPath, kind);
     const change = this.core.changeFor(uri.fsPath) ?? this.changeForRealPath(uri.fsPath);
     if (change !== undefined) {
       this.batcher.add(change);
