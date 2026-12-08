@@ -3,7 +3,7 @@
 // the pieces copies move.
 import { END_LENGTH, localEntryLength, SIGNATURE, timestampSeconds } from './format';
 import type { CentralRecord } from './format';
-import { escapeName, foldersAbove } from './names';
+import { escapeName, foldersAbove, splitPath, tempPathOf } from './names';
 import { ArchiveError } from './ports';
 import type { ArchiveFiles, ArchiveHandle, ArchiveTunables } from './ports';
 import type { ArchiveEntry, ParsedArchive, ReadCaps } from './reader';
@@ -64,6 +64,63 @@ export async function guardWrite(ctx: WriteContext, state: FileState): Promise<v
   if (end.length !== END_LENGTH || view.getUint32(0, true) !== SIGNATURE.end || view.getUint32(16, true) !== state.directoryOffset) {
     throw conflict(ctx, 'The end of the archive is not the one it had when it was read');
   }
+}
+
+/**
+ * Throws `full` when a central directory of `directoryBytes` bytes (the records, without the end record) is more than a reader
+ * accepts, so the writer never publishes a file its own reader rejects. Called before anything is written.
+ */
+export function requireDirectoryRoom(ctx: WriteContext, directoryBytes: number): void {
+  if (directoryBytes > ctx.tunables.readMaxDirectoryBytes) {
+    throw new ArchiveError(
+      'full',
+      ctx.archivePath,
+      `The directory of ${ctx.archivePath} would have ${directoryBytes} bytes, past the ${ctx.tunables.readMaxDirectoryBytes} a reader accepts`,
+    );
+  }
+}
+
+/** Copies the first `size` bytes of the open archive into a new file at `tempPath`, syncs and closes it. The file is deleted when anything fails. */
+async function copyToTempFile(ctx: WriteContext, tempPath: string, size: number): Promise<void> {
+  const out = await ctx.files.createExclusive(tempPath);
+  let closing = false;
+  try {
+    for (let at = 0; at < size; ) {
+      const piece = await ctx.handle.read(at, Math.min(COPY_CHUNK, size - at));
+      if (piece.length === 0) {
+        throw conflict(ctx, 'The archive got shorter while it was copied');
+      }
+      await out.write(at, piece);
+      at += piece.length;
+    }
+    await out.sync();
+    closing = true;
+    await out.close();
+  } catch (error) {
+    if (!closing) {
+      await out.close().catch(() => undefined);
+    }
+    await ctx.files.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Gives the archive a file of its own: its bytes go to a temp file, which is synced and renamed over the archive's name, and
+ * the folder is synced. Another name of the old inode (a hard link an interrupted move left) keeps its bytes, which an in-place
+ * write through this name would have changed. `state` is what the archive looks like now. The caller reopens the archive afterwards.
+ */
+export async function detachArchive(ctx: WriteContext, state: FileState): Promise<void> {
+  const tempPath = tempPathOf(ctx.archivePath, ctx.token());
+  await copyToTempFile(ctx, tempPath, state.fileSize);
+  try {
+    await guardWrite(ctx, state);
+    await ctx.files.rename(tempPath, ctx.archivePath);
+  } catch (error) {
+    await ctx.files.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+  await ctx.files.syncFolder(splitPath(ctx.archivePath).folder);
 }
 
 /** Throws when `archive` isn't in our write layout: callers rewrite such an archive first. */

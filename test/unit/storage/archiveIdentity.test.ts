@@ -186,6 +186,20 @@ describe('HistoryCore archives: a plain pair and an archived pair with the same 
     assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
   });
 
+  it('HK-35: lists one row, the archived one, when its sidecar only says save and the plain pair has no sidecar', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes' }, { text: 'same bytes', label: sidecarText({ kind: 'save' }) });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+  });
+
+  it('HK-35: deletes the plain pair with the archived row when the archived sidecar only says save and the plain pair has none', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes' }, { text: 'same bytes', label: sidecarText({ kind: 'save' }) });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
+    assert.equal(h.fs.isFile(PLAIN), false);
+  });
+
   it('HK-35: keeps the plain pair with another label when the archived row of the same bytes is deleted', async () => {
     const h = archived();
     sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });

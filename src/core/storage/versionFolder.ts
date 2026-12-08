@@ -5,7 +5,7 @@ import type { Log } from '../../contracts';
 import { META_SUFFIX, type Version, type VersionMeta } from '../../model';
 import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { parseVersionFileName, type ParsedVersionName } from './names';
-import { parseSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, parseSidecar } from './sidecar';
 
 /** What the folder modules (reading, moving) need: the port, the platform's path rules and the log. */
 export interface FolderDeps {
@@ -22,10 +22,25 @@ const decoder = new TextDecoder();
  */
 const MAX_WALK_DEPTH = 64;
 
-/** The meta in a sidecar. One that can't be read or understood reads as a plain save, with a warning in the log. */
+/**
+ * The meta in a sidecar. One that can't be read or understood reads as a plain save, with a warning in the log. One larger
+ * than `MAX_SIDECAR_BYTES` reads as a plain save too, without being read: the size is asked first, and the file is never
+ * cut or rewritten.
+ */
 export async function readMeta(deps: FolderDeps, sidecarPath: string): Promise<VersionMeta> {
   try {
-    const result = parseSidecar(decoder.decode(await deps.fs.readFile(sidecarPath)));
+    const stat = await deps.fs.stat(sidecarPath);
+    if (stat !== undefined && stat.type === 'file' && stat.size > MAX_SIDECAR_BYTES) {
+      deps.log.debug(`Didn't read the sidecar ${sidecarPath}: it is larger than ${MAX_SIDECAR_BYTES} bytes.`);
+      return { kind: 'save' };
+    }
+    const bytes = await deps.fs.readFile(sidecarPath);
+    // A file that grew between the stat and the read is still not parsed.
+    if (bytes.byteLength > MAX_SIDECAR_BYTES) {
+      deps.log.debug(`Didn't use the sidecar ${sidecarPath}: it is larger than ${MAX_SIDECAR_BYTES} bytes.`);
+      return { kind: 'save' };
+    }
+    const result = parseSidecar(decoder.decode(bytes));
     if (result.ok) {
       return result.meta;
     }

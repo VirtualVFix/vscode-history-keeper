@@ -22,7 +22,7 @@ import { readEntryData } from './reader';
 import type { ArchiveEntry, ParsedArchive } from './reader';
 import { carryStoredNames, storedNamesOf } from './storedNames';
 import type { StoredNames } from './storedNames';
-import { archiveAfter, COPY_CHUNK, DEAD_MARKER, guardWrite, NameSpace, readCapsOf, requireAppendable } from './writeSupport';
+import { archiveAfter, COPY_CHUNK, DEAD_MARKER, guardWrite, NameSpace, readCapsOf, requireAppendable, requireDirectoryRoom } from './writeSupport';
 import type { FileState, WriteContext } from './writeSupport';
 
 // The tests reach recovery and the write context through the writer.
@@ -233,6 +233,7 @@ export async function appendEntries(
   const added = encoded.map((e) => e.record);
   const directory = encodeDirectory([...archive.records.filter((r) => !removed.has(r)), ...added], directoryOffset);
   const after = archiveAfter(archive, { removed: [...removed], added, directoryOffset, directory });
+  requireDirectoryRoom(ctx, directory.length - END_LENGTH);
   if (after.fileSize > ctx.tunables.maxBytes) {
     throw refusal(ctx, 'full', `The archive would pass ${ctx.tunables.maxBytes} bytes`);
   }
@@ -404,6 +405,11 @@ function keptSize(kept: KeptRecord): number {
   return kept.kind === 'verbatim' ? kept.length + kept.central.length : localEntryLength(kept.record) + centralRecordLength(kept.record);
 }
 
+/** The bytes a kept record takes in the new directory. */
+function keptDirectoryBytes(kept: KeptRecord): number {
+  return kept.kind === 'verbatim' ? kept.central.length : centralRecordLength(kept.record);
+}
+
 /**
  * Writes the result to tempPathOf(archivePath, token) (createExclusive), fsync, close, rename over archivePath, syncFolder.
  * Records not dropped stay: a usable entry in our layout, a renamed one, and a usable one with a data descriptor or zip64
@@ -423,6 +429,7 @@ export async function rewriteArchive(ctx: WriteContext, archive: ParsedArchive, 
   if (kept.length + added.length > ctx.tunables.maxEntries || size > ctx.tunables.maxBytes) {
     throw refusal(ctx, 'full', `The rewritten archive would pass ${ctx.tunables.maxEntries} entries or ${ctx.tunables.maxBytes} bytes`);
   }
+  requireDirectoryRoom(ctx, kept.reduce((sum, k) => sum + keptDirectoryBytes(k), 0) + added.reduce((sum, e) => sum + centralRecordLength(e.record), 0));
   const tempPath = tempPathOf(ctx.archivePath, ctx.token());
   await buildTempFile(ctx, tempPath, kept, added);
   try {

@@ -299,7 +299,13 @@ export class SaveHooks implements Disposable {
       return;
     }
     // One second older than the file's own time, so the original always sorts before the save that follows.
-    const outcome = await store.saveVersion(path, { kind: 'original', content: snapshot.content, time: snapshot.mtime - 1000 });
+    // The verdict `wants` just gave: the store drops the request if a setting changed while it waited in a queue.
+    const outcome = await store.saveVersion(path, {
+      kind: 'original',
+      content: snapshot.content,
+      time: snapshot.mtime - 1000,
+      eligibility: 'allowed',
+    });
     if (outcome.saved) {
       this.hasVersions.add(path);
       this.deps.noteOutsideVersion(path);
@@ -322,7 +328,7 @@ export class SaveHooks implements Disposable {
       }
       return;
     }
-    const outcome = await store.saveVersion(path, { kind: 'save', content: revision.content, time: revision.time });
+    const outcome = await store.saveVersion(path, { kind: 'save', content: revision.content, time: revision.time, eligibility: 'allowed' });
     // A deferred save is held for the end of the window, which only opens after a version of the file: it has history.
     if (outcome.saved || outcome.reason === 'unchanged' || outcome.reason === 'deferred') {
       this.hasVersions.add(path);

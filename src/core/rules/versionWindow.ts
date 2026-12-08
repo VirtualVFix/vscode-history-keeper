@@ -52,11 +52,18 @@ export function isPlainRequest(request: RequestShape): boolean {
 }
 
 /**
+ * The key a source path's window is kept under: the path itself, lower-cased on Windows, as `isInside` compares. Two paths
+ * with one key are one file and share a window; the original spelling is what a write uses.
+ */
+export function windowKey(sourcePath: string, pathApi: PlatformPath): string {
+  return pathApi.sep === '\\' ? sourcePath.toLowerCase() : sourcePath;
+}
+
+/**
  * Whether two source paths name the same file, and so the same window: without case on Windows, as `isInside` compares.
  */
 export function sameSourcePath(a: string, b: string, pathApi: PlatformPath): boolean {
-  const fold = (text: string): string => (pathApi.sep === '\\' ? text.toLowerCase() : text);
-  return fold(a) === fold(b);
+  return windowKey(a, pathApi) === windowKey(b, pathApi);
 }
 
 /**

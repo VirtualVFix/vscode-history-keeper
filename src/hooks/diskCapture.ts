@@ -6,6 +6,7 @@ import { burstGroupOf, BurstDetectors, type BurstGroup, type ChangeTimes } from 
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { QuietTimer } from '../core/rules/quietTimer';
 import { TurnQueue } from '../core/rules/turnQueue';
+import { isWatchedEvent } from '../core/rules/outsideFiles';
 import { exceedsSizeLimit } from '../core/storage/rules';
 import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
@@ -75,6 +76,7 @@ export class DiskCapture implements Disposable {
       log: deps.log,
       state: deps.state,
       onChange: this.onWatcherEvent,
+      onWithdrawn: (paths) => this.cancelWaiting(paths),
       track: deps.track,
       trackPersistence: deps.trackPersistence,
     });
@@ -163,6 +165,10 @@ export class DiskCapture implements Disposable {
           return;
         }
       }
+      // The file may have left the watched set while the look at it or the version list was awaited.
+      if (!this.outside.isMember(path, readSettings())) {
+        return;
+      }
       // Another event may have started a burst while this one waited for the version list.
       if (!this.burstIncludes(group, times, Date.now())) {
         // The group stays the one this event had, even if workspace folders change while the change waits (rare; at worst one extra version).
@@ -189,6 +195,19 @@ export class DiskCapture implements Disposable {
       }
     }
     this.endPauses(false, group.key);
+  }
+
+  /**
+   * Forgets the changes that wait for their quiet time in `paths`, outside files that left the watched set. A capture
+   * that already reads or holds bytes checks the membership itself, before it reads and before it saves.
+   */
+  private cancelWaiting(paths: readonly string[]): void {
+    for (const path of [...this.lastChange.keys()]) {
+      if (isWatchedEvent(path, paths, nodePath)) {
+        this.quiet.cancel(path);
+        this.lastChange.delete(path);
+      }
+    }
   }
 
   /** Ends the pauses of captures that hold bytes: those of one group, or all of them. `completed` tells whether the time was up. */
@@ -218,12 +237,16 @@ export class DiskCapture implements Disposable {
     });
   }
 
-  /** Capture is on, no save of ours explains the change, and the rules allow history for the file. */
+  /**
+   * Capture is on, no save of ours explains the change, the rules allow history for the file, and an outside file is
+   * still watched: turning watching off or closing its tab must stop a capture that is already under way.
+   */
   private passesRules(path: string, settings: Settings, now: number): boolean {
     return (
       settings.captureExternalChanges !== 'off' &&
       !this.deps.expectedWrites.explains(path, now) &&
-      historyAllowed(this.deps.store, path, settings)
+      historyAllowed(this.deps.store, path, settings) &&
+      this.outside.isMember(path, settings)
     );
   }
 
@@ -262,6 +285,11 @@ export class DiskCapture implements Disposable {
       if (!isFileStat(stat) || exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
         return;
       }
+      // The stat can take a while: an outside file that left the watched set meanwhile must not be read.
+      if (!this.outside.isMember(path, readSettings())) {
+        this.logDecision(path, times, 'dropped before reading: the file left the watched set');
+        return;
+      }
       const content = await readBytes(path);
       const time = Date.now();
       // The file may have grown between the stat and the read.
@@ -285,7 +313,7 @@ export class DiskCapture implements Disposable {
       }
       // The store decides whether the bytes equal the newest version, and whether the file's version window holds them back.
       await turn.ready;
-      const outcome = await store.saveVersion(path, { kind: 'disk', content, time });
+      const outcome = await store.saveVersion(path, { kind: 'disk', content, time, eligibility: 'allowed' });
       if (outcome.saved || outcome.reason === 'deferred') {
         this.logDecision(path, times, outcome.saved ? 'kept' : 'kept for the end of the window', deadline);
         this.outside.noteVersion(path);

@@ -17,6 +17,7 @@ import {
   type RebuildCause,
 } from '../core/rules/outsideFiles';
 import { settingKey } from '../core/settings';
+import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
 import { statPath } from './fsAccess';
@@ -31,6 +32,8 @@ export interface OutsideWatchDeps {
   readonly state: Memento;
   /** Gets the change of a file of the watched set. */
   onChange(uri: Uri): void;
+  /** Files that were in the watched set and left it (watching turned off, tab closed, rules changed). Their pending captures must stop. */
+  onWithdrawn(paths: readonly string[]): void;
   /** Makes `idle()` wait for `work`, and nothing else: a rebuild only looks at files, it writes no history. */
   track<T>(work: Promise<T>): Promise<T>;
   /** Makes `idle()` wait for `work`, and shutdown too: the write of the recent list. */
@@ -74,6 +77,18 @@ export class OutsideWatch implements Disposable {
   /** The outside files watched now. Empty while watching is off. */
   watchedFiles(): readonly string[] {
     return [...this.watched];
+  }
+
+  /**
+   * Whether a change of `path` may still be captured as far as the watched set goes: a file inside a workspace folder
+   * always, an outside one only while it is in the watched set and watching is on (the set is rebuilt a moment after a
+   * setting changes, so the setting is read too).
+   */
+  isMember(path: string, settings: Settings): boolean {
+    if (!isOutside(path, workspaceRoots(), nodePath)) {
+      return true;
+    }
+    return outsideWatchOn(settings) && isWatchedEvent(path, this.watched, nodePath);
   }
 
   /** The recent list as `workspaceState` holds it, for tests. */
@@ -153,8 +168,12 @@ export class OutsideWatch implements Disposable {
           (path) => isOutside(path, roots, nodePath) && historyAllowed(this.deps.store, path, settings),
         )
       : [];
+    const withdrawn = this.watched.filter((path) => !isWatchedEvent(path, members, nodePath));
     this.watched = members;
     this.syncWatchers(groupByFolder(members, nodePath));
+    if (withdrawn.length > 0) {
+      this.deps.onWithdrawn(withdrawn);
+    }
   }
 
   /**

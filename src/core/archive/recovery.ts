@@ -1,14 +1,14 @@
 // Crash recovery: rebuilds the directory of a torn archive from its local headers. A copy of the torn bytes is kept first.
 import { crc32 } from './crc32';
 import { FLAG_DESCRIPTOR, FLAG_ENCRYPTED, FLAG_UTF8, inflateLimited, localSizesOf, scanExtra, viewOf } from './fields';
-import { encodeDirectory, encodeEntry, fromDosDateTime, LOCAL_HEADER_LENGTH, SIGNATURE, startsEntry } from './format';
+import { encodeDirectory, encodeEntry, END_LENGTH, fromDosDateTime, LOCAL_HEADER_LENGTH, SIGNATURE, startsEntry } from './format';
 import type { CentralRecord } from './format';
 import { checkEntryName, damagedPathOf, escapeName, splitPath } from './names';
 import { ArchiveError } from './ports';
 import type { ArchiveHandle } from './ports';
 import { readArchive } from './reader';
 import type { ParsedArchive } from './reader';
-import { COPY_CHUNK, guardWrite, readCapsOf } from './writeSupport';
+import { COPY_CHUNK, guardWrite, readCapsOf, requireDirectoryRoom } from './writeSupport';
 import type { WriteContext } from './writeSupport';
 
 /** What a recovery found. */
@@ -203,7 +203,10 @@ async function keepDamagedCopy(ctx: WriteContext, fileSize: number): Promise<str
 /** The directory and end record for the kept records. Throws 'broken' when our records can't hold them (too many, or a size or offset past 32 bits). */
 function encodeRebuiltDirectory(ctx: WriteContext, records: readonly CentralRecord[], end: number): Uint8Array {
   try {
-    return encodeDirectory(records, end);
+    const directory = encodeDirectory(records, end);
+    // A directory the reader would reject is not written: the torn file stays as it is, and a save goes on in the next part.
+    requireDirectoryRoom(ctx, directory.length - END_LENGTH);
+    return directory;
   } catch (error) {
     if (error instanceof RangeError) {
       throw new ArchiveError('broken', ctx.archivePath, `The entries found can't be listed in a directory of ours: ${error.message}`, error);
@@ -216,7 +219,8 @@ function encodeRebuiltDirectory(ctx: WriteContext, records: readonly CentralReco
  * Scans local headers from 0 (see scanEntries) and encodes the directory after the last entry the scan got through, all
  * before anything is written. Then copies the archive to damagedPathOf, truncates, writes the directory and fsyncs. Throws
  * 'broken', with nothing written, when offset 0 holds neither a local header nor a dead marker (and the file isn't empty),
- * when the scan stops at a local header with a data descriptor, or when the directory can't be encoded.
+ * when the scan stops at a local header with a data descriptor, or when the directory can't be encoded; 'full', with nothing
+ * written, when the directory would be more than a reader accepts.
  */
 export async function recoverArchive(ctx: WriteContext): Promise<{ readonly archive: ParsedArchive; readonly report: RecoveryReport }> {
   const { size: fileSize } = await ctx.handle.stamp();

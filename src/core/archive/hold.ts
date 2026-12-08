@@ -5,14 +5,15 @@ import type { Log } from '../../contracts';
 import type { NewEntry } from './format';
 import { ArchiveLock } from './lock';
 import type { LockWaitLimit } from './lock';
+import { splitPath } from './names';
 import { ArchiveError } from './ports';
 import type { ArchiveErrorKind, ArchiveFiles, ArchiveHandle, ArchiveHost, ArchiveTunables, FileStamp } from './ports';
 import { emptyArchive, readArchive, readEntryData } from './reader';
 import type { ParsedArchive } from './reader';
 import { recoverArchive } from './recovery';
 import type { RecoveryReport } from './recovery';
-import { readCapsOf } from './writeSupport';
-import type { WriteContext } from './writeSupport';
+import { detachArchive, readCapsOf } from './writeSupport';
+import type { FileState, WriteContext } from './writeSupport';
 import { appendEntries, appendResultOf, dropEntries, planAppend, rewriteArchive } from './writer';
 import type { AppendResult, OnExisting, RewritePlan } from './writer';
 
@@ -29,8 +30,8 @@ export interface ArchiveWriter {
   /** Throws `unreadable` for a name that isn't in the directory, or an entry that doesn't read. */
   readEntry(name: string): Promise<Uint8Array>;
   /**
-   * Writes the items and the new directory in one go. Throws `full`, `tooLarge`, `nameTaken` or `badName` before writing
-   * anything. An append with nothing to write (an empty list, or `keepIfSame` keeping every item) writes nothing and is never `full`.
+   * Writes the items and the new directory in one go. Throws `full` (too many entries or bytes, or a directory a reader
+   * would reject), `tooLarge`, `nameTaken` or `badName` before writing anything. An append with nothing to write (an empty list, or `keepIfSame` keeping every item) writes nothing and is never `full`.
    */
   append(items: readonly NewEntry[], onExisting: OnExisting): Promise<AppendResult>;
   /**
@@ -180,6 +181,8 @@ export class Hold implements ArchiveWriter {
   private live = true;
   /** The archive was missing when this hold opened it, so the empty file it may leave is its own. */
   private createdHere = false;
+  /** The folder was synced after the file this hold created got its first bytes (or a rewrite renamed it into place). */
+  private nameDurable = false;
 
   private constructor(
     private readonly env: HoldEnv,
@@ -237,9 +240,11 @@ export class Hold implements ArchiveWriter {
     }
     // The plan was made against `before`: after a rewrite the records are new ones, so the append plans again.
     const reusable = this.current === before ? planned : undefined;
+    await this.detachShared();
     return this.write(async (ctx) => {
       const done = await appendEntries(ctx, this.current, items, onExisting, reusable);
       await this.settle(ctx.handle, done.archive);
+      await this.publishName(ctx.handle);
       return done.result;
     });
   }
@@ -255,6 +260,7 @@ export class Hold implements ArchiveWriter {
       await this.rewriteWith({ drop: names });
       return;
     }
+    await this.detachShared();
     await this.write(async (ctx) => {
       await this.settle(ctx.handle, await dropEntries(ctx, this.current, names));
     });
@@ -355,11 +361,72 @@ export class Hold implements ArchiveWriter {
     }
   }
 
-  private async recoverDirectory(handle: ArchiveHandle): Promise<ArchiveDirectory> {
+  private async recoverDirectory(opened: ArchiveHandle): Promise<ArchiveDirectory> {
+    const { size } = await opened.stamp();
+    // A recovery truncates the file in place, so a torn file with another name goes to an inode of its own first.
+    const handle = await this.detachedIfShared(opened, { fileSize: size, directoryOffset: 0, appendable: false });
     const { archive, report } = await recoverArchive(this.context(handle));
     this.recovery = report;
     this.env.announce(report);
     return asDirectory(archive, await handle.stamp(), this.env.tunables);
+  }
+
+  /**
+   * The handle itself when its file has one name; else the file is copied to an inode of its own under the archive's name
+   * (see `detachArchive`) and the hold goes on with a new handle on that copy.
+   */
+  private async detachedIfShared(handle: ArchiveHandle, state: FileState): Promise<ArchiveHandle> {
+    if ((await handle.stamp()).links <= 1) {
+      return handle;
+    }
+    await detachArchive(this.context(handle), state);
+    this.handle = undefined;
+    await closeQuietly(handle);
+    const fresh = await this.env.files.openWrite(this.archivePath);
+    this.handle = fresh;
+    return fresh;
+  }
+
+  /** Before an in-place write: an archive whose inode has another name is detached, and the directory takes the new file's stamp. */
+  private async detachShared(): Promise<void> {
+    const handle = this.handle;
+    if (handle === undefined) {
+      return;
+    }
+    const fresh = await viaPort(this.archivePath, () => this.detachedIfShared(handle, this.current));
+    if (fresh !== handle) {
+      // The bytes are the same, so the parsed directory still describes them.
+      this.current = { ...this.current, stamp: await viaPort(this.archivePath, () => fresh.stamp()) };
+    }
+  }
+
+  /**
+   * After the first write into a file this hold created: syncs the archive's folder, so the name is durable before the task
+   * goes on (it may claim and delete plain files right after). When that fails the file is removed, so a retry creates and
+   * syncs it again, and the error comes out: the task's claim never runs.
+   */
+  private async publishName(handle: ArchiveHandle): Promise<void> {
+    if (!this.createdHere || this.nameDurable) {
+      return;
+    }
+    try {
+      await this.env.files.syncFolder(splitPath(this.archivePath).folder);
+    } catch (error) {
+      await this.removeUnpublished(handle);
+      throw error;
+    }
+    this.nameDurable = true;
+  }
+
+  /** Deletes the file this hold created when its name couldn't be made durable. Never throws. */
+  private async removeUnpublished(handle: ArchiveHandle): Promise<void> {
+    try {
+      if ((await this.ownedStamp(handle)) !== undefined) {
+        await this.removeEmptyFile();
+      }
+    } catch (error) {
+      this.env.log.debug(`Could not remove the unpublished file ${this.archivePath}: ${String(error)}`);
+    }
   }
 
   private context(handle: ArchiveHandle): WriteContext {
@@ -426,6 +493,8 @@ export class Hold implements ArchiveWriter {
   private async rewriteWith(plan: RewritePlan): Promise<void> {
     await this.write(async (ctx) => {
       await rewriteArchive(ctx, this.current, plan);
+      // The rewrite synced the folder after its rename.
+      this.nameDurable = true;
       // The rename left the open handle on the replaced file.
       this.handle = undefined;
       await closeQuietly(ctx.handle);

@@ -10,6 +10,7 @@ import { ArchiveError, type ArchiveHandle, type FileStamp } from '../archive/por
 import { NameSpace } from '../archive/writeSupport';
 import { archivePathOf, entryFileName, entryFolder, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
+import { folderChain, syncFolders } from './durable';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { parseVersionFileName, versionFileName } from './names';
@@ -81,6 +82,8 @@ interface Clash {
 interface Landing {
   readonly gone: Planned[];
   readonly clashed: Clash[];
+  /** The plain folders the landed versions sit in, from the folder of each up to the destination root: synced before the source is touched. */
+  readonly folders: Set<string>;
 }
 
 /** What one append into a destination archive did. */
@@ -130,11 +133,16 @@ function entryNamesOf(plan: Planned): string[] {
   return plan.sidecar === undefined ? [plan.from] : [plan.from, plan.sidecar.name];
 }
 
-/** `plans` by the month of their version's time. */
-function byMonth(plans: readonly Planned[]): Map<string, Planned[]> {
-  const groups = new Map<string, Planned[]>();
-  for (const plan of plans) {
-    groups.set(plan.month, [...(groups.get(plan.month) ?? []), plan]);
+/** `items` by month, the months in the order they first appear and each month's items in input order. Buckets grow in place, so the work is linear. */
+export function byMonth<T extends { readonly month: string }>(items: readonly T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const bucket = groups.get(item.month);
+    if (bucket === undefined) {
+      groups.set(item.month, [item]);
+    } else {
+      bucket.push(item);
+    }
   }
   return groups;
 }
@@ -448,7 +456,7 @@ export class ArchiveMover {
     land: (landing: Landing) => Promise<void>,
     left?: string[],
   ): Promise<{ arrived: number; failure: unknown }> {
-    const landing: Landing = { gone: [], clashed: [] };
+    const landing: Landing = { gone: [], clashed: [], folders: new Set() };
     let failure: unknown;
     try {
       await land(landing);
@@ -458,6 +466,8 @@ export class ArchiveMover {
     let durable = true;
     if (landing.gone.length > 0) {
       try {
+        // Plain landings: the nested folders first, up to the root (their files were synced as they were placed).
+        await syncFolders(this.deps, landing.folders);
         await this.kit.files.syncFolder(toRoot);
       } catch (error) {
         failure ??= error;
@@ -655,13 +665,20 @@ export class ArchiveMover {
       const why = await this.placePlain(toRoot, plan, pair.data, pair.sidecarData);
       if (why === undefined) {
         landing.gone.push(plan);
+        const target = versionPathOfEntry(toRoot, plan.to, this.deps.path);
+        folderChain(this.deps.path, this.deps.path.dirname(target), toRoot).forEach((folder) => landing.folders.add(folder));
       } else {
         landing.clashed.push({ plan, why });
       }
     }
   }
 
-  /** The plain pair of `plan` at its place in `toRoot`; undefined when it is there now, else why it isn't. */
+  /**
+   * The plain pair of `plan` at its place in `toRoot`; undefined when it is there now and its bytes are flushed, else why it
+   * isn't. A label found at the destination with the bytes of the version's own label and no version next to it is the one a
+   * failed attempt of this move left (HK-28): the placement goes on with it, and a rollback takes it back like a label it
+   * wrote. Any other label stays and keeps the version at the source.
+   */
   private async placePlain(toRoot: string, plan: Planned, data: Uint8Array, sidecarData: Uint8Array | undefined): Promise<string | undefined> {
     const target = versionPathOfEntry(toRoot, plan.to, this.deps.path);
     const label = target + META_SUFFIX;
@@ -672,21 +689,56 @@ export class ArchiveMover {
         there === 'file' &&
         (await this.fileHolds(target, data)) &&
         (sidecarData === undefined ? labelThere === undefined : labelThere === 'file' && (await this.fileHolds(label, sidecarData)));
-      return same ? undefined : `${target} holds a different version or label with the same name.`;
+      if (!same) {
+        return `${target} holds a different version or label with the same name.`;
+      }
+      // Found, not written: left by an earlier attempt, so its bytes may not have reached the disk.
+      await this.syncPlain(target, sidecarData === undefined ? undefined : label);
+      return undefined;
     }
-    if (labelThere !== undefined) {
+    const ownLabel = sidecarData !== undefined && labelThere === 'file' && (await this.fileHolds(label, sidecarData));
+    if (labelThere !== undefined && !ownLabel) {
       return `${label} is a label of another version.`;
     }
-    if (sidecarData !== undefined && (await placeNew(this.deps, label, sidecarData)) === 'taken') {
+    if (sidecarData !== undefined && !ownLabel && (await placeNew(this.deps, label, sidecarData)) === 'taken') {
       return `${label} was taken meanwhile.`;
     }
-    if ((await placeNew(this.deps, target, data)) === 'taken') {
-      if (sidecarData !== undefined) {
-        await takeBackLabelCopy(this.deps, label, sidecarData);
-      }
+    if ((await this.placeVersion(target, data, label, sidecarData)) === 'taken') {
       return `${target} was taken meanwhile.`;
     }
+    await this.syncPlain(target, sidecarData === undefined ? undefined : label);
     return undefined;
+  }
+
+  /**
+   * Places the version at `target` after its label is in place. When it can't be placed, whether it is taken or any
+   * exception comes, the label is taken back by `takeBackLabelCopy`, which deletes only a file holding the label's bytes
+   * (HK-28); an exception is rethrown after it.
+   */
+  private async placeVersion(target: string, data: Uint8Array, label: string, sidecarData: Uint8Array | undefined): Promise<'placed' | 'taken'> {
+    try {
+      if ((await placeNew(this.deps, target, data)) === 'placed') {
+        return 'placed';
+      }
+    } catch (error) {
+      if (sidecarData !== undefined) {
+        // Best effort: the placement's own error is the one to report.
+        await takeBackLabelCopy(this.deps, label, sidecarData).catch(() => undefined);
+      }
+      throw error;
+    }
+    if (sidecarData !== undefined) {
+      await takeBackLabelCopy(this.deps, label, sidecarData);
+    }
+    return 'taken';
+  }
+
+  /** Flushes the bytes of the plain version at `target` and of its label at `label` when it has one, so the names a crash keeps hold the bytes. */
+  private async syncPlain(target: string, label: string | undefined): Promise<void> {
+    await this.deps.fs.syncFile(target);
+    if (label !== undefined) {
+      await this.deps.fs.syncFile(label);
+    }
   }
 
   /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */

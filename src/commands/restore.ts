@@ -2,9 +2,9 @@
 import { commands, Range, Uri, workspace, WorkspaceEdit, type QuickPickItem, type TextDocument } from 'vscode';
 import { COMMANDS } from '../constants';
 import type { HistoryEligibility } from '../contracts';
-import { parseArchiveFileName } from '../core/archive/names';
 import { decodeText, detectEncoding, encodingLabel, type TextEncoding } from '../core/rules/encoding';
 import { formatVersionTime } from '../core/rules/timeFormat';
+import { identityOf, resolveRestoreTarget, type CandidateStep, type PickedIdentity, type ResolvedRestore } from '../core/storage/restoreTarget';
 import { historyBlock, type HistoryBlock } from '../hooks/historyAllowed';
 import type { FileHistory, Version } from '../model';
 import { readSettings } from '../shared/settings';
@@ -167,6 +167,8 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
   // Each turn asks about the file as it is now. The answer only counts if the file is still that way right before the
   // first write; otherwise nothing is written and the next turn asks again, which takes a new answer from the user.
   let lead = '';
+  // What the question is about: its bytes are read now and only their size and CRC-32 are kept through the dialog.
+  const identity = identityOf(version.versionPath, await deps.store.readVersion(version));
   for (;;) {
     const asked = askedAbout(deps, path);
     const keepCopy = await confirmRestore(deps, version, time, asked, lead);
@@ -175,7 +177,7 @@ async function restoreVersion(deps: CommandDeps, version: Version): Promise<void
     }
     // From the answer on, everything runs as persistent work: a window that closes now still finds the safety version
     // and the restored content on disk once deactivation finishes. Only the question above may be left unanswered.
-    const turn = await deps.persist(restoreAfterAnswer(deps, version, { keepCopy, asked, time }));
+    const turn = await deps.persist(restoreAfterAnswer(deps, version, identity, { keepCopy, asked, time }));
     if (turn === 'over') {
       return;
     }
@@ -199,44 +201,47 @@ interface Answered {
 }
 
 /**
- * `picked` as it sits now: the version of its file with the same time and version file name. A storage move gives the
- * same version a new folder, so the `versionPath` the user picked from may be gone. Undefined when it was deleted or
- * purged meanwhile.
+ * The version to write for `picked`, with the bytes that were checked against `identity`, or undefined when no version
+ * holds them. The exact path first; then the same bytes where a sweep or migration moved them (the store finds them by
+ * size and CRC-32 in any part of the month); then a version of the file now with the same time and version file name,
+ * which is what a storage move leaves under a new folder. Whatever is found is read and compared again, so a different
+ * revision of the same name is never taken for the picked one.
  */
-async function versionNow(deps: CommandDeps, picked: Version): Promise<Version | undefined> {
-  const fileName = fileNameOf(picked.versionPath);
-  const versions = await deps.store.listVersions(picked.sourcePath);
-  // Whether a version's path runs through the archive of its own month: a segment named like `history-2026-12.zip` for
-  // a version of December 2026. A folder above the project with such a name, of another month, says nothing.
-  // The month comes from the version's name, as the store files it: a clock that changed zones since says nothing.
-  const isInArchive = (version: Version): boolean => {
-    const month = `${version.timestamp.slice(0, 4)}-${version.timestamp.slice(4, 6)}`;
-    return version.versionPath.split(/[\\/]/).some((segment) => parseArchiveFileName(segment)?.month === month);
-  };
-  // The exact path first: a plain and an archived version of one name and time may hold different bytes. Then the same
-  // time and name in the same form (both in an archive, or both plain files), which is what a moved folder leaves.
-  const archived = isInArchive(picked);
-  return (
-    versions.find((version) => version.versionPath === picked.versionPath) ??
-    versions.find((version) => version.time === picked.time && fileNameOf(version.versionPath) === fileName && isInArchive(version) === archived)
-  );
+async function versionNow(deps: CommandDeps, picked: Version, identity: PickedIdentity): Promise<ResolvedRestore<Version> | undefined> {
+  const fileName = fileNameOf(identity.versionPath);
+  let listed: Promise<readonly Version[]> | undefined;
+  const versionsOfFile = (): Promise<readonly Version[]> => (listed ??= deps.store.listVersions(picked.sourcePath));
+  const steps: CandidateStep<Version>[] = [
+    async () => (await versionsOfFile()).filter((version) => version.versionPath === identity.versionPath),
+    async () => {
+      const moved = await deps.store.versionMovedFrom(identity.versionPath, identity);
+      return moved === undefined ? [] : [moved];
+    },
+    async () => (await versionsOfFile()).filter((version) => version.time === picked.time && fileNameOf(version.versionPath) === fileName),
+  ];
+  return resolveRestoreTarget(identity, steps, (version) => deps.store.readVersion(version));
+}
+
+/** The warning when no version holds the bytes the user was asked about: nothing is written, no safety version either. */
+function versionGoneText(file: string, time: string): string {
+  return `The version from ${time} of ${file} is gone or was replaced. Nothing was restored.`;
 }
 
 /**
  * One turn of Restore after the answer. `over` when Restore is finished; `askAgain` or `moved` when the answer no
  * longer holds (the history block changed, or the version folder did) and Restore must ask again.
  */
-async function restoreAfterAnswer(deps: CommandDeps, picked: Version, { keepCopy, asked, time }: Answered): Promise<RestoreTurn> {
+async function restoreAfterAnswer(deps: CommandDeps, picked: Version, identity: PickedIdentity, { keepCopy, asked, time }: Answered): Promise<RestoreTurn> {
   const path = picked.sourcePath;
-  // Looked up again in every turn: a storage move while the question was open (or between two turns) took the version
-  // to a new folder, and reading it from the old `versionPath` would fail.
-  const version = await versionNow(deps, picked);
-  if (version === undefined) {
-    deps.ui.warn(`The version from ${time} of ${fileNameOf(path)} is gone. Nothing was restored.`);
+  // Looked up again in every turn: a sweep, a storage move or another window may have changed the version while the
+  // question was open. Only a version with the bytes of the one the user was asked about is written.
+  // Read first: the safety version can merge with or replace the one being restored.
+  const resolved = await versionNow(deps, picked, identity);
+  if (resolved === undefined) {
+    deps.ui.warn(versionGoneText(fileNameOf(path), time));
     return 'over';
   }
-  // Read first: the safety version can merge with or replace the one being restored.
-  const bytes = await deps.store.readVersion(version);
+  const { version, bytes } = resolved;
   const document = openDocument(path);
   let target: OpenTarget | undefined;
   if (document !== undefined) {

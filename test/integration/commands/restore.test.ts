@@ -896,19 +896,27 @@ describe('restore commands', () => {
       return calls;
     }
 
-    /** Adds `path` to `historyKeeper.exclude` and waits until this window reads it back. */
+    /**
+     * Adds `path` to `historyKeeper.exclude` and waits until this window reads it back. A workspace setting is written to
+     * the workspace file, and VS Code 1.81 can take seconds under load to read it back, so the wait is long.
+     */
     async function excludeAndWait(path: string): Promise<void> {
       await exclude(path);
       await waitFor(
         () => (workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
         'the exclude setting to reach this window',
-        5000,
+        // Under mocha's 20 s test timeout, so a slow setting still fails with this message.
+        12000,
       );
     }
 
     /**
      * A closed file that gets history, restored to its older version: the usual question is answered Restore, but the
      * file is added to `historyKeeper.exclude` while that question is open. The question that may follow gets `answer`.
+     *
+     * The setup steps are checked here, each with its own message, so a failure says which one didn't happen: the usual
+     * question wasn't asked, the setting didn't reach this window while it was open (a throw inside the question would
+     * only show as Restore's error toast and no second question), or Restore stopped with an error.
      */
     async function restoreExcludedDuringConfirm(
       prefix: string,
@@ -917,15 +925,25 @@ describe('restore commands', () => {
       const { path, older } = await fileWithVersions(prefix);
       const versionsBefore = await store.listVersions(path);
       const confirms: ConfirmCall[] = [];
+      let settingFailure: string | undefined;
       cleanup.ui(hooks, 'confirm', async (message: string, detail: string | undefined, action: string) => {
         confirms.push({ message, detail, action });
-        await excludeAndWait(path);
+        try {
+          await excludeAndWait(path);
+        } catch (error) {
+          settingFailure = error instanceof Error ? error.message : String(error);
+        }
         return true;
       });
       const asks = recordAsk(cleanup, hooks, answer);
 
       await commands.executeCommand(COMMANDS.restore, versionTarget(older));
       await hooks.idle();
+
+      assert.equal(confirms.length, 1, `setup: the usual restore question was not asked once: ${JSON.stringify({ confirms, messages })}`);
+      assert.equal(settingFailure, undefined, 'setup: the exclude setting did not reach this window while the usual question was open');
+      const errors = messages.filter((call) => call.method === 'error');
+      assert.deepEqual(errors, [], 'setup: Restore stopped with an error');
       return { path, older, asks, confirms, versionsBefore };
     }
 
@@ -971,7 +989,7 @@ describe('restore commands', () => {
         await waitFor(
           () => !(workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
           'the exclude setting without the file to reach this window',
-          5000,
+          12000,
         );
         return KEEP_COPY;
       });
@@ -1163,7 +1181,7 @@ describe('restore commands', () => {
         await waitFor(
           () => !(workspace.getConfiguration(CONFIG_SECTION).get<string[]>('exclude') ?? []).includes(`**/${baseName(path)}`),
           'the exclude setting without the file to reach this window',
-          5000,
+          12000,
         );
       }
 

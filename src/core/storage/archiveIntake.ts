@@ -11,8 +11,9 @@ import { META_SUFFIX } from '../../model';
 import { crc32 } from '../archive/crc32';
 import { parseArchiveFileName } from '../archive/names';
 import { entryFolderOf, joinEntry, monthOf } from './archivePaths';
+import { byMonth } from './archiveMoves';
 import type { AppendedEntry, ArchiveStore, HeldPair, PairClaimer, PairEntry } from './archiveStore';
-import type { HistoryFileSystem } from './fileSystem';
+import type { EntryStat, HistoryFileSystem } from './fileSystem';
 import { listedAt, removeEmptyFolders } from './folderMove';
 import { parseVersionFileName, tempFileName, TEMP_SUFFIX, versionNameOfSidecar } from './names';
 import { sameBytes } from './rules';
@@ -28,6 +29,15 @@ export const INTAKE_CHUNK_SIZE = 100;
 /** How long the files of a pair must stay unchanged before an intake takes it, in milliseconds. */
 export const QUIET_MS = 2000;
 
+/** The most bytes (versions and sidecars) one append of a batch holds in memory, like a move's lock hold. */
+const DEFAULT_MAX_BATCH_BYTES = 32 * 1024 * 1024;
+
+/** What bounds the intake's batches besides their count. */
+export interface IntakeTunables {
+  /** The most bytes of version and sidecar files one append carries; a pair over it alone stays plain, unread. */
+  readonly maxBatchBytes: number;
+}
+
 /** Folder levels below a root the walk reads: links are never followed, so only a very deep tree reaches it. */
 const MAX_DEPTH = 64;
 
@@ -35,6 +45,14 @@ const decoder = new TextDecoder();
 
 /** What a pass takes: every plain pair (`all`, the migration), or only pairs whose sidecar says `"source": "agent"` (the sweep). */
 export type IntakeKind = 'all' | 'agent';
+
+/** What the sweep saw of an agent pair when it selected it: the stamps of both files, the sidecar saying `"source": "agent"`. */
+export interface AgentSeen {
+  readonly versionMtime: number;
+  readonly versionSize: number;
+  readonly sidecarMtime: number;
+  readonly sidecarSize: number;
+}
 
 /** A plain version file with its sidecar file, if it has one, and where it goes in an archive. */
 export interface PlainPair {
@@ -44,6 +62,11 @@ export interface PlainPair {
   readonly entryName: string;
   /** The month of the version's own time, `YYYY-MM`. */
   readonly month: string;
+  /**
+   * Set by the sweep only (HK-47): the pair is taken as an agent's, so it is admitted only while its files still have these
+   * stamps and its loaded sidecar still says agent. Left plain for a later pass otherwise.
+   */
+  readonly agentSeen?: AgentSeen;
 }
 
 /** A pair that a pass leaves for later, because its files changed less than `QUIET_MS` ago. */
@@ -89,6 +112,17 @@ export interface IntakeDeps {
   now(): number;
   /** Whether the intake has to stop: the store was disposed, or a shutdown drain is waiting. Asked before every step that writes. */
   stopped(): boolean;
+  /** Overrides of the batch limits; the defaults apply to what is left out. */
+  readonly tunables?: Partial<IntakeTunables>;
+}
+
+/** A pair with the sizes of its files, looked at before any bytes are read. */
+interface MeasuredPair {
+  readonly pair: PlainPair;
+  readonly version: EntryStat;
+  readonly sidecar: EntryStat | undefined;
+  /** The bytes of both files. */
+  readonly bytes: number;
 }
 
 /** A pair with the bytes read from disk. */
@@ -100,8 +134,8 @@ interface LoadedPair {
 /** What `claim` finds at a public name. */
 type Claimed = 'gone' | 'deleted' | 'parked';
 
-/** Whether a pass takes a pair now, leaves it alone, or looks at it again in `waitMs`. */
-type Verdict = 'take' | 'skip' | { readonly waitMs: number };
+/** Whether a pass takes a pair now (with what the sweep saw of an agent pair), leaves it alone, or looks at it again in `waitMs`. */
+type Verdict = 'skip' | { readonly waitMs: number } | { readonly seen: AgentSeen | undefined };
 
 /** What a claim made of a pair: archived and gone (`moved`), still plain (`stayed`), or its version file was gone (`gone`). */
 type ClaimOutcome = 'moved' | 'stayed' | 'gone';
@@ -130,14 +164,54 @@ function stagedBase(name: string): string | undefined {
 
 /** `pairs` grouped by month, oldest first, in batches of at most `INTAKE_BATCH_SIZE`. */
 export function batchesOf(pairs: readonly PlainPair[]): PlainPair[][] {
-  const byMonth = new Map<string, PlainPair[]>();
-  for (const pair of pairs) {
-    byMonth.set(pair.month, [...(byMonth.get(pair.month) ?? []), pair]);
-  }
-  return [...byMonth.keys()].sort().flatMap((month) => {
-    const ofMonth = byMonth.get(month) ?? [];
+  const months = byMonth(pairs);
+  return [...months.keys()].sort().flatMap((month) => {
+    const ofMonth = months.get(month) ?? [];
     return Array.from({ length: Math.ceil(ofMonth.length / INTAKE_BATCH_SIZE) }, (_, n) => ofMonth.slice(n * INTAKE_BATCH_SIZE, (n + 1) * INTAKE_BATCH_SIZE));
   });
+}
+
+/** `items` in groups whose bytes add up to at most `limit`, in order. An item over the limit on its own is a group of its own. */
+function groupsByBytes(items: readonly MeasuredPair[], limit: number): MeasuredPair[][] {
+  const groups: MeasuredPair[][] = [];
+  let current: MeasuredPair[] = [];
+  let bytes = 0;
+  for (const item of items) {
+    if (current.length > 0 && bytes + item.bytes > limit) {
+      groups.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(item);
+    bytes += item.bytes;
+  }
+  if (current.length > 0) {
+    groups.push(current);
+  }
+  return groups;
+}
+
+/** Whether the files with these stamps are the files the sweep selected. */
+function sameAsSeen(seen: AgentSeen, version: EntryStat | undefined, sidecar: EntryStat | undefined): boolean {
+  return (
+    version !== undefined &&
+    sidecar !== undefined &&
+    version.mtime === seen.versionMtime &&
+    version.size === seen.versionSize &&
+    sidecar.mtime === seen.sidecarMtime &&
+    sidecar.size === seen.sidecarSize
+  );
+}
+
+/** Whether the sidecar bytes say the version is an agent's. */
+function isAgentLabel(sidecarBytes: Uint8Array): boolean {
+  const parsed = parseSidecar(decoder.decode(sidecarBytes));
+  return parsed.ok && parsed.meta.source === 'agent';
+}
+
+/** `pair`, marked with what the sweep saw of it. */
+function withSeen(pair: PlainPair, seen: AgentSeen | undefined): PlainPair {
+  return seen === undefined ? pair : { ...pair, agentSeen: seen };
 }
 
 /** Moves plain pairs into archives. One instance per store; it keeps only which warnings it has said and when it first saw a file dated in the future. */
@@ -146,7 +220,11 @@ export class ArchiveIntake {
   /** The time this instance first saw each file whose mtime was ahead of the clock: such a file is quiet 2 s after that. */
   private readonly futureSeen = new Map<string, number>();
 
-  constructor(private readonly deps: IntakeDeps) {}
+  private readonly maxBatchBytes: number;
+
+  constructor(private readonly deps: IntakeDeps) {
+    this.maxBatchBytes = deps.tunables?.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES;
+  }
 
   private get folderDeps(): FolderDeps {
     const { fs, path, log } = this.deps;
@@ -192,10 +270,13 @@ export class ArchiveIntake {
             continue;
           }
           const verdict = await this.judge(pair, kind);
-          if (verdict === 'take') {
-            pairs.push(pair);
-          } else if (verdict !== 'skip') {
+          if (verdict === 'skip') {
+            continue;
+          }
+          if ('waitMs' in verdict) {
             waiting.push({ versionPath: pair.versionPath, waitMs: verdict.waitMs });
+          } else {
+            pairs.push(withSeen(pair, verdict.seen));
           }
         }
       }
@@ -225,10 +306,13 @@ export class ArchiveIntake {
         continue;
       }
       const verdict = await this.judge(pair, 'agent');
-      if (verdict === 'take') {
-        take.push(pair);
-      } else if (verdict !== 'skip') {
+      if (verdict === 'skip') {
+        continue;
+      }
+      if ('waitMs' in verdict) {
         waiting.push({ versionPath, waitMs: verdict.waitMs });
+      } else {
+        take.push(withSeen(pair, verdict.seen));
       }
     }
     return { take, waiting };
@@ -297,7 +381,12 @@ export class ArchiveIntake {
     if (waitMs <= 0) {
       // Taken: the files go, and a file that comes at these paths later is a new one.
       this.forgetFuture(versionPath, sidecarPath);
-      return 'take';
+      // The sweep takes an agent pair as it is now: the batch admits it only while it still is (HK-47).
+      const seen =
+        kind === 'agent' && sidecar !== undefined
+          ? { versionMtime: version.mtime, versionSize: version.size, sidecarMtime: sidecar.mtime, sidecarSize: sidecar.size }
+          : undefined;
+      return { seen };
     }
     return agent ? { waitMs } : 'skip';
   }
@@ -331,8 +420,7 @@ export class ArchiveIntake {
   /** Whether the sidecar at `sidecarPath` says the version is an agent's. A sidecar that can't be read says no. */
   private async isAgent(sidecarPath: string): Promise<boolean> {
     try {
-      const parsed = parseSidecar(decoder.decode(await this.deps.fs.readFile(sidecarPath)));
-      return parsed.ok && parsed.meta.source === 'agent';
+      return isAgentLabel(await this.deps.fs.readFile(sidecarPath));
     } catch {
       return false;
     }
@@ -377,11 +465,42 @@ export class ArchiveIntake {
    * archive that holds them. A pair whose name the archive holds with other bytes stays plain, with one warning. A failure
    * on one pair is logged and the rest go on. A pair whose version file is gone by its claim (an agent deleted its
    * checkpoint) takes the entries this pass wrote for it out of the archive again; one that was archived before stays.
+   *
+   * The files are measured first and the batch is split by bytes (versions and sidecars) as well as by count: each append
+   * holds at most `maxBatchBytes` in memory, and a pair over that alone stays plain without its bytes read (HK-37). A pair
+   * the sweep took as an agent's is admitted only while its files and its sidecar's provenance are as the sweep saw them
+   * (HK-47); otherwise it stays plain for a later pass.
    */
   async runBatch(root: string, batch: readonly PlainPair[]): Promise<IntakeResult> {
-    const loaded: LoadedPair[] = [];
+    // Sizes first: nothing is read before it is known that it fits, and a pair over the budget alone is never read (HK-37).
+    const measured: MeasuredPair[] = [];
+    let stayed = 0;
     for (const pair of batch) {
-      const found = this.deps.stopped() ? undefined : await this.load(pair);
+      const found = this.deps.stopped() ? undefined : await this.measure(pair);
+      if (found === undefined) {
+        continue;
+      }
+      if (found.bytes > this.maxBatchBytes) {
+        this.deps.log.debug(`Left ${pair.versionPath} plain: its files are ${found.bytes} bytes, over the ${this.maxBatchBytes} an archive write holds at once.`);
+        stayed += 1;
+      } else {
+        measured.push(found);
+      }
+    }
+    const moved: string[] = [];
+    for (const group of groupsByBytes(measured, this.maxBatchBytes)) {
+      const done = await this.runGroup(root, group);
+      moved.push(...done.moved);
+      stayed += done.stayed;
+    }
+    return { moved, stayed };
+  }
+
+  /** `runBatch` for pairs of one month whose files, together, fit the byte budget: one append, and the claims in its hold. */
+  private async runGroup(root: string, group: readonly MeasuredPair[]): Promise<IntakeResult> {
+    const loaded: LoadedPair[] = [];
+    for (const item of group) {
+      const found = this.deps.stopped() ? undefined : await this.load(item);
       if (found !== undefined) {
         loaded.push(found);
       }
@@ -433,21 +552,57 @@ export class ArchiveIntake {
     return { moved, stayed };
   }
 
-  /** The bytes of a pair, or undefined when a file is gone or can't be read: the pair is left for the next pass. */
-  private async load(pair: PlainPair): Promise<LoadedPair | undefined> {
+  /**
+   * The sizes of a pair's files, read without their bytes. Undefined when a file is gone or can't be looked at, or when the
+   * sweep selected the pair and its files are not what it saw (HK-47): the pair is left for a later pass.
+   */
+  private async measure(pair: PlainPair): Promise<MeasuredPair | undefined> {
     const { fs } = this.deps;
     try {
-      const stat = await fs.stat(pair.versionPath);
-      if (stat?.type !== 'file') {
+      const version = await fs.stat(pair.versionPath);
+      const sidecar = pair.sidecarPath === undefined ? undefined : await fs.stat(pair.sidecarPath);
+      if (version?.type !== 'file' || (pair.sidecarPath !== undefined && sidecar?.type !== 'file')) {
         return undefined;
       }
-      const data = await fs.readFile(pair.versionPath);
-      const sidecar = pair.sidecarPath === undefined ? undefined : await fs.readFile(pair.sidecarPath);
-      return { pair, entry: { name: pair.entryName, data, sidecar, mtimeMs: stat.mtime } };
+      if (pair.agentSeen !== undefined && !sameAsSeen(pair.agentSeen, version, sidecar)) {
+        this.deps.log.debug(`Skipped ${pair.versionPath}: it changed since the sweep selected it.`);
+        return undefined;
+      }
+      return { pair, version, sidecar, bytes: version.size + (sidecar?.size ?? 0) };
     } catch (error) {
       this.deps.log.debug(`Skipped ${pair.versionPath}: ${messageOf(error)}`);
       return undefined;
     }
+  }
+
+  /** The bytes of a measured pair, or undefined when a file is gone or can't be read, or (a sweep pair) is no longer the agent pair that was selected: the pair is left for the next pass. */
+  private async load({ pair, version }: MeasuredPair): Promise<LoadedPair | undefined> {
+    const { fs } = this.deps;
+    try {
+      const data = await fs.readFile(pair.versionPath);
+      const sidecar = pair.sidecarPath === undefined ? undefined : await fs.readFile(pair.sidecarPath);
+      if (pair.agentSeen !== undefined && !(await this.stillAgentPair(pair, pair.agentSeen, sidecar))) {
+        this.deps.log.debug(`Skipped ${pair.versionPath}: it is no longer the agent pair the sweep selected.`);
+        return undefined;
+      }
+      return { pair, entry: { name: pair.entryName, data, sidecar, mtimeMs: version.mtime } };
+    } catch (error) {
+      this.deps.log.debug(`Skipped ${pair.versionPath}: ${messageOf(error)}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether the pair is still what the sweep selected, now that its bytes are read: the sidecar read says agent, and the
+   * files have the stamps they had. A change between the first look and the read shows in the stamps taken after the read.
+   */
+  private async stillAgentPair(pair: PlainPair, seen: AgentSeen, sidecarBytes: Uint8Array | undefined): Promise<boolean> {
+    if (sidecarBytes === undefined || pair.sidecarPath === undefined || !isAgentLabel(sidecarBytes)) {
+      return false;
+    }
+    const version = await this.deps.fs.stat(pair.versionPath);
+    const sidecar = await this.deps.fs.stat(pair.sidecarPath);
+    return sameAsSeen(seen, version, sidecar);
   }
 
   /** `claimPair`, with a failure logged: the pair then stays plain. */

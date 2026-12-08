@@ -8,13 +8,16 @@ import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, ty
 import { crc32 } from '../archive/crc32';
 import { parseArchiveFileName } from '../archive/names';
 import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
+import { readCapsOf } from '../archive/writeSupport';
+import { isPlainRequest } from '../rules/versionWindow';
 import { GuardedArchiveFiles } from './archiveBoundary';
+import { EntryReader } from './archiveEntryReader';
 import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
 import type { HistoryFileSystem } from './fileSystem';
 import { buildVersion } from './versionFolder';
 import { newestFirst, sameBytes } from './rules';
-import { serializeSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, parseSidecar, sameMeta, serializeSidecar } from './sidecar';
 import { foldFolder, VolumeCache, type VolumeRules } from './volume';
 
 /** What the store needs to keep versions in monthly archives. Without it the store reads and writes plain versions only. */
@@ -85,6 +88,29 @@ export interface ArchiveSaveRequest {
   readonly content: Uint8Array;
   /** The sidecar text, when the version needs one. */
   readonly sidecar: string | undefined;
+  /**
+   * A write that waited for the end of its version window: it replaces a plain version of the same second, never a version
+   * that is not plain (a checkpoint, an original, a note, an agent's). Decided under the archive's lock, in this archive and
+   * in the month's other parts, because another window may have committed one since the caller looked.
+   */
+  readonly refuseProtected?: boolean;
+}
+
+/**
+ * What `save` did: put the version into `archivePath`, left it to the caller as a plain file, or refused it because the
+ * same second already holds the version at `versionPath` that is not plain (only for a `refuseProtected` request).
+ */
+export type ArchiveSaveResult =
+  | { readonly outcome: 'archived'; readonly archivePath: string }
+  | { readonly outcome: 'plain' }
+  | { readonly outcome: 'refused'; readonly versionPath: string };
+
+/** Thrown inside the task of a held save that found a version of its second that is not plain: nothing is written, and it is no archive failure. */
+class ProtectedVersionFound extends Error {
+  constructor(readonly versionPath: string) {
+    super(`${versionPath} is not a plain version`);
+    this.name = 'ProtectedVersionFound';
+  }
 }
 
 /** How the entries of an archive that a drop or delete removes are removed: marked dead, or rewritten out of the file. */
@@ -97,19 +123,44 @@ interface WriteDone {
   readonly compact: boolean;
 }
 
-/** What `removeEntries` did: how many versions (not their sidecar entries) left the archive, and whether a compaction is due. */
+/**
+ * What `removeEntries` did: how many versions (not their sidecar entries) left the archive, which ones by entry name, and
+ * whether a compaction is due. Only entries this call removed are named: one that another window removed first is not.
+ */
 export interface Removal {
   readonly removed: number;
+  readonly removedNames: readonly string[];
   readonly compact: boolean;
 }
 
-/** `WriteDone` of a removal, with the count of versions it removed. */
+/** `WriteDone` of a removal, with the version entries it removed. */
 interface RemoveDone extends WriteDone {
-  readonly removed: number;
+  readonly removedNames: readonly string[];
 }
 
+/** A save that leaves the version to the caller as a plain file. */
+const PLAIN_RESULT: ArchiveSaveResult = { outcome: 'plain' };
+
 /** A removal that did nothing. */
-const NOTHING_REMOVED: Removal = { removed: 0, compact: false };
+const NOTHING_REMOVED: Removal = { removed: 0, removedNames: [], compact: false };
+
+/**
+ * The plain copy of an archived version, as the store looked at it: where it is, and the size and CRC-32 of its bytes and
+ * of its sidecar (none when it has none). The copy is deleted only while it still has this identity.
+ */
+export interface PlainTwin {
+  readonly path: string;
+  readonly data: ContentIdentity;
+  readonly sidecar: ContentIdentity | undefined;
+}
+
+/** The size and CRC-32 of `bytes`. */
+export function identityOf(bytes: Uint8Array): ContentIdentity {
+  return { size: bytes.byteLength, crc32: crc32(bytes) };
+}
+
+/** What `changedEntries` says: the names that changed, or `all` when the archive was shown with no baseline and anything may have changed. */
+export type EntryChanges = readonly string[] | 'all';
 
 /** One plain version, with its sidecar when it has one, to put into an archive: the bytes as they were read from disk. */
 export interface PairEntry {
@@ -189,6 +240,7 @@ const MAX_PARTS_TRIED = 64;
 const SHUTDOWN_LOCK_WAIT_MS = 500;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 /** The entries of a directory by name with a mark that changes when their bytes do. */
 function signaturesOf(entries: readonly ArchiveEntry[]): Map<string, string> {
@@ -208,8 +260,10 @@ export class ArchiveStore {
   /** What each archive held when the store last looked, for `changedEntries`. */
   private readonly baselines = new Map<string, Map<string, string>>();
   private readonly warned = new Set<string>();
-  /** The stamp of each archive that couldn't be rebuilt, so it isn't tried again until the file changes. */
+  /** The stamp of each archive that is damaged beyond a rebuild, so it isn't tried again until the file changes. */
   private readonly unrebuildable = new Map<string, string>();
+  /** The archives a listing has read: an event for one of them with no baseline may hide a change the view still shows. */
+  private readonly shown = new Set<string>();
 
   constructor(private readonly deps: ArchiveStoreDeps) {
     const { config } = deps;
@@ -291,17 +345,28 @@ export class ArchiveStore {
    * The index of each archive of `storageRoot` that can be listed, oldest first, read one archive at a time so a caller
    * that stops early reads no further.
    */
-  private async *indexesIn(storageRoot: string, rules: VolumeRules): AsyncGenerator<{ archivePath: string; index: ArchiveIndex }> {
+  private async *indexesIn(
+    storageRoot: string,
+    rules: VolumeRules,
+  ): AsyncGenerator<{ archivePath: string; index: ArchiveIndex; directory: ArchiveDirectory }> {
     for (const { archivePath } of await this.archivesIn(storageRoot)) {
       const directory = await this.directoryOf(archivePath);
       if (directory !== undefined) {
-        yield { archivePath, index: indexOf(directory, rules) };
+        yield { archivePath, index: indexOf(directory, rules), directory };
       }
     }
   }
 
   /** `directoryOf`, telling a missing archive (undefined) from one whose versions can't be listed. */
   private async readDirectory(archivePath: string): Promise<ArchiveDirectory | undefined | 'unreadable'> {
+    const found = await this.readDirectoryOnce(archivePath);
+    if (typeof found === 'object') {
+      this.shown.add(archivePath);
+    }
+    return found;
+  }
+
+  private async readDirectoryOnce(archivePath: string): Promise<ArchiveDirectory | undefined | 'unreadable'> {
     try {
       return await this.archives.read(archivePath);
     } catch (error) {
@@ -316,7 +381,11 @@ export class ArchiveStore {
     }
   }
 
-  /** A broken archive read again after a rebuild, where the store may write it. Undefined, with a warning, when that fails or isn't allowed. */
+  /**
+   * A broken archive read again after a rebuild, where the store may write it. Undefined, with a warning, when that fails
+   * or isn't allowed. Only a verdict about the file is remembered (it is `broken` or `unreadable` after the rebuild's own
+   * look): a lock another window held or a file error is gone later, so the next read tries again.
+   */
   private async rebuilt(archivePath: string): Promise<ArchiveDirectory | undefined> {
     const root = this.deps.path.dirname(archivePath);
     const stamp = await this.stampKey(archivePath);
@@ -326,7 +395,9 @@ export class ArchiveStore {
           await this.archives.recover(archivePath);
           return await this.archives.read(archivePath);
         } catch (error) {
-          this.unrebuildable.set(archivePath, stamp);
+          if (error instanceof ArchiveError && (error.kind === 'broken' || error.kind === 'unreadable')) {
+            this.unrebuildable.set(archivePath, stamp);
+          }
           this.deps.log.debug(`Couldn't rebuild ${archivePath}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -375,9 +446,29 @@ export class ArchiveStore {
     return this.archivedVersion(archived.version.sourcePath, archived, meta).version;
   }
 
-  private metaOf(archived: { archivePath: string; index: ArchiveIndex; indexed: IndexedVersion }): Promise<VersionMeta> {
+  /** The meta of `archived`, with its sidecar entry read through `read` (the archive layer's own read when none is given). */
+  private metaOf(archived: { archivePath: string; index: ArchiveIndex; indexed: IndexedVersion }, read = this.layerRead(archived.archivePath)): Promise<VersionMeta> {
     const label = versionPathOfEntry(archived.archivePath, archived.indexed.entry.name, this.deps.path);
-    return archived.index.metaOf(archived.indexed, label, (name) => this.archives.readEntry(archived.archivePath, name), this.deps.log);
+    return archived.index.metaOf(archived.indexed, label, read, this.deps.log);
+  }
+
+  /** The archive layer's read of one entry of `archivePath`: it opens and stamps the file for each entry. */
+  private layerRead(archivePath: string): (entry: ArchiveEntry) => Promise<Uint8Array> {
+    return (entry) => this.archives.readEntry(archivePath, entry.name);
+  }
+
+  /**
+   * One reader for all the sidecars of one archive in one listing: one open and one stamp check, not one per label. The
+   * size, CRC-32 and header checks of each entry stay.
+   */
+  private readerFor(archivePath: string, directory: ArchiveDirectory): EntryReader {
+    return new EntryReader({
+      files: this.guard,
+      archivePath,
+      directory,
+      caps: readCapsOf(this.tunables),
+      fallback: this.layerRead(archivePath),
+    });
   }
 
   /**
@@ -390,12 +481,17 @@ export class ArchiveStore {
     const rules = await this.rulesOf(loc.storageRoot);
     const key = foldFolder(entryFolderOf(loc.storageRoot, loc.versionDir, path), rules);
     const found: ArchivedVersion[] = [];
-    for await (const { archivePath, index } of this.indexesIn(loc.storageRoot, rules)) {
-      for (const indexed of index.inFolder(key)) {
-        if (indexed.parsed.name === loc.name && indexed.parsed.ext === loc.ext) {
-          const ref = { archivePath, index, indexed };
-          found.push(this.archivedVersion(loc.sourcePath, ref, withMeta ? await this.metaOf(ref) : undefined));
+    for await (const { archivePath, index, directory } of this.indexesIn(loc.storageRoot, rules)) {
+      const reader = this.readerFor(archivePath, directory);
+      try {
+        for (const indexed of index.inFolder(key)) {
+          if (indexed.parsed.name === loc.name && indexed.parsed.ext === loc.ext) {
+            const ref = { archivePath, index, indexed };
+            found.push(this.archivedVersion(loc.sourcePath, ref, withMeta ? await this.metaOf(ref, (entry) => reader.read(entry)) : undefined));
+          }
         }
+      } finally {
+        await reader.close();
       }
     }
     return found;
@@ -410,11 +506,17 @@ export class ArchiveStore {
     const { path } = this.deps;
     const rules = await this.rulesOf(storageRoot);
     const found: ArchivedVersion[] = [];
-    for await (const { archivePath, index } of this.indexesIn(storageRoot, rules)) {
-      for (const indexed of index.versions) {
-        const ref = { archivePath, index, indexed };
-        const sourcePath = path.join(sourceDirOf(folderToRelative(indexed.folder, path)), indexed.parsed.name + indexed.parsed.ext);
-        found.push(this.archivedVersion(sourcePath, ref, withMeta ? await this.metaOf(ref) : undefined));
+    for await (const { archivePath, index, directory } of this.indexesIn(storageRoot, rules)) {
+      // One reader for the archive's labels: the project listing reads thousands of them.
+      const reader = this.readerFor(archivePath, directory);
+      try {
+        for (const indexed of index.versions) {
+          const ref = { archivePath, index, indexed };
+          const sourcePath = path.join(sourceDirOf(folderToRelative(indexed.folder, path)), indexed.parsed.name + indexed.parsed.ext);
+          found.push(this.archivedVersion(sourcePath, ref, withMeta ? await this.metaOf(ref, (entry) => reader.read(entry)) : undefined));
+        }
+      } finally {
+        await reader.close();
       }
     }
     return found;
@@ -481,8 +583,9 @@ export class ArchiveStore {
 
   /**
    * `plain` and `archived` as one list, newest first, without the plain versions that an archived entry of the same file
-   * name already stands for: the same size, CRC-32 and bytes, as when a copy was moved into an archive and the plain file
-   * is still there. Other bytes under the same name are another version, and stay.
+   * name already stands for: the same size, CRC-32 and bytes, and the same label (kind, note and source), as when a pair
+   * was moved into an archive and the plain files are still there. Other bytes or another label under the same name are
+   * another version, and stay.
    */
   async mergeWithPlain(plain: readonly Version[], archived: readonly ArchivedVersion[]): Promise<Version[]> {
     const kept: Version[] = [];
@@ -496,12 +599,12 @@ export class ArchiveStore {
     return newestFirst([...kept, ...archived.map((found) => found.version)]);
   }
 
-  /** Whether one of `archived` holds the bytes of the plain `version`. Reads the plain file only when a size matches. */
+  /** Whether one of `archived` holds the bytes and the label of the plain `version`. Reads the plain file only when a size and a label match. */
   private async hasTwin(version: Version, archived: readonly ArchivedVersion[]): Promise<boolean> {
     const { fs } = this.deps;
     const stat = await fs.stat(version.versionPath);
-    const sameSize = archived.filter((found) => found.entry.size === stat?.size);
-    if (sameSize.length === 0) {
+    const candidates = archived.filter((found) => found.entry.size === stat?.size && sameMeta(found.version, version));
+    if (candidates.length === 0) {
       return false;
     }
     let bytes: Uint8Array;
@@ -510,7 +613,7 @@ export class ArchiveStore {
     } catch {
       return false;
     }
-    for (const found of sameSize) {
+    for (const found of candidates) {
       if (await this.sameBytes(found, bytes)) {
         return true;
       }
@@ -519,11 +622,13 @@ export class ArchiveStore {
   }
 
   /**
-   * The plain version file that holds the same bytes as the archived entry, under the same name in the folder the entry
-   * names: the copy a listing folds into the archived row. Undefined when there is none, when its bytes differ, or when
-   * the archive may not be changed (the row then stays, and so does its copy).
+   * The plain version file that is the same version as the archived entry, under the same name in the folder the entry
+   * names: the copy a listing folds into the archived row. The same version means the same bytes and the same label (kind,
+   * note and source, as the sidecars parse). Undefined when there is none, when its bytes or its label differ, when its
+   * sidecar is too large to be read, or when the archive may not be changed (the row then stays, and so does its copy).
+   * What was looked at comes back as an identity, so the copy is deleted only while it still has it.
    */
-  async plainTwinOf(archivePath: string, entryName: string): Promise<string | undefined> {
+  async plainTwinOf(archivePath: string, entryName: string): Promise<PlainTwin | undefined> {
     const { fs, path } = this.deps;
     const storageRoot = path.dirname(archivePath);
     if (!this.mayWrite(storageRoot)) {
@@ -534,10 +639,49 @@ export class ArchiveStore {
       return undefined;
     }
     try {
-      return (await this.hasBytes(archivePath, entryName, await fs.readFile(twin))) ? twin : undefined;
+      const data = await fs.readFile(twin);
+      const archivedMeta = (await this.hasBytes(archivePath, entryName, data)) ? await this.archivedMetaOf(archivePath, entryName) : undefined;
+      const label = archivedMeta === undefined ? undefined : await this.plainLabelOf(twin);
+      if (archivedMeta === undefined || label === undefined || !sameMeta(archivedMeta, label.meta)) {
+        return undefined;
+      }
+      return { path: twin, data: identityOf(data), sidecar: label.identity };
     } catch {
       return undefined;
     }
+  }
+
+  /** The label of the archived version at `entryName`, undefined when the archive doesn't hold it. */
+  private async archivedMetaOf(archivePath: string, entryName: string): Promise<VersionMeta | undefined> {
+    const directory = await this.directoryOf(archivePath);
+    if (directory === undefined) {
+      return undefined;
+    }
+    const index = indexOf(directory, await this.rulesOf(this.deps.path.dirname(archivePath)));
+    const indexed = index.named(entryName);
+    return indexed === undefined ? undefined : this.metaOf({ archivePath, index, indexed });
+  }
+
+  /**
+   * The label of the plain version file `versionPath`, and the identity of its sidecar file (none when it has none). A
+   * sidecar that doesn't parse says `save`, as in a listing. Undefined for a sidecar that is no file or is too large to read.
+   */
+  private async plainLabelOf(versionPath: string): Promise<{ meta: VersionMeta; identity: ContentIdentity | undefined } | undefined> {
+    const { fs } = this.deps;
+    const sidecarPath = versionPath + META_SUFFIX;
+    const stat = await fs.stat(sidecarPath);
+    if (stat === undefined) {
+      return { meta: { kind: 'save' }, identity: undefined };
+    }
+    if (stat.type !== 'file' || stat.size > MAX_SIDECAR_BYTES) {
+      return undefined;
+    }
+    const bytes = await fs.readFile(sidecarPath);
+    if (bytes.byteLength > MAX_SIDECAR_BYTES) {
+      return undefined;
+    }
+    const parsed = parseSidecar(decoder.decode(bytes));
+    return { meta: parsed.ok ? parsed.meta : { kind: 'save' }, identity: identityOf(bytes) };
   }
 
   // Changes
@@ -546,32 +690,41 @@ export class ArchiveStore {
    * The names of the entries of `archivePath` that were added, removed or changed since the last call for it, and the new
    * look becomes the baseline. Only this call sets a baseline: a listing doesn't, because a change that came in between a
    * listing and the watcher's event would then go unreported. An archive with no baseline counts every entry it holds as
-   * added. Undefined when nothing changed or the archive can't be read.
+   * added, and one that a listing read before (so a view may show its versions) answers `all` once: what the view shows
+   * of it is unknown, and a removal can't be named from an empty baseline. That look becomes the baseline, so the next
+   * event is compared with it. Undefined when nothing changed or the archive can't be read.
    */
-  async changedEntries(archivePath: string): Promise<string[] | undefined> {
-    const before = this.baselines.get(archivePath) ?? new Map<string, string>();
+  async changedEntries(archivePath: string): Promise<EntryChanges | undefined> {
+    const known = this.baselines.get(archivePath);
+    const shownBefore = known === undefined && this.shown.has(archivePath);
+    const before = known ?? new Map<string, string>();
     const directory = await this.readDirectory(archivePath);
     if (directory === 'unreadable') {
       return undefined;
     }
     const now = signaturesOf(directory?.entries ?? []);
-    const changed = [...new Set([...before.keys(), ...now.keys()])].filter((name) => before.get(name) !== now.get(name));
     this.baselines.set(archivePath, now);
+    if (shownBefore) {
+      return 'all';
+    }
+    const changed = [...new Set([...before.keys(), ...now.keys()])].filter((name) => before.get(name) !== now.get(name));
     return changed.length === 0 ? undefined : changed;
   }
 
   // Writing
 
   /**
-   * Appends a version, and its sidecar entry when it has one, to its month's archive in one write. Returns the path of the
-   * archive, or undefined when the version stays a plain file: the root may not be written as an archive, the month's
-   * archive name is a folder of history, or the archive layer couldn't write (each logged once, except the first). A
-   * clash with a folder inside the archive rejects.
+   * Appends a version, and its sidecar entry when it has one, to its month's archive in one write. Says `archived` with the
+   * path of the archive, or `plain` when the version stays a plain file: the root may not be written as an archive, the
+   * month's archive name is a folder of history, or the archive layer couldn't write (each logged once, except the first).
+   * A `refuseProtected` request that finds a version of its second that is not plain, in this archive or another part of
+   * the month, under the lock, is `refused`: nothing is written, and the caller doesn't fall back to a plain file. A clash
+   * with a folder inside the archive rejects.
    */
-  async save(request: ArchiveSaveRequest): Promise<string | undefined> {
+  async save(request: ArchiveSaveRequest): Promise<ArchiveSaveResult> {
     const { storageRoot } = request;
     if (!this.mayWrite(storageRoot)) {
-      return undefined;
+      return PLAIN_RESULT;
     }
     const month = monthOf(request.timestamp);
     const layout = await this.layoutOf(storageRoot);
@@ -581,22 +734,25 @@ export class ArchiveStore {
       const archivePath = archivePathOf(storageRoot, month, part, this.deps.path);
       if (layout.folders.has(this.deps.path.basename(archivePath))) {
         this.warnOnce(`folder ${archivePath}`, () => this.deps.log.warn(`${archivePath} is a folder of history, so ${month} stays in plain files.`));
-        return undefined;
+        return PLAIN_RESULT;
       }
       if (await this.stillUnrebuildable(archivePath)) {
         this.keptPlain(request.sourcePath, archivePath, 'broken');
-        return undefined;
+        return PLAIN_RESULT;
       }
       // An archive whose lock timed out in the drain stays plain for the rest of it: each wait costs part of the budget.
       if (this.shuttingDown && this.lockedInDrain.has(archivePath)) {
         this.keptPlain(request.sourcePath, archivePath, 'lockTimeout');
-        return undefined;
+        return PLAIN_RESULT;
       }
       try {
         await this.ensureRoot(storageRoot);
-        const done = await this.archives.update(archivePath, (writer) => this.append(writer, request));
+        const done = await this.archives.update(archivePath, (writer) => this.append(writer, request, archivePath, ofMonth));
         this.advanceBaseline(archivePath, done.entries, done.touched);
       } catch (error) {
+        if (error instanceof ProtectedVersionFound) {
+          return { outcome: 'refused', versionPath: error.versionPath };
+        }
         if (!(error instanceof ArchiveError) || error.kind === 'nameTaken') {
           throw error;
         }
@@ -608,19 +764,25 @@ export class ArchiveStore {
           this.lockedInDrain.add(archivePath);
         }
         this.keptPlain(request.sourcePath, archivePath, error.kind);
-        return undefined;
+        return PLAIN_RESULT;
       }
       await this.dropFromOtherParts(ofMonth, archivePath, request.entryName);
-      return archivePath;
+      return { outcome: 'archived', archivePath };
     }
     this.keptPlain(request.sourcePath, archivePathOf(storageRoot, month, part, this.deps.path), 'full');
-    return undefined;
+    return PLAIN_RESULT;
   }
 
-  /** The task of a save: the version, and its sidecar or a plain save's sidecar over a labeled one it replaces. */
-  private async append(writer: ArchiveWriter, request: ArchiveSaveRequest): Promise<WriteDone> {
+  /**
+   * The task of a save: the version, and its sidecar or a plain save's sidecar over a labeled one it replaces. A held save
+   * first looks, under the lock, for a version of its second that is not plain (`ProtectedVersionFound`).
+   */
+  private async append(writer: ArchiveWriter, request: ArchiveSaveRequest, archivePath: string, ofMonth: readonly ArchiveRef[]): Promise<WriteDone> {
     const { entryName, time, content } = request;
     const sidecarName = entryName + META_SUFFIX;
+    if (request.refuseProtected === true) {
+      await this.refuseProtectedSecond(writer, request, archivePath, ofMonth);
+    }
     const items: NewEntry[] = [{ name: entryName, data: content, mtimeMs: time }];
     if (request.sidecar !== undefined) {
       items.push({ name: sidecarName, data: encoder.encode(request.sidecar), mtimeMs: time });
@@ -630,6 +792,67 @@ export class ArchiveStore {
     }
     await writer.append(items, 'replace');
     return { entries: writer.directory.entries, touched: items.map((item) => item.name), compact: false };
+  }
+
+  /**
+   * Throws `ProtectedVersionFound` when this archive, held by `writer`, or another part of the month holds a version at the
+   * save's entry name whose sidecar says it is not plain. The other parts are read without a lock: a checkpoint that is
+   * committed there from now on is the next save's to see, as it would be for a save made at once.
+   */
+  private async refuseProtectedSecond(writer: ArchiveWriter, request: ArchiveSaveRequest, archivePath: string, ofMonth: readonly ArchiveRef[]): Promise<void> {
+    const { entryName } = request;
+    const here = await this.protectedIn(archivePath, writer.directory.entries, entryName, (name) => writer.readEntry(name));
+    if (here !== undefined) {
+      throw new ProtectedVersionFound(here);
+    }
+    for (const part of ofMonth.filter((ref) => ref.archivePath !== archivePath)) {
+      let directory: ArchiveDirectory | undefined;
+      try {
+        directory = await this.archives.read(part.archivePath);
+      } catch (error) {
+        if (!(error instanceof ArchiveError)) {
+          throw error;
+        }
+        // A part that can't be read lists no version, so it holds none that a held save could replace.
+        continue;
+      }
+      const found = directory === undefined ? undefined : await this.protectedIn(part.archivePath, directory.entries, entryName, (name) => this.archives.readEntry(part.archivePath, name));
+      if (found !== undefined) {
+        throw new ProtectedVersionFound(found);
+      }
+    }
+  }
+
+  /** The path of the version at `entryName` in `entries` when it has a sidecar entry that says it is not plain, else undefined. */
+  private async protectedIn(
+    archivePath: string,
+    entries: readonly ArchiveEntry[],
+    entryName: string,
+    read: (name: string) => Promise<Uint8Array>,
+  ): Promise<string | undefined> {
+    const sidecarName = entryName + META_SUFFIX;
+    const sidecar = entries.find((entry) => entry.name === sidecarName);
+    if (sidecar === undefined || !entries.some((entry) => entry.name === entryName)) {
+      return undefined;
+    }
+    const meta = await this.metaOfSidecarEntry(sidecar, read);
+    return isPlainRequest(meta) ? undefined : versionPathOfEntry(archivePath, entryName, this.deps.path);
+  }
+
+  /** The label a sidecar entry gives: `save` for one that is too large, can't be read or doesn't parse, as in a listing. */
+  private async metaOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta> {
+    if (sidecar.size > MAX_SIDECAR_BYTES) {
+      return { kind: 'save' };
+    }
+    try {
+      const parsed = parseSidecar(decoder.decode(await read(sidecar.name)));
+      return parsed.ok ? parsed.meta : { kind: 'save' };
+    } catch (error) {
+      if (error instanceof ArchiveError) {
+        return { kind: 'save' };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -705,7 +928,7 @@ export class ArchiveStore {
     try {
       const done = await this.archives.update(archivePath, (writer) => this.removeUnderLock(writer, entryNames, mode, expected));
       this.advanceBaseline(archivePath, done.entries, done.touched);
-      return { removed: done.removed, compact: done.compact };
+      return { removed: done.removedNames.length, removedNames: done.removedNames, compact: done.compact };
     } catch (error) {
       if (mode === 'erase' || !(error instanceof ArchiveError)) {
         throw error;
@@ -732,7 +955,7 @@ export class ArchiveStore {
     const versions = [...new Set(entryNames)].filter((name) => live.has(name) && unchanged(name));
     const names = versions.flatMap((name) => [name, name + META_SUFFIX]).filter((name) => live.has(name));
     if (names.length === 0) {
-      return { entries: writer.directory.entries, touched: [], compact: false, removed: 0 };
+      return { entries: writer.directory.entries, touched: [], compact: false, removedNames: [] };
     }
     // Sidecar entries of versions that are gone label nothing: they don't keep an archive alive, and go with it.
     const leaving = new Set(names);
@@ -740,14 +963,14 @@ export class ArchiveStore {
     // Records the layer can't read stay in the file, so only an archive with nothing but our entries is deleted.
     if (names.length + orphans.length === writer.directory.records.length) {
       await writer.deleteArchive();
-      return { entries: [], touched: [...names, ...orphans], compact: false, removed: versions.length };
+      return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions };
     }
     if (mode === 'drop') {
       await writer.drop(names);
     } else {
       await writer.rewrite({ drop: names });
     }
-    return { entries: writer.directory.entries, touched: names, compact: needsCompaction(writer.directory, this.tunables), removed: versions.length };
+    return { entries: writer.directory.entries, touched: names, compact: needsCompaction(writer.directory, this.tunables), removedNames: versions };
   }
 
   /**
@@ -804,14 +1027,20 @@ export class ArchiveStore {
     const ofMonth = layout.archives.filter((ref) => ref.month === month);
     const todo = await this.settleInHeldParts(ofMonth, pairs, results, control);
     let part = Math.max(1, ...ofMonth.map((ref) => ref.part));
-    for (let tried = 0; tried < MAX_PARTS_TRIED && todo.length > 0 && !control.stopped(); tried += 1) {
+    // Batches still to write, in order: the whole `todo` first, and the halves of a batch that no empty part holds.
+    const batches: PairEntry[][] = todo.length === 0 ? [] : [todo];
+    for (let tried = 0; tried < MAX_PARTS_TRIED && batches.length > 0 && !control.stopped(); tried += 1) {
+      const batch = batches.shift();
+      if (batch === undefined) {
+        break;
+      }
       const archivePath = archivePathOf(storageRoot, month, part, this.deps.path);
       if (layout.folders.has(this.deps.path.basename(archivePath))) {
         this.warnOnce(`folder ${archivePath}`, () => this.deps.log.warn(`${archivePath} is a folder of history, so ${month} stays in plain files.`));
         break;
       }
       if (await this.stillUnrebuildable(archivePath)) {
-        this.keptBatch(archivePath, 'broken', todo.length);
+        this.keptBatch(archivePath, 'broken', batch.length);
         break;
       }
       try {
@@ -820,37 +1049,52 @@ export class ArchiveStore {
         const memory: IntakeMemory = { appended: new Set(), claimed: new Set() };
         const done = await this.archives.update(
           archivePath,
-          (writer) => this.appendPairsUnder(writer, todo),
+          (writer) => this.appendPairsUnder(writer, batch),
           (written, writer) => this.claimLanded(writer, written, control, memory),
         );
         this.advanceBaseline(archivePath, done.entries, done.touched);
         for (const [name, outcome] of done.outcomes) {
           results.set(name, outcome === 'appended' ? { outcome, archivePath } : { outcome });
         }
-        return results;
       } catch (error) {
         if (!(error instanceof ArchiveError)) {
           throw error;
         }
         if (error.kind === 'full') {
-          part += 1;
+          batches.unshift(...(await this.afterFull(archivePath, batch)));
+          // A batch that went back whole goes to the next part; halves of it start in this one, which may hold the first.
+          part += batches[0]?.length === batch.length ? 1 : 0;
           continue;
         }
-        if (todo.length > 1 && (error.kind === 'nameTaken' || error.kind === 'badName' || error.kind === 'tooLarge')) {
+        if (batch.length > 1 && (error.kind === 'nameTaken' || error.kind === 'badName' || error.kind === 'tooLarge')) {
           // The archive says no to one name in the batch, before it wrote anything: the others go one by one.
-          for (const pair of todo) {
+          for (const pair of batch) {
             for (const [name, result] of await this.appendPairs(storageRoot, month, [pair], control)) {
               results.set(name, result);
             }
           }
-          break;
+          continue;
         }
-        this.keptBatch(archivePath, error.kind, todo.length);
+        this.keptBatch(archivePath, error.kind, batch.length);
         break;
       }
     }
     markKept(results, todo.filter((pair) => !results.has(pair.name)));
     return results;
+  }
+
+  /**
+   * What is written next after `archivePath` answered `full` for `batch`: the batch again when the part holds entries
+   * (the next part may hold it whole), its two halves when the part is empty or missing, since then no part can hold it
+   * whole and the next one would answer `full` too. One pair stays one pair: the next part, or kept plain at the end.
+   */
+  private async afterFull(archivePath: string, batch: readonly PairEntry[]): Promise<PairEntry[][]> {
+    const emptyPart = batch.length > 1 && ((await this.directoryOf(archivePath))?.records.length ?? 0) === 0;
+    if (!emptyPart) {
+      return [[...batch]];
+    }
+    const half = Math.ceil(batch.length / 2);
+    return [batch.slice(0, half), batch.slice(half)];
   }
 
   /** Says once per archive and reason that `count` plain versions couldn't go into it and stay plain. */
@@ -1118,6 +1362,7 @@ export class ArchiveStore {
       directoryOf: (archivePath) => this.directoryOf(archivePath),
       // The raw port: a storage root's own stamp is a look at a folder the guard has no root above.
       folderStamp: (folder) => this.deps.config.files.stamp(folder),
+      syncFolderAbove: (root) => this.deps.config.files.syncFolder(this.deps.path.dirname(root)),
     };
   }
 
@@ -1157,4 +1402,9 @@ export interface MoveKit {
    * end of the path, so pass a real path. Two folders with one device and a nonzero inode are one folder.
    */
   folderStamp(folder: string): Promise<FileStamp | undefined>;
+  /**
+   * Flushes the entries of the folder that holds `root`, so a storage root that an operation created keeps its own name
+   * across a crash. The raw port, for the same reason as `folderStamp`: the guard has no root above a storage root.
+   */
+  syncFolderAbove(root: string): Promise<void>;
 }

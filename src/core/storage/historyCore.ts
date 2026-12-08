@@ -30,11 +30,11 @@ import {
 } from '../../model';
 import { parseArchiveFileName } from '../archive/names';
 import { historyVerdict } from '../rules/historyRules';
-import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, type OpenWindow } from '../rules/versionWindow';
+import { afterEnd, afterWrite, isPlainRequest, onArrival, sameSourcePath, windowKey, type OpenWindow } from '../rules/versionWindow';
 import { ArchiveIntake, batchesOf, INTAKE_CHUNK_SIZE, QUIET_MS, type IntakeKind, type PlainPair } from './archiveIntake';
 import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer } from './archiveMoves';
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
-import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
+import { ArchiveStore, identityOf, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
 import { eligibilityOfVerdict } from './eligibility';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
@@ -145,10 +145,16 @@ interface HeldRequest {
   /** Its `time` is always set, so the version is named after when the request came in. */
   readonly request: SaveRequest;
   readonly eligibility: HistoryEligibility;
+  /** The path as the request spelled it: the write uses it, whatever spelling the window was opened under. */
+  readonly sourcePath: string;
 }
 
-/** The open window of one file, with the timer that ends it. `serial` tells a timer that was replaced from the current one. */
+/**
+ * The open window of one file, with the timer that ends it. `serial` tells a timer that was replaced from the current one.
+ * Windows are kept under `windowKey` of the path, and `sourcePath` is the spelling that opened this one.
+ */
 interface FileWindow {
+  readonly sourcePath: string;
   readonly state: OpenWindow<HeldRequest>;
   readonly timer: unknown;
   readonly serial: number;
@@ -198,6 +204,12 @@ interface NameListing {
 /** Whether a top-level entry of a storage root is an archive file or one the archive layer keeps beside it: the plain merge leaves it to the archive mover. */
 function isArchiveFile(name: string, type: ListedEntryType): boolean {
   return type === 'file' && isArchiveRelatedName(name);
+}
+
+/** A plain file that `deleteTwin` took by renaming it from `publicPath` to the staged name `staged`. */
+interface ClaimedFile {
+  readonly staged: string;
+  readonly publicPath: string;
 }
 
 /** The archived versions a rename moves, as either the file's or the folder's: the rename reports the two kinds apart. */
@@ -255,7 +267,7 @@ export class HistoryCore {
   /** The root a running relocate moves out of: the archive guard allows its archives while it runs. */
   private relocating: readonly string[] = [];
   private readonly queue = new WriteQueue();
-  /** The version window of each source file that has one open. A file that isn't here is idle. */
+  /** The version window of each source file that has one open, by `windowKey` of its path. A file that isn't here is idle. */
   private readonly windows = new Map<string, FileWindow>();
   private windowSerial = 0;
   /** Set by `dispose`: no window opens any more, and every plain request is written at once. */
@@ -415,7 +427,8 @@ export class HistoryCore {
   /**
    * What a change on disk at `changedPath` means for listeners when it is a month's archive directly in a storage root:
    * the source files whose versions the archive gained or lost since the store last looked, read from its directory.
-   * Undefined for any other path, and when nothing listed changed (the store's own write, seen again).
+   * Undefined for any other path, and when nothing listed changed (the store's own write, seen again). The first event of an
+   * archive that was listed but never answered is a change without `sourcePaths`: the whole view refreshes.
    */
   async archiveChangeFor(changedPath: string): Promise<HistoryChange | undefined> {
     const split = this.splitStorage(changedPath);
@@ -430,6 +443,10 @@ export class HistoryCore {
     }
     this.beginOperation();
     const changed = await this.archiveStore.changedEntries(changedPath);
+    if (changed === 'all') {
+      // An archive a view may already show, with nothing to compare its first event to: any of its rows may be gone.
+      return {};
+    }
     const sourcePaths = new Set<string>();
     for (const entryName of changed ?? []) {
       const fileName = entryFileName(entryName);
@@ -513,10 +530,10 @@ export class HistoryCore {
     this.sweepChecks.forEach((check) => this.clearTimer(check.timer));
     this.sweepChecks.clear();
     this.wakeIdleWaiters();
-    for (const [sourcePath, window] of [...this.windows]) {
+    for (const [key, window] of [...this.windows]) {
       this.clearTimer(window.timer);
       if (window.state.held === undefined) {
-        this.windows.delete(sourcePath);
+        this.windows.delete(key);
       }
     }
   }
@@ -1683,15 +1700,21 @@ export class HistoryCore {
     this.closeWindow(sourcePath);
     const serial = (this.windowSerial += 1);
     const state: OpenWindow<HeldRequest> = { open: true, end, ...(lastWritten === undefined ? {} : { lastWritten }) };
-    this.windows.set(sourcePath, { state, timer: this.startTimer(sourcePath, end, serial), serial });
+    this.windows.set(this.keyOf(sourcePath), { sourcePath, state, timer: this.startTimer(sourcePath, end, serial), serial });
+  }
+
+  /** The key `sourcePath`'s window, timer and held request are kept under: one for every spelling of the same file. */
+  private keyOf(sourcePath: string): string {
+    return windowKey(sourcePath, this.path);
   }
 
   /** Makes `sourcePath` idle: its timer is stopped and its held request, if any, is dropped. */
   private closeWindow(sourcePath: string): void {
-    const window = this.windows.get(sourcePath);
+    const key = this.keyOf(sourcePath);
+    const window = this.windows.get(key);
     if (window !== undefined) {
       this.clearTimer(window.timer);
-      this.windows.delete(sourcePath);
+      this.windows.delete(key);
     }
   }
 
@@ -1703,7 +1726,7 @@ export class HistoryCore {
   private async saveInWindow(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
     const plain = isPlainRequest(request);
     for (;;) {
-      const window = this.windows.get(sourcePath);
+      const window = this.windows.get(this.keyOf(sourcePath));
       if (window === undefined) {
         return this.writeNow(sourcePath, request, plain, undefined);
       }
@@ -1713,7 +1736,7 @@ export class HistoryCore {
       }
       const settings = this.deps.settings();
       const now = this.now();
-      const held: HeldRequest = { request: { ...request, time: request.time ?? now }, eligibility: this.eligibilityOf(sourcePath, settings) };
+      const held: HeldRequest = { request: { ...request, time: request.time ?? now }, eligibility: this.eligibilityOf(sourcePath, settings), sourcePath };
       const step = onArrival(window.state, held, plain, now, settings.mergeWindow, held.request.time);
       if (step.action === 'endFirst') {
         await this.endWindow(sourcePath, window.serial, false);
@@ -1725,7 +1748,7 @@ export class HistoryCore {
         if (rejected !== undefined) {
           return { saved: false, reason: rejected };
         }
-        this.windows.set(sourcePath, { ...window, state: step.state });
+        this.windows.set(this.keyOf(sourcePath), { ...window, state: step.state });
         return { saved: false, reason: 'deferred' };
       }
     }
@@ -1751,7 +1774,9 @@ export class HistoryCore {
    * so a change of `enabled` or `exclude` since keeps it out. Never throws: the failure is logged, as it was nobody's
    * call that asked for this write. Returns whether a version was written.
    */
-  private async writeHeld(sourcePath: string, held: HeldRequest): Promise<boolean> {
+  private async writeHeld(held: HeldRequest): Promise<boolean> {
+    // The spelling of the request that is held, not the one that opened the window.
+    const { sourcePath } = held;
     try {
       const outcome = await this.save(sourcePath, { ...held.request, eligibility: held.eligibility }, true);
       if (!outcome.saved && outcome.reason === 'eligibilityChanged') {
@@ -1771,13 +1796,13 @@ export class HistoryCore {
    * than a timer holds).
    */
   private async endWindow(sourcePath: string, serial: number, byTimer: boolean): Promise<void> {
-    const window = this.windows.get(sourcePath);
+    const window = this.windows.get(this.keyOf(sourcePath));
     if (window === undefined || window.serial !== serial) {
       return;
     }
     // After `dispose` no timer starts, and the held request is written whenever this runs.
     if (byTimer && !this.disposed && this.now() < window.state.end) {
-      this.windows.set(sourcePath, { ...window, timer: this.startTimer(sourcePath, window.state.end, serial) });
+      this.windows.set(this.keyOf(sourcePath), { ...window, timer: this.startTimer(sourcePath, window.state.end, serial) });
       return;
     }
     const wrote = await this.writeHeldAndClose(sourcePath, window.state.held);
@@ -1792,9 +1817,9 @@ export class HistoryCore {
    * windows opened, and leaves those files idle. The windows of other files stay as they are.
    */
   private async flushWindows(include: (sourcePath: string) => boolean = () => true): Promise<void> {
-    for (const [sourcePath, window] of [...this.windows]) {
-      if (include(sourcePath)) {
-        await this.writeHeldAndClose(sourcePath, window.state.held);
+    for (const window of [...this.windows.values()]) {
+      if (include(window.sourcePath)) {
+        await this.writeHeldAndClose(window.sourcePath, window.state.held);
       }
     }
   }
@@ -1804,7 +1829,7 @@ export class HistoryCore {
    * the write and `isHolding` stays true until the version is on disk. Returns whether a version was written.
    */
   private async writeHeldAndClose(sourcePath: string, held: HeldRequest | undefined): Promise<boolean> {
-    const wrote = held === undefined ? false : await this.writeHeld(sourcePath, held);
+    const wrote = held === undefined ? false : await this.writeHeld(held);
     this.closeWindow(sourcePath);
     return wrote;
   }
@@ -1886,12 +1911,16 @@ export class HistoryCore {
     );
     const notPlain = sameSecond.find((version) => !isPlainRequest(version));
     if (isHeld && notPlain !== undefined) {
-      this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${notPlain.versionPath} is not a plain version and the held one would have replaced it.`);
-      // The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
-      return { saved: false, reason: 'unchanged' };
+      return this.skippedHeld(sourcePath, notPlain.versionPath);
     }
 
-    const archivePath = await this.saveToArchive(settings, { sourcePath, storageRoot: loc.storageRoot, entryName, timestamp, time, content }, meta);
+    // A held save looks again under the archive's lock: another window may have committed a checkpoint of this second since
+    // the listing above, and a refusal there is no reason for a plain file.
+    const saved = await this.saveToArchive(settings, { sourcePath, storageRoot: loc.storageRoot, entryName, timestamp, time, content, refuseProtected: isHeld }, meta);
+    if (saved.outcome === 'refused') {
+      return this.skippedHeld(sourcePath, saved.versionPath);
+    }
+    const archivePath = saved.outcome === 'archived' ? saved.archivePath : undefined;
     let writtenPath = versionPath;
     if (archivePath === undefined) {
       await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
@@ -1924,12 +1953,21 @@ export class HistoryCore {
   }
 
   /**
-   * Puts a version into its month's archive when archives are on and the root may be written as an archive. Returns the
-   * archive's path, or undefined when the version is to be written as a plain file.
+   * The answer to a held save that found a version of its second that is not plain: nothing is written, and the debug log
+   * names that version. The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
    */
-  private async saveToArchive(settings: StoreSettings, request: Omit<ArchiveSaveRequest, 'sidecar'>, meta: VersionMeta): Promise<string | undefined> {
+  private skippedHeld(sourcePath: string, versionPath: string): SaveOutcome {
+    this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${versionPath} is not a plain version and the held one would have replaced it.`);
+    return { saved: false, reason: 'unchanged' };
+  }
+
+  /**
+   * Puts a version into its month's archive when archives are on and the root may be written as an archive. Says where it
+   * went, that it is to be written as a plain file, or that a held save was refused for a version that is not plain.
+   */
+  private async saveToArchive(settings: StoreSettings, request: Omit<ArchiveSaveRequest, 'sidecar'>, meta: VersionMeta): Promise<ArchiveSaveResult> {
     if (this.archiveStore === undefined || settings.storageArchive !== 'monthly') {
-      return undefined;
+      return { outcome: 'plain' };
     }
     return this.archiveStore.save({ ...request, sidecar: needsSidecar(meta.kind, meta.note, meta.source) ? serializeSidecar(meta) : undefined });
   }
@@ -2229,8 +2267,8 @@ export class HistoryCore {
     const archived = new Map<string, Set<string>>();
     /** The archived versions that go, for the entries of the same version at the other places of a started move. */
     const archivedGoing: Version[] = [];
-    /** The plain copies to delete with the entries of each archive, once the entries are gone. */
-    const twins = new Map<string, string[]>();
+    /** The plain copies to delete with an entry, by archive and entry name, once that entry is really gone. */
+    const twins = new Map<string, Map<string, PlainTwin>>();
     const listedTypes = new Map<string, Promise<ListedEntryType | undefined>>();
     let removed = 0;
     let skipped = skippedBefore;
@@ -2257,11 +2295,11 @@ export class HistoryCore {
       }
       archived.set(archive.archivePath, (archived.get(archive.archivePath) ?? new Set<string>()).add(archive.entryName));
       archivedGoing.push(version);
-      // The row of an archived version stands for a plain copy of the same bytes, which must go with it. Looked for
-      // before the entry is gone, since its bytes are what the copy is compared with.
+      // The row of an archived version stands for a plain copy of the same version (bytes and label), which must go with
+      // it. Looked for before the entry is gone, since its bytes are what the copy is compared with.
       const twin = await store.plainTwinOf(archive.archivePath, archive.entryName);
-      if (twin !== undefined && twin !== keepPath) {
-        twins.set(archive.archivePath, [...(twins.get(archive.archivePath) ?? []), twin]);
+      if (twin !== undefined && twin.path !== keepPath) {
+        twins.set(archive.archivePath, (twins.get(archive.archivePath) ?? new Map<string, PlainTwin>()).set(archive.entryName, twin));
       }
     }
     if (skipped > 0) {
@@ -2289,10 +2327,13 @@ export class HistoryCore {
         if (result.compact) {
           this.queueCompaction(store, archivePath);
         }
-        // A copy stays while its archived version does: the row it stands for is still listed.
-        for (const twin of result.removed > 0 ? (twins.get(archivePath) ?? []) : []) {
-          await this.deleteWithSidecar(twin);
-          dirs.add(this.path.dirname(twin));
+        // A copy stays while its archived version does (the row it stands for is still listed), and when it is not the copy
+        // that was looked at any more. Only entries this removal took out count: another window may have removed one first.
+        for (const entryName of result.removedNames) {
+          const twin = twins.get(archivePath)?.get(entryName);
+          if (twin !== undefined && (await this.deleteTwin(twin))) {
+            dirs.add(this.path.dirname(twin.path));
+          }
         }
       }
     }
@@ -2321,6 +2362,87 @@ export class HistoryCore {
     }
     await deleteIfFile(this.folderDeps, versionPath + META_SUFFIX);
     return true;
+  }
+
+  /**
+   * Deletes the plain copy of an archived version that went, and its sidecar, only while the pair still has the identity it
+   * had when it was looked at. Nothing is deleted by its public name after a check, since another writer can replace the
+   * file between the check and the delete: each file is claimed first, by a rename without overwrite to a staged name
+   * only this call uses, and the check and the delete work on the staged files. A pair that changed is put back; a name
+   * that was taken meanwhile keeps the staged file where it is, with a warning. Returns whether the copy was deleted.
+   */
+  private async deleteTwin(twin: PlainTwin): Promise<boolean> {
+    const claimed: ClaimedFile[] = [];
+    try {
+      const version = await this.claimFile(twin.path);
+      if (version === undefined) {
+        return false;
+      }
+      claimed.push(version);
+      const sidecar = await this.claimFile(twin.path + META_SUFFIX);
+      if (sidecar !== undefined) {
+        claimed.push(sidecar);
+      }
+      const sidecarUnchanged =
+        sidecar === undefined ? twin.sidecar === undefined : twin.sidecar !== undefined && (await this.hasIdentity(sidecar.staged, twin.sidecar));
+      if (!sidecarUnchanged || !(await this.hasIdentity(version.staged, twin.data))) {
+        return false;
+      }
+      for (const file of claimed.splice(0)) {
+        // A failed delete leaves a temp file that listings ignore.
+        await this.fs.deleteFile(file.staged).catch((error: unknown) => {
+          this.deps.log.debug(`Couldn't delete ${file.staged}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      return true;
+    } finally {
+      for (const file of claimed) {
+        await this.giveBack(file);
+      }
+    }
+  }
+
+  /** Renames the file at `publicPath`, when it is a file, to a staged name, without overwrite. Undefined when there is none to take. */
+  private async claimFile(publicPath: string): Promise<ClaimedFile | undefined> {
+    if ((await this.fs.stat(publicPath))?.type !== 'file') {
+      return undefined;
+    }
+    const staged = this.path.join(this.path.dirname(publicPath), tempFileName(this.path.basename(publicPath), randomBytes(4).toString('hex')));
+    try {
+      await this.fs.rename(publicPath, staged, false);
+    } catch (error) {
+      if ((await listedAt(this.folderDeps, publicPath).catch(() => undefined)) === undefined) {
+        return undefined;
+      }
+      throw error;
+    }
+    return { staged, publicPath };
+  }
+
+  /** Whether the file at `filePath` has the size and CRC-32 of `identity`. Sizes first, so a file of another size is not read. */
+  private async hasIdentity(filePath: string, identity: ContentIdentity): Promise<boolean> {
+    try {
+      const stat = await this.fs.stat(filePath);
+      if (stat?.type !== 'file' || stat.size !== identity.size) {
+        return false;
+      }
+      const found = identityOf(await this.fs.readFile(filePath));
+      return found.size === identity.size && found.crc32 === identity.crc32;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Puts a claimed file back at its public name, without overwrite. Where the name was taken meanwhile, or the rename
+   * fails, the file stays at its staged name and the log says so: it is never renamed over what arrived.
+   */
+  private async giveBack(file: ClaimedFile): Promise<void> {
+    try {
+      await this.fs.rename(file.staged, file.publicPath, false);
+    } catch {
+      this.deps.log.warn(`Kept ${file.staged}: ${file.publicPath} changed while the archived version it copied was deleted, and it could not be put back.`);
+    }
   }
 
   /** Each storage root in use with the way back from its folders to source folders, in `storageRoots()` order. */

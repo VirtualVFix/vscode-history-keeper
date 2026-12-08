@@ -1,16 +1,18 @@
 // Unpack: the versions of an archive written back as plain version files, each with its sidecar, and the archive rewritten
 // without them. Plain files are created only where nothing is (HK-01): the sidecar goes first, so a version never shows up
 // without its label, and a file that takes a path meanwhile is never replaced. A version whose path is taken stays in the
-// archive and is named. Nothing is removed from an archive before it is a plain file, so a crash leaves twins with the same
-// bytes, which a listing reads once and the next Unpack finishes.
+// archive and is named. Nothing is removed from an archive before it is a plain file that a crash would keep (HK-31): the
+// bytes are synced, then every folder the files sit in up to the storage root. A crash leaves twins with the same bytes,
+// which a listing reads once and the next Unpack finishes.
 import { META_SUFFIX } from '../../model';
 import type { ArchiveEntry, ArchiveWriter } from '../archive/archives';
 import { checkNewName } from '../archive/names';
 import { ArchiveError } from '../archive/ports';
 import { entryFileName, isArchiveRelatedName, versionPathOfEntry } from './archivePaths';
 import type { MoveKit } from './archiveStore';
+import { folderChain, publishNew, syncFolders } from './durable';
 import type { ListedEntryType } from './fileSystem';
-import { listedAt, placeNew, takeBackLabelCopy } from './folderMove';
+import { listedAt, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { parseVersionFileName } from './names';
 import { sameBytes } from './rules';
@@ -22,7 +24,7 @@ export interface UnpackTally {
   extracted: number;
   /** Paths through an archive of the versions that stayed in it. */
   readonly left: string[];
-  /** The versions counted so far (name, size and CRC-32), so a version that two parts of a month hold counts once. */
+  /** The versions counted so far (output root, name, size and CRC-32), so a version that two parts of a month hold counts once. */
   readonly counted: Set<string>;
 }
 
@@ -48,9 +50,13 @@ function isVersionEntry(entry: ArchiveEntry): boolean {
   return !entry.name.endsWith(META_SUFFIX) && parseVersionFileName(entryFileName(entry.name)) !== undefined;
 }
 
-/** What tells one archived version from another across archives: its name, size and CRC-32. */
-function countingKey(entry: ArchiveEntry): string {
-  return `${entry.name}\0${entry.size}\0${entry.crc32}`;
+/**
+ * What tells one archived version from another across archives: where it is unpacked to (the storage root and the plain
+ * path under it), its size and CRC-32. Two projects with the same boilerplate are two versions (HK-50); two parts of a month
+ * in one root that hold the same entry are one.
+ */
+function countingKey(storageRoot: string, plainPath: string, entry: ArchiveEntry): string {
+  return `${storageRoot}\0${plainPath}\0${entry.size}\0${entry.crc32}`;
 }
 
 /** What putting a sidecar in place came to: the label this unpack wrote, if any, or why the pair can't be made. */
@@ -113,6 +119,8 @@ export class ArchiveUnpacker {
     const drop: string[] = [];
     const extractedKeys: string[] = [];
     const left: StayedVersion[] = [];
+    // The folders the plain pairs sit in, to be made durable before anything leaves the archive.
+    const folders = new Set<string>();
     for (const entry of w.directory.entries.filter(isVersionEntry)) {
       // Stops between entries once the store is disposed: what is out is taken out of the archive below, the rest stays in it.
       if (this.shouldStop()) {
@@ -121,11 +129,13 @@ export class ArchiveUnpacker {
       const sidecar = live.get(entry.name + META_SUFFIX);
       const why = await this.extract(w, storageRoot, entry, sidecar);
       if (why === undefined) {
+        const target = versionPathOfEntry(storageRoot, entry.name, this.deps.path);
+        folderChain(this.deps.path, this.deps.path.dirname(target), storageRoot).forEach((folder) => folders.add(folder));
         drop.push(entry.name);
         if (sidecar !== undefined) {
           drop.push(sidecar.name);
         }
-        extractedKeys.push(countingKey(entry));
+        extractedKeys.push(countingKey(storageRoot, target, entry));
       } else {
         const path = `${archivePath}/${entry.name}`;
         if (!named.has(path)) {
@@ -135,8 +145,25 @@ export class ArchiveUnpacker {
         left.push({ path, why });
       }
     }
+    await this.makeDurable(folders);
     await this.removeExtracted(w, live, drop);
     return { extractedKeys, left };
+  }
+
+  /**
+   * Syncs the folders that hold the plain pairs, the deepest first up to the storage root, so their names survive a crash.
+   * A folder that can't be synced stops the unpack of this archive: it stays whole, and the pairs already plain are twins
+   * that the next Unpack finishes. (A storage root this unpack made itself can't be synced from here: its parent is outside
+   * the guarded port.)
+   */
+  private async makeDurable(folders: ReadonlySet<string>): Promise<void> {
+    try {
+      await syncFolders(this.deps, folders);
+    } catch (error) {
+      throw new Error(`the plain files it wrote could not be flushed to disk, so it stays whole (${error instanceof Error ? error.message : String(error)})`, {
+        cause: error,
+      });
+    }
   }
 
   /**
@@ -215,14 +242,19 @@ export class ArchiveUnpacker {
     const labelThere = await listedAt(this.deps, sidecarPath);
     if (there !== undefined) {
       const same = there === 'file' && (await this.fileHolds(target, data)) && (await this.labelMatches(sidecarPath, labelThere, label));
-      return same ? undefined : `${target} holds a different version or label with the same name.`;
+      if (!same) {
+        return `${target} holds a different version or label with the same name.`;
+      }
+      // Found, not written: a twin of a crashed unpack, whose bytes may not have reached the disk.
+      await this.syncFiles(target, label === undefined ? undefined : sidecarPath);
+      return undefined;
     }
     const labelOutcome = await this.placeLabel(sidecarPath, labelThere, label);
     if ('why' in labelOutcome) {
       return labelOutcome.why;
     }
     try {
-      if ((await placeNew(this.deps, target, data)) === 'taken') {
+      if ((await publishNew(this.deps, target, data)) === 'taken') {
         await this.takeBack(sidecarPath, labelOutcome.wrote);
         return `${target} was taken meanwhile.`;
       }
@@ -230,19 +262,31 @@ export class ArchiveUnpacker {
       await this.takeBack(sidecarPath, labelOutcome.wrote);
       throw error;
     }
+    // A label found at its path (left by a crashed unpack) was not flushed by this one.
+    if (label !== undefined && labelOutcome.wrote === undefined) {
+      await this.deps.fs.syncFile(sidecarPath);
+    }
     return undefined;
   }
 
+  /** Flushes the bytes of the version at `target` and of its sidecar at `sidecarPath`, when it has one. */
+  private async syncFiles(target: string, sidecarPath: string | undefined): Promise<void> {
+    await this.deps.fs.syncFile(target);
+    if (sidecarPath !== undefined) {
+      await this.deps.fs.syncFile(sidecarPath);
+    }
+  }
+
   /**
-   * Puts `label` at `sidecarPath` before its version is written, never over a file. A sidecar already there with the same
-   * bytes is fine; any other one belongs to another version. Without a label, nothing may be there.
+   * Puts `label` at `sidecarPath` before its version is written, never over a file and bound to that exact name. A sidecar
+   * already there with the same bytes is fine; any other one belongs to another version. Without a label, nothing may be there.
    */
   private async placeLabel(sidecarPath: string, labelThere: ListedEntryType | undefined, label: Uint8Array | undefined): Promise<LabelOutcome> {
     if (label === undefined) {
       return labelThere === undefined ? { wrote: undefined } : { why: `${sidecarPath} is a label of another version.` };
     }
     if (labelThere === undefined) {
-      return (await placeNew(this.deps, sidecarPath, label)) === 'taken' ? { why: `${sidecarPath} was taken meanwhile.` } : { wrote: label };
+      return (await publishNew(this.deps, sidecarPath, label)) === 'taken' ? { why: `${sidecarPath} was taken meanwhile.` } : { wrote: label };
     }
     return (await this.labelMatches(sidecarPath, labelThere, label)) ? { wrote: undefined } : { why: `${sidecarPath} holds a different label.` };
   }

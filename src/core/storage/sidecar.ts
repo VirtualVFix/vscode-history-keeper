@@ -5,9 +5,28 @@ import { VERSION_KINDS, type VersionKind, type VersionMeta, type VersionSource }
 export type SidecarResult = { readonly ok: true; readonly meta: VersionMeta } | { readonly ok: false; readonly error: string };
 
 /**
+ * The most bytes of a sidecar that are read, inclusive. A project can bring its own sidecars (a cloned `.history`), and
+ * listing reads every one of them, so a larger one is not read at all: its version gets the default label.
+ */
+export const MAX_SIDECAR_BYTES = 64 * 1024;
+
+/** The most code points of a note that are kept in memory and shown. The sidecar on disk is never cut. */
+export const MAX_NOTE_CODE_POINTS = 1000;
+
+/** `note` cut to `MAX_NOTE_CODE_POINTS` code points, never between the two halves of a surrogate pair. */
+export function capNote(note: string): string {
+  // A string of at most that many UTF-16 units has at most that many code points: the common case copies nothing.
+  if (note.length <= MAX_NOTE_CODE_POINTS) {
+    return note;
+  }
+  const points = Array.from(note);
+  return points.length <= MAX_NOTE_CODE_POINTS ? note : points.slice(0, MAX_NOTE_CODE_POINTS).join('');
+}
+
+/**
  * Reads a sidecar's text. Not JSON, not an object, or a `kind` that isn't a `VersionKind` is an error. A missing `kind`
- * reads as `save`. A `note` that isn't a string, or is blank, is dropped, and a note is trimmed. A `source` other than
- * `agent` is dropped. Other fields are ignored.
+ * reads as `save`. A `note` that isn't a string, or is blank, is dropped, a note is trimmed, and a long one is cut to
+ * `MAX_NOTE_CODE_POINTS`. A `source` other than `agent` is dropped. Other fields are ignored.
  */
 export function parseSidecar(text: string): SidecarResult {
   let data: unknown;
@@ -26,7 +45,7 @@ export function parseSidecar(text: string): SidecarResult {
     return { ok: false, error: `unknown kind: ${JSON.stringify(rawKind)}` };
   }
   const rawNote = record['note'];
-  const note = typeof rawNote === 'string' ? rawNote.trim() : '';
+  const note = typeof rawNote === 'string' ? capNote(rawNote.trim()) : '';
   return {
     ok: true,
     meta: { kind, ...(note === '' ? {} : { note }), ...(record['source'] === 'agent' ? { source: 'agent' as const } : {}) },
@@ -41,6 +60,11 @@ export function serializeSidecar(meta: VersionMeta): string {
     ...(meta.source === undefined ? {} : { source: meta.source }),
   };
   return JSON.stringify(fields, null, 2) + '\n';
+}
+
+/** Whether two labels say the same: the same kind, note and source. A missing sidecar says `save` with nothing else. */
+export function sameMeta(a: VersionMeta, b: VersionMeta): boolean {
+  return a.kind === b.kind && (a.note ?? '') === (b.note ?? '') && a.source === b.source;
 }
 
 /** Whether a version needs a sidecar: a kind other than `save`, a non-blank note, or a source. */

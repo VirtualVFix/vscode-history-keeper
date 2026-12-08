@@ -52,6 +52,8 @@ async function saveCheckpoint(deps: CommandDeps): Promise<void> {
     }),
   );
   if (outcome.saved) {
+    // A checkpoint of an outside file keeps it watched after its tab closes, as a save or a disk capture does.
+    deps.noteOutsideVersion(path);
     deps.ui.info(`Saved a checkpoint of ${fileName}.`);
   } else {
     deps.ui.warn(notSavedText(outcome.reason, fileName));
