@@ -10,7 +10,7 @@ import { ArchiveError, type ArchiveHandle, type FileStamp } from '../archive/por
 import { NameSpace } from '../archive/writeSupport';
 import { archivePathOf, entryFileName, entryFolder, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
-import { addFoldersUpToRoot, errnoOf, syncFolders, syncPlainPair } from './durable';
+import { addFoldersUpToRoot, errnoOf, syncPlainPair } from './durable';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { parseVersionFileName, versionFileName } from './names';
@@ -427,14 +427,15 @@ export class ArchiveMover {
     for await (const { ref, plans } of this.archivesWithPicks(fromRoot, renamer)) {
       // Without the caller's answer: looked at before the first write, which is what may create the root.
       birth ??= await this.birthOf(toRoot);
+      const rootBirth = birth;
       const { arrived, failure } = await this.landAndRemove(
         ref.archivePath,
         toRoot,
-        birth,
+        rootBirth,
         (landing) =>
           intoArchives
-            ? this.landInArchives(ref.archivePath, toRoot, byMonth(plans), (month, layout) => latestPart(layout, month), landing)
-            : this.landPlain(ref.archivePath, toRoot, plans, landing),
+            ? this.landInArchives(ref.archivePath, toRoot, byMonth(plans), (month, layout) => latestPart(layout, month), rootBirth, landing)
+            : this.landPlain(ref.archivePath, toRoot, plans, rootBirth, landing),
       );
       landed += arrived;
       if (failure !== undefined) {
@@ -495,10 +496,10 @@ export class ArchiveMover {
     if (landing.gone.length > 0) {
       try {
         // Plain landings: the nested folders first, up to the root (their files were synced as they were placed).
-        await flushed(source, () => syncFolders(this.deps, landing.folders));
+        await this.syncPlainFolders(landing.folders);
         await this.kit.files.syncFolder(toRoot);
         if (birth.pending) {
-          // The guarded port has no root above a storage root, so this goes through the kit's raw port.
+          // Only for a root that something else created meanwhile: the landings make it through `createRoot`, which syncs above it.
           await this.syncAboveCreated(birth);
         }
       } catch (error) {
@@ -523,13 +524,14 @@ export class ArchiveMover {
   /**
    * Appends `groups` (versions by month) from the archive `source` to the archives of `toRoot`, a batch at a time under the
    * lock of the archive it goes into. `startPart` says which part of a month to try first; a part that is full sends the
-   * rest on into the next one.
+   * rest on into the next one. The root is made, with the folders above it synced, before the first write.
    */
   private async landInArchives(
     source: string,
     toRoot: string,
     groups: ReadonlyMap<string, readonly Planned[]>,
     startPart: (month: string, layout: RootLayout) => number,
+    birth: RootBirth,
     landing: Landing,
   ): Promise<void> {
     const layout = await this.kit.layoutOf(toRoot);
@@ -551,7 +553,7 @@ export class ArchiveMover {
           }
           if (!rootMade) {
             // Only when something is about to be written: a move of nothing that could be read leaves no folder behind.
-            await this.ensureRoot(toRoot);
+            await this.createRoot(toRoot, birth);
             rootMade = true;
           }
           const current = pending;
@@ -686,13 +688,16 @@ export class ArchiveMover {
   /**
    * Writes the versions of `plans` as plain files under `toRoot`, each sidecar first and never over a file: a version whose
    * plain name holds the same bytes (and the same sidecar, or none) counts as moved; anything else at its name, or at its
-   * sidecar's, keeps it at the source.
+   * sidecar's, keeps it at the source. A root that is new is made, with the folders above it synced, before the first write.
    */
-  private async landPlain(source: string, toRoot: string, plans: readonly Planned[], landing: Landing): Promise<void> {
+  private async landPlain(source: string, toRoot: string, plans: readonly Planned[], birth: RootBirth, landing: Landing): Promise<void> {
     for (const plan of plans) {
       const pair = await this.readPair(source, plan, landing);
       if (pair === undefined) {
         continue;
+      }
+      if (birth.pending) {
+        await this.createRoot(toRoot, birth);
       }
       const why = await this.placePlain(toRoot, plan, pair.data, pair.sidecarData);
       if (why === undefined) {
@@ -847,16 +852,50 @@ export class ArchiveMover {
   }
 
   /**
-   * Makes `root` now and syncs the folders above it that are new, for an operation that is about to move plain files into
-   * it and remove them from their source (a rename, which is the removal): the root's name is durable before the first of
-   * them goes. A root that exists already (`birth` not pending) is left alone, and so is the folder above it.
+   * Makes `root` now, and when the operation creates it (`birth` pending) syncs the folders above it that are new: the
+   * root's name is durable before the first write into it, and so before anything is removed from a source because of
+   * it. When that sync fails, the new folders that are still empty are removed again, so a retry finds the root missing
+   * and syncs above it, instead of finding a root whose name may not be durable. Then the error goes on.
    */
   async createRoot(root: string, birth: RootBirth): Promise<void> {
+    await this.ensureRoot(root);
     if (!birth.pending) {
       return;
     }
-    await this.ensureRoot(root);
-    await this.syncAboveCreated(birth);
+    try {
+      await this.syncAboveCreated(birth);
+    } catch (error) {
+      await this.removeNewFolders(birth);
+      throw error;
+    }
+  }
+
+  /**
+   * Removes the folders that `birth` says the operation created, the deepest first, as far as they are empty: a folder
+   * that holds anything is not ours to remove, and neither is any folder above it, so the first refusal ends it. Best
+   * effort: the error that brought us here is the one to report.
+   */
+  private async removeNewFolders(birth: RootBirth): Promise<void> {
+    for (const folder of birth.created) {
+      try {
+        await this.deps.fs.deleteEmptyFolder(folder);
+      } catch (error) {
+        this.deps.log.debug(`Left the new folder ${folder}: it couldn't be removed (${error instanceof Error ? error.message : String(error)}).`);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Syncs each of `folders` once, the deepest first (so a name made in a new folder is durable before the folder's own name
+   * is), on the plain port. A failure is named with the folder it came from, since Node's error carries no path, and stops
+   * the rest: the caller keeps what it would have removed.
+   */
+  private async syncPlainFolders(folders: Iterable<string>): Promise<void> {
+    const depth = (folder: string): number => folder.split(this.deps.path.sep).length;
+    for (const folder of [...new Set(folders)].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
+      await flushed(folder, () => this.deps.fs.syncFolder(folder));
+    }
   }
 
   /** Makes the storage root, which the archive port doesn't. */
@@ -930,15 +969,15 @@ export class ArchiveMover {
       if ((await this.kit.layoutOf(toRoot)).archives.some((held) => held.month === ref.month)) {
         return 'merge';
       }
+      if (birth.pending) {
+        // A root the operation still has to create: made with the folders above it synced before the first link into it (HK-31).
+        await this.createRoot(toRoot, birth);
+      }
       if ((await this.linkInto(ref.archivePath, destination)) === 'merge') {
         return 'merge';
       }
       // The new name is durable before the old one goes: a crash between the two leaves the archive at both places.
       await this.kit.files.syncFolder(toRoot);
-      if (birth.pending) {
-        // A root this operation created has its own name in the folder above it: durable before the old archive goes (HK-31).
-        await this.syncAboveCreated(birth);
-      }
       await w.deleteArchive();
       return 'moved';
     });
@@ -1012,7 +1051,7 @@ export class ArchiveMover {
       ref.archivePath,
       toRoot,
       birth,
-      (landing) => this.landInArchives(ref.archivePath, toRoot, new Map([[ref.month, plans]]), () => ref.part, landing),
+      (landing) => this.landInArchives(ref.archivePath, toRoot, new Map([[ref.month, plans]]), () => ref.part, birth, landing),
       left,
     );
     if (failure !== undefined) {

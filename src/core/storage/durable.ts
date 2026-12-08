@@ -130,6 +130,11 @@ async function removeIfOurs(deps: FolderDeps, to: string, data: Uint8Array): Pro
     }
     await fs.deleteFile(to);
   } catch (error) {
+    // A create that failed at open made nothing: there is no file to remove, and nothing to say.
+    const code = errnoOf(error);
+    if (code === 'ENOENT' || code === 'FileNotFound') {
+      return;
+    }
     log.debug(`Left ${to} where it is: it could not be checked or deleted after a failed write (${error instanceof Error ? error.message : String(error)}).`);
   }
 }

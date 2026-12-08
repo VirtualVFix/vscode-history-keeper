@@ -1054,6 +1054,36 @@ describe('HistoryCore archives: a rename into a storage root that the move creat
     assert.notDeepEqual(warningsNaming(h, ARCHIVE, 'its versions stay here'), []);
   });
 
+  it('HK-31 removes the new empty root when the sync of the folder above it fails, and syncs that folder again on a second attempt', async () => {
+    const h = seeded();
+    h.archive.files.failNext('syncFolder', BETA_PARENT, portError('EIO', 'syncFolder', BETA_PARENT));
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(
+      { betaRoot: h.fs.isFolder(BETA_ROOT), source: await namesIn(h, ARCHIVE) },
+      { betaRoot: false, source: [entry('main', T2), entry('util', T2)].sort() },
+    );
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(await namesIn(h, BETA_ARCHIVE), [entry('main', T2)], 'setup: the second attempt should have landed the version');
+    const sourceWritten = h.archive.files.calls.findIndex((call) => writesNear(call, ARCHIVE));
+    const [, second] = syncsOf(h, BETA_PARENT);
+    assert.ok(sourceWritten >= 0, 'setup: the second attempt should have written the source archive');
+    assert.ok(second !== undefined && second < sourceWritten, `the second attempt did not sync ${BETA_PARENT} before it wrote ${ARCHIVE}`);
+  });
+
+  it('HK-31 keeps a new root that holds something when the sync of the folder above it fails', async () => {
+    const h = seeded();
+    const other = `${BETA_ROOT}/other.txt`;
+    h.archive.files.failNext('syncFolder', BETA_PARENT, portError('EIO', 'syncFolder', BETA_PARENT));
+    // Another program puts a file into the root while the sync is under way.
+    h.archive.files.before = (call: ArchiveCall): void => {
+      if (call.op === 'syncFolder' && call.path === BETA_PARENT) {
+        h.fs.writeOutside(other, 'not ours');
+      }
+    };
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual({ other: h.fs.text(other), betaRoot: h.fs.isFolder(BETA_ROOT) }, { other: 'not ours', betaRoot: true });
+  });
+
   it('HK-31 syncs the folder above a root that the plain moves create before it removes a plain or an archived source', async () => {
     const h = seeded();
     const plainSource = plainAt('main', T1);
@@ -1134,6 +1164,22 @@ describe('HistoryCore archives: a storage move into a root that does not exist y
     assert.ok(deleted >= 0, 'setup: the source archive should have been deleted');
     assert.ok(deepSynced !== undefined && nextSynced !== undefined, `${DEEP} and ${NEXT} must both be synced`);
     assert.ok(deepSynced < nextSynced && nextSynced < deleted, `expected ${DEEP}, then ${NEXT}, then the deletion; got ${deepSynced}, ${nextSynced}, ${deleted}`);
+  });
+
+  it('HK-31 removes the folders it made when the sync above them fails, and syncs again before the source archive goes on a second attempt', async () => {
+    const h = folderWindow();
+    h.archive.files.failNext('syncFolder', NEXT, portError('EIO', 'syncFolder', NEXT));
+    await moveToNext(h).catch(() => undefined);
+    assert.deepEqual(
+      { sourceKept: h.fs.isFile(SOURCE_NOVEMBER), newRoot: h.fs.isFolder(NEXT_ROOT), newFolder: h.fs.isFolder(NEXT) },
+      { sourceKept: true, newRoot: false, newFolder: false },
+    );
+    await moveToNext(h);
+    assert.ok(h.fs.isFile(NEXT_NOVEMBER) && !h.fs.isFile(SOURCE_NOVEMBER), 'setup: the second attempt should have moved the archive');
+    const deleted = h.archive.files.calls.findIndex((call) => call.op === 'unlink' && call.path === SOURCE_NOVEMBER);
+    const [, second] = syncsOf(h, NEXT);
+    assert.ok(deleted >= 0, 'setup: the source archive should have been deleted');
+    assert.ok(second !== undefined && second < deleted, `the second attempt did not sync ${NEXT} before the source archive was deleted`);
   });
 
   it('HK-31 does not sync the folder above a destination root that existed before the move', async () => {

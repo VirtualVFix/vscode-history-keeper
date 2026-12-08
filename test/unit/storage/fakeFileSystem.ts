@@ -359,7 +359,11 @@ export class FakeFileSystem implements HistoryFileSystem {
     this.log({ op: 'readFile', path: filePath });
     const file = this.files.get(this.key(filePath));
     if (file === undefined) {
-      throw new Error(this.isFolder(filePath) ? `EISDIR: is a folder: ${filePath}` : `ENOENT: no such file: ${filePath}`);
+      if (this.isFolder(filePath)) {
+        throw new Error(`EISDIR: is a folder: ${filePath}`);
+      }
+      // Carries the errno code, as a read of a missing file on a disk does, so code that tells a missing file apart can.
+      throw Object.assign(new Error(`ENOENT: no such file: ${filePath}`), { code: 'ENOENT' });
     }
     return new Uint8Array(file.data);
   }

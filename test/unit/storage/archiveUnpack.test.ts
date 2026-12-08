@@ -611,6 +611,18 @@ describe('HistoryCore unpack: an exclusive create that fails where the volume ha
     );
   });
 
+  it('HK-01: stays silent and leaves the version in the archive when the exclusive create fails before it made anything', async () => {
+    const h = withoutHardLinks();
+    h.fs.failNext('createNew', (call: FsCall) => call.path === target);
+    await h.core.unpack();
+    assert.ok(created(h), 'setup: the exclusive create was not reached');
+    await assertNothingLeft(h);
+    assert.deepEqual(
+      h.log.debugs.filter((line) => line.includes('could not be checked or deleted')),
+      [],
+    );
+  });
+
   it('HK-01: deletes nothing at the name when the exclusive create finds it taken', async () => {
     const h = withoutHardLinks();
     const arrival = arriveAtPublish(h, target, () => h.fs.writeOutside(target, 'arrived late'));

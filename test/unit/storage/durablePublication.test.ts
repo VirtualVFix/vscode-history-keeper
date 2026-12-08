@@ -236,6 +236,19 @@ describe('HK-31: a move of archived versions into plain files of another root', 
     assert.deepEqual(disk.violations, []);
   });
 
+  it('HK-31 names the destination folder, not the source archive, as what could not be flushed', async () => {
+    const { h, disk } = seeded();
+    disk.failFolderSyncs(`${BETA_ROOT}/src`);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    const flushLines = h.log.warnings.filter((line) => line.includes("Couldn't flush"));
+    assert.notDeepEqual(flushLines, [], 'setup: no warning says that something could not be flushed');
+    assert.deepEqual(
+      flushLines.filter((line) => !line.includes(`Couldn't flush ${BETA_ROOT}/src:`)),
+      [],
+      'a warning names something else than the destination folder as what could not be flushed',
+    );
+  });
+
   it('HK-31: keeps the moved versions in the source archives when the sync of the destination storage root fails', async () => {
     const { h, disk } = seeded();
     disk.failFolderSyncs(BETA_ROOT);
