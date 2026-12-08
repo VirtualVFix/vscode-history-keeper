@@ -64,7 +64,7 @@ It fails when:
 ## Artifacts
 - `vsix` comes from CI. It is the `.vsix` of the commit CI ran on, so it has the version before the bump. It shows that the package builds, and it isn't what a release ships.
 - `release-vsix` comes from the release workflow's build job. It is the release candidate: built after the bump, so it has the new version. A dry run produces it. It holds exactly one `.vsix`, `vscode-history-keeper-<version>.vsix`, because the artifact path is that name and not a pattern. The release and publish jobs use this file, and the GitHub Release gets it.
-- `release-files` holds `package.json`, `package-lock.json`, `CHANGELOG.md`, the release notes and `release-asset.json`, all after the bump. The release job commits the first three. `release-asset.json` records the name and the SHA-256 of the built `.vsix`, and the job summary of the build prints both. The GitHub Release step and the Marketplace publish both check the `.vsix` name and SHA-256 against this record, with `node scripts/release-github.mjs verify <version> [<record>]`. The check passes only when the working directory holds exactly one `.vsix`, named after the version, with the recorded SHA-256. A second `.vsix`, another name or another digest stops the release or the publish before anything changes.
+- `release-files` holds `package.json`, `package-lock.json`, `CHANGELOG.md`, the release notes and `release-asset.json`, all after the bump. The release job commits the first three. `release-asset.json` records the name and the SHA-256 of the built `.vsix`, and the job summary of the build prints both. The GitHub Release step and the Marketplace publish both check the `.vsix` name and SHA-256 against this record, with `node scripts/release-github.mjs verify <version> [<record>]`. The check passes only when the working directory holds exactly one `.vsix`, named after the version, with the recorded SHA-256. It also reads the `package.json` inside the `.vsix` and compares it with the approved `package.json`: its `version` must be the release version, and its `name`, `publisher`, `main`, `engines` and `contributes` must be the same. A second `.vsix`, another name, another digest or a different embedded manifest stops the release or the publish before anything changes.
 
 To check the package contents locally, run `npx vsce ls`. It lists only `dist/extension.js`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, `ThirdPartyNotices.txt`, `images/icon.png` and `images/activitybar.svg`. `.vscodeignore` is an allowlist: it leaves out everything, then names these files, so a stray local file never ships.
 
@@ -99,11 +99,12 @@ When the GitHub Release step fails after the push, `main` and the tag are alread
 
 The re-run first runs `scripts/release-github.mjs check-tag`. That command and `github-release` both run the `verify` check before anything else. The `.vsix` must be the one the build recorded in `release-asset.json`, name and SHA-256, and the only `.vsix` in the working directory. When tag `v<version>` already exists, it must also be ours:
 
-- Its commit sits right on top of the tested commit.
+- Its commit has exactly one parent, the tested commit. A merge commit or a commit with no parent is not ours.
+- Its commit is on the main branch: it is reachable from the fetched `origin/main`. When that branch isn't fetched, the check can't tell, so it stops.
 - It differs from the tested commit only in `package.json`, `package-lock.json` and `CHANGELOG.md`.
 - Those three files are, byte for byte, the files the build made. So the version and the `CHANGELOG.md` section are the intended bump, and nothing else came along.
 
-When all of that holds, the push is skipped. Anything else stops the run with a message, and nothing is changed.
+When all of that holds, the push is skipped. Anything else stops the run with a message before any release action, and nothing is changed.
 
 Then `scripts/release-github.mjs github-release` finishes the GitHub Release, step by step:
 

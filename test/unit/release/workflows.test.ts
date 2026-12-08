@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeRelease, type UploadMode } from './fakeGh';
 import { assertCiScriptExists, CI_INTEGRATION_SCRIPT, envWithFakeNpm, installFakeNpm } from './fakeIntegration';
+import { vsixOf } from './vsixZip';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 const WORKFLOWS = path.join(ROOT, '.github', 'workflows');
@@ -913,10 +914,10 @@ function simulatePublish(scenario: PublishScenario = {}): PublishRun {
     writeJson(path.join(repo, 'package-lock.json'), tested.lock);
     writeFileSync(path.join(repo, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n- A fix.\n');
 
-    // The artifacts the build job uploaded.
+    // The artifacts the build job uploaded. The .vsix holds the bumped package.json, as the packager made it.
     const bumped = fixtureFiles(FIXTURE_VERSION);
     const vsixName = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
-    const vsix = Buffer.concat([Buffer.from('PK\x03\x04', 'latin1'), Buffer.from('a packaged extension ✓\n')]);
+    const vsix = vsixOf(bumped.pkg);
     const json = (value: unknown): Buffer => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
     const vsixFiles = new Map<string, Buffer>([[vsixName, vsix]]);
     if (scenario.extraVsix) {
@@ -1177,6 +1178,37 @@ describe('release.yml', () => {
           [],
           `the ${name} job runs npm run test:unit`,
         );
+      }
+    });
+  });
+
+  // check-tag reads refs/remotes/origin/main and the tags, so the release job's checkout must fetch the whole history.
+  describe('BH-26: the release job fetches main and the tags for check-tag', () => {
+    it('BH-26: the release job checks out with fetch-depth: 0 before it runs check-tag', () => {
+      const releaseJob = job(release(), 'release');
+      const checkTag = firstIndex(releaseJob.steps, (s) => /release-github\.mjs\s+check-tag\b/.test(s.run));
+      assert.ok(checkTag >= 0, 'the release job runs no check-tag');
+      const checkouts = releaseJob.steps.filter((s) => isCheckout(s) && s.index < checkTag);
+      assert.ok(checkouts.length > 0, 'the release job has no checkout before check-tag');
+      for (const step of checkouts) {
+        assert.equal(unquote(step.with.get('fetch-depth') ?? ''), '0', `release checkout (step ${step.index}) fetch-depth`);
+      }
+    });
+
+    it('BH-26: nothing in the release job sets another fetch depth or makes the clone shallow', () => {
+      const releaseJob = job(release(), 'release');
+      for (const step of releaseJob.steps.filter(isCheckout)) {
+        assert.equal(unquote(step.with.get('fetch-depth') ?? ''), '0', `release checkout (step ${step.index}) fetch-depth`);
+      }
+      const depths = releaseJob.text.split('\n').filter((line) => !line.trimStart().startsWith('#') && /\bfetch-depth\s*:/.test(line));
+      assert.deepEqual(
+        depths.map((line) => unquote(line.replace(/^.*\bfetch-depth\s*:/, '').replace(/\s+#.*$/, ''))),
+        depths.map(() => '0'),
+        `fetch-depth lines in the release job:\n${depths.join('\n')}`,
+      );
+      for (const step of releaseJob.steps) {
+        const shallow = logicalLines(step.run).filter((line) => !line.trimStart().startsWith('#') && /\bgit\b.*\s--(depth|shallow-since|shallow-exclude|deepen)\b/.test(line));
+        assert.deepEqual(shallow, [], `release step ${step.index} makes the clone shallow`);
       }
     });
   });
