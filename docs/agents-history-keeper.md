@@ -513,7 +513,7 @@ What each task uses, by system. On macOS and Linux the blocks do it. On Windows 
 | List a file's versions | `zip_versions`: `unzip -Z1`, then an exact `awk` match | `zip_versions`. Without `unzip` it uses `python3` | `tar -tf $zip` (Windows 10 1803 and later ship `tar.exe`) |
 | Get one version | `zip_get`: `unzip -p`, then a size check | `zip_get`, or `python3 -I -c` with `zipfile` | `tar -xf $zip -C $tmp $entry` |
 | Search, to recover lost code | `view`, then `recover-project` or `grep -rl` | `view`, then `recover-project` or `grep -rl` | `tar -xf $zip -C $tmp`, then `Select-String` |
-| Diff a version with the file | `diff -u` | `diff -u` | `git diff --no-index` |
+| Diff a version with the file | `diff -u -L OLD -L NEW OLD NEW` | `diff -u -L OLD -L NEW OLD NEW` | `git diff --no-index` |
 | Deleted files | `deleted`: `zip_names` of every month, then `source_of` and `test -e` | `deleted` | `tar -tf`, then `Test-Path` |
 | Restore a deleted file | `deleted-restore`: a temp file next to the target, then `link` | `deleted-restore` | `tar -xf` into a temp folder, then `New-Item -ItemType HardLink`, or a copy that refuses to overwrite |
 
@@ -540,7 +540,8 @@ matches=$(versions | while IFS= read -r v; do   # step 3: the versions that cont
 done)
 if [ -n "$matches" ]; then printf '%s\n' "$matches"; fi
 v=$(printf '%s\n' "$matches" | sed -n 1p)       # the newest of them; sed -n 2p is the one before it
-if [ -n "$v" ]; then diff -u "$v" "$file"; fi   # step 5. Exit status 1 only means "they differ"
+# step 5. -L puts each path in the header as it is, with no quotes or time on any system. Exit status 1 only means "they differ"
+if [ -n "$v" ]; then diff -u -L "$v" -L "$file" "$v" "$file"; fi
 ```
 
 Step 4, over the project's whole history. It lists the versions that contain the text, and skips sidecars, temp files, `project.json` and every other file the extension doesn't read as a version:
@@ -584,7 +585,7 @@ find "$hist" -maxdepth 65 -type f -name "*_$d14*" |
 
 # one file: each version against the one before it, newest pair first
 versions | { prev=; while IFS= read -r v; do
-  if [ -n "$prev" ]; then diff -u "$v" "$prev"; fi
+  if [ -n "$prev" ]; then diff -u -L "$v" -L "$prev" "$v" "$prev"; fi   # -L: the paths as they are
   prev=$v
 done; }
 ```
@@ -675,7 +676,7 @@ Step 5, on the view of the current month, built after the wait:
 v=$(versions | sed -n 1p)
 printf '%s\n' "$v"
 cat "$v.meta.json" 2>/dev/null || echo '{ "kind": "save" }'
-if diff -u "$v" "$file"; then echo 'the newest version equals the file'; fi
+if diff -u -L "$v" -L "$file" "$v" "$file"; then echo 'the newest version equals the file'; fi   # -L: the paths as they are
 ```
 
 ### 5. Bring back a deleted file

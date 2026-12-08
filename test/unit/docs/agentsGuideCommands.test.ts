@@ -516,6 +516,17 @@ for (const shell of shells()) {
         assert.equal(unview(result, vars(result)['v'] ?? ''), withText[0], 'v is not the newest version with the text');
       });
 
+      // Some diffs quote a path with spaces or brackets in the headers and add a time, others don't. The headers name
+      // exactly the paths an agent then reads, whatever diff the system has.
+      it('heads the diff with the bare paths of the version and the file, without quotes or a time', async () => {
+        const box = makeBox();
+        const { file, withText } = await history(box);
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('recover'), viewVars()], { shell });
+        const stdout = unview(result, output(result, 'recover').stdout);
+        const headers = linesOf(stdout).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
+        assert.deepEqual(headers, [`--- ${withText[0] ?? ''}`, `+++ ${file}`]);
+      });
+
       it('sets v empty, diffs nothing and prints no diff when versions exist but none has the text', async () => {
         const box = makeBox();
         const { file, versions } = await history(box);
@@ -689,6 +700,22 @@ for (const shell of shells()) {
           const [sign, name] = (pairs[index] ?? '').split(' ');
           assert.ok(header.startsWith(sign ?? '') && header.includes(name ?? ''), `header ${index}: ${header}, expected ${pairs[index] ?? ''}`);
         });
+      });
+
+      it('heads each diff with the bare paths of the two versions, without quotes or a time, newest pair first', async () => {
+        const box = makeBox();
+        const core = coreFor(box);
+        const today = new Date();
+        const at = (second: number): number => new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, 0, second).getTime();
+        const file = path.join(box.root, 'src', 'my file [1].ts');
+        writeFile(file, 'four\n');
+        const first = await keep(core, file, at(5), 'one\n');
+        const second = await keep(core, file, at(9), 'two\n');
+        const third = await keep(core, file, at(13), 'three\n');
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('recent'), viewVars()], { shell });
+        const stdout = unview(result, cleanStdout(result, 'recent'));
+        const headers = linesOf(stdout).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
+        assert.deepEqual(headers, [`--- ${second}`, `+++ ${third}`, `--- ${first}`, `+++ ${second}`]);
       });
 
       it("goes by the version's own timestamp, not by today's digits earlier in the file name", async () => {
@@ -1132,6 +1159,17 @@ for (const shell of shells()) {
         assert.ok(!printed.includes('the newest version equals the file'));
         assert.match(printed, /^-older$/m);
         assert.match(printed, /^\+newer$/m);
+      });
+
+      it('heads the diff with the bare paths of the newest version and the file, without quotes or a time', async () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'my file [1].ts');
+        writeFile(file, 'newer\n');
+        const newest = await keep(coreFor(box), file, past(0), 'older\n', { kind: 'disk' });
+        const result = run(box, [...viewParts({ root: box.root, file }), guidePart('disk-check'), viewVars()], { shell });
+        const printed = unview(result, cleanStdout(result, 'disk-check'));
+        const headers = linesOf(printed).filter((line) => line.startsWith('--- ') || line.startsWith('+++ '));
+        assert.deepEqual(headers, [`--- ${newest}`, `+++ ${file}`]);
       });
     });
 
