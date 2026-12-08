@@ -314,6 +314,8 @@ describe('HistoryCore archives: retention after a save', () => {
     const h = archived({ settings: { daysLimit: 0, maxVersionsPerFile: 2 } });
     h.archive.plant(ARCHIVE, [
       { name: mainEntry(T_DEC2), data: 'twin bytes' },
+      // The same label on both copies: the plain pair is the archived version's twin only with the same bytes and label (HK-35).
+      { name: mainEntry(T_DEC2) + META, data: sidecarText({ kind: 'checkpoint', note: 'twin' }) },
       { name: mainEntry(T_DEC3), data: 'three' },
     ]);
     h.fs.writeOutside(plainMain(T_DEC2), 'twin bytes');

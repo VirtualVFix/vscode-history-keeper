@@ -17,7 +17,7 @@ import type { EntryStat, HistoryFileSystem } from './fileSystem';
 import { listedAt, removeEmptyFolders } from './folderMove';
 import { parseVersionFileName, tempFileName, TEMP_SUFFIX, versionNameOfSidecar } from './names';
 import { sameBytes } from './rules';
-import { parseSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, parseSidecar } from './sidecar';
 import type { FolderDeps } from './versionFolder';
 
 /** How many pairs one batch holds: one hold of an archive appends them and claims their files. */
@@ -370,7 +370,7 @@ export class ArchiveIntake {
     const changed = (mtime: number): boolean => mtime + QUIET_MS > now && (kind === 'agent' || mtime <= now);
     const recent = changed(version.mtime) || (sidecar !== undefined && changed(sidecar.mtime));
     // The sidecar is read only when its answer matters: the sweep needs it, the migration only for a pair not quiet yet.
-    const agent = sidecarPath !== undefined && (kind === 'agent' || recent) && (await this.isAgent(sidecarPath));
+    const agent = sidecarPath !== undefined && sidecar !== undefined && (kind === 'agent' || recent) && (await this.isAgent(sidecarPath, sidecar.size));
     if (kind === 'agent' && !agent) {
       return 'skip';
     }
@@ -417,10 +417,19 @@ export class ArchiveIntake {
     return Math.min(QUIET_MS, changedAt + QUIET_MS - now);
   }
 
-  /** Whether the sidecar at `sidecarPath` says the version is an agent's. A sidecar that can't be read says no. */
-  private async isAgent(sidecarPath: string): Promise<boolean> {
+  /**
+   * Whether the sidecar at `sidecarPath`, `size` bytes as the pass saw it, says the version is an agent's. A sidecar that
+   * can't be read says no, and so does one over `MAX_SIDECAR_BYTES`, which is never read: the listing gives such a label
+   * the default too (HK-38), so a project can't make a pass read and parse a huge file on every look.
+   */
+  private async isAgent(sidecarPath: string, size: number): Promise<boolean> {
+    if (size > MAX_SIDECAR_BYTES) {
+      return false;
+    }
     try {
-      return isAgentLabel(await this.deps.fs.readFile(sidecarPath));
+      const bytes = await this.deps.fs.readFile(sidecarPath);
+      // A file that grew between the stat and the read is still not parsed.
+      return bytes.byteLength <= MAX_SIDECAR_BYTES && isAgentLabel(bytes);
     } catch {
       return false;
     }

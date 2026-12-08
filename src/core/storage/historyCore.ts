@@ -1645,7 +1645,8 @@ export class HistoryCore {
     const dirs = form === 'archive' ? [split.sourceDir] : form === 'plain' ? [plainDir] : [split.sourceDir, plainDir];
     return dirs.some((dir) => {
       const sourcePath = this.path.join(dir, parsed.name + parsed.ext);
-      return sourcePath === version.sourcePath || this.archiveStore?.sameSource(split.storageRoot, sourcePath, version.sourcePath) === true;
+      // Without case on Windows, as a window's key and `isInside` compare: a path may be spelled `c:` or `C:` by its source.
+      return sameSourcePath(sourcePath, version.sourcePath, this.path) || this.archiveStore?.sameSource(split.storageRoot, sourcePath, version.sourcePath) === true;
     });
   }
 

@@ -86,6 +86,15 @@ interface Landing {
   readonly folders: Set<string>;
 }
 
+/**
+ * Whether the destination root did not exist before the move wrote into it (HK-31). The root's own name then lives in the
+ * folder above it, which only a sync of that folder makes durable. `pending` stays set until that sync succeeded, so a
+ * later source archive of the same move tries again after a failure.
+ */
+interface RootBirth {
+  pending: boolean;
+}
+
 /** What one append into a destination archive did. */
 interface Appended {
   readonly same: Planned[];
@@ -404,11 +413,18 @@ export class ArchiveMover {
       return 0;
     }
     let landed = 0;
+    let birth: RootBirth | undefined;
     for await (const { ref, plans } of this.archivesWithPicks(fromRoot, renamer)) {
-      const { arrived, failure } = await this.landAndRemove(ref.archivePath, toRoot, (landing) =>
-        intoArchives
-          ? this.landInArchives(ref.archivePath, toRoot, byMonth(plans), (month, layout) => latestPart(layout, month), landing)
-          : this.landPlain(ref.archivePath, toRoot, plans, landing),
+      // Looked at before the first write, which is what may create the root; a move with nothing to land never looks.
+      birth ??= await this.birthOf(toRoot);
+      const { arrived, failure } = await this.landAndRemove(
+        ref.archivePath,
+        toRoot,
+        birth,
+        (landing) =>
+          intoArchives
+            ? this.landInArchives(ref.archivePath, toRoot, byMonth(plans), (month, layout) => latestPart(layout, month), landing)
+            : this.landPlain(ref.archivePath, toRoot, plans, landing),
       );
       landed += arrived;
       if (failure !== undefined) {
@@ -448,11 +464,13 @@ export class ArchiveMover {
    * Lands versions of the archive `source` with `land`, then removes from `source` what arrived and names what clashed. A
    * landing that fails partway still has what it landed removed from the source, so no version is left at both places; but
    * nothing is removed before the destination folder is synced, so a crash can't lose what only the source still held.
+   * A root the move created has its own name synced too, in the folder above it, before anything is removed (HK-31).
    * Returns how many versions arrived at the destination, and the first failure. With `left`, what stays is added to it.
    */
   private async landAndRemove(
     source: string,
     toRoot: string,
+    birth: RootBirth,
     land: (landing: Landing) => Promise<void>,
     left?: string[],
   ): Promise<{ arrived: number; failure: unknown }> {
@@ -469,6 +487,11 @@ export class ArchiveMover {
         // Plain landings: the nested folders first, up to the root (their files were synced as they were placed).
         await syncFolders(this.deps, landing.folders);
         await this.kit.files.syncFolder(toRoot);
+        if (birth.pending) {
+          // The guarded port has no root above a storage root, so this goes through the kit's raw port.
+          await this.kit.syncFolderAbove(toRoot);
+          birth.pending = false;
+        }
       } catch (error) {
         failure ??= error;
         durable = false;
@@ -792,6 +815,11 @@ export class ArchiveMover {
     });
   }
 
+  /** Whether `root` is missing now, so that whatever the move writes into it creates it. */
+  private async birthOf(root: string): Promise<RootBirth> {
+    return { pending: (await this.deps.fs.stat(root)) === undefined };
+  }
+
   /** Makes the storage root, which the archive port doesn't. */
   private async ensureRoot(root: string): Promise<void> {
     if ((await this.deps.fs.stat(root)) === undefined) {
@@ -827,12 +855,16 @@ export class ArchiveMover {
     if (relation !== 'apart') {
       return;
     }
+    let birth: RootBirth | undefined;
     for (const ref of archives) {
       if (!this.kit.mayWrite(fromRoot) || !this.kit.mayWrite(toRoot)) {
         // The move would be marked done with this archive left behind, and nothing would ask for it again.
         throw new Error(`Didn't move ${ref.archivePath}: ${UNTRUSTED}`);
-      } else if ((await this.publish(ref, toRoot)) === 'merge') {
-        await this.merge(ref, toRoot, left);
+      }
+      // Before the first write, which a merge may use to create the root.
+      birth ??= await this.birthOf(toRoot);
+      if ((await this.publish(ref, toRoot)) === 'merge') {
+        await this.merge(ref, toRoot, left, birth);
       }
     }
     if (archives.length > 0 && (await this.deps.fs.readDirectory(fromRoot)).length === 0) {
@@ -925,7 +957,7 @@ export class ArchiveMover {
   }
 
   /** Merges the archive `ref` into the one of the same name in `toRoot`; a failure still removes what did arrive, then throws. */
-  private async merge(ref: ArchiveRef, toRoot: string, left: string[]): Promise<void> {
+  private async merge(ref: ArchiveRef, toRoot: string, left: string[], birth: RootBirth): Promise<void> {
     const directory = await this.kit.directoryOf(ref.archivePath);
     if (directory === undefined) {
       this.keep(ref.archivePath, "couldn't read its versions.", left);
@@ -935,6 +967,7 @@ export class ArchiveMover {
     const { failure } = await this.landAndRemove(
       ref.archivePath,
       toRoot,
+      birth,
       (landing) => this.landInArchives(ref.archivePath, toRoot, new Map([[ref.month, plans]]), () => ref.part, landing),
       left,
     );

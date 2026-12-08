@@ -276,3 +276,45 @@ describe('HK-38: notes longer than 1,000 characters', () => {
     assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), sidecar);
   });
 });
+
+describe('HK-38: the sweep of agent checkpoints and the size of a plain sidecar', () => {
+  /** An agent checkpoint label of exactly `size` bytes, padded with spaces, which JSON allows after the value. */
+  function agentSidecar(size: number): string {
+    const text = sidecarText({ kind: 'checkpoint', note: 'before the agent edit', source: 'agent' });
+    assert.ok(utf8(text).byteLength <= size, `setup: the label alone is larger than ${size} bytes`);
+    return text + ' '.repeat(size - utf8(text).byteLength);
+  }
+
+  /** A quiet agent checkpoint of `main.ts` whose sidecar has `size` bytes; a minute old, so the sweep may take it. */
+  function seeded(size: number): ArchiveHarness {
+    const h = archived();
+    writePlain(h, PLAIN, 'main, agent', agentSidecar(size), NOW - 60_000);
+    return h;
+  }
+
+  it('HK-38: never reads an agent sidecar larger than 64 KiB while the sweep looks at it', async () => {
+    const h = seeded(SIDECAR_LIMIT + 1);
+    await h.core.sweep();
+    assert.deepEqual(
+      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      [],
+    );
+  });
+
+  it('HK-38: leaves a pair with an agent sidecar larger than 64 KiB plain, as not an agent label', async () => {
+    const h = seeded(SIDECAR_LIMIT + 1);
+    await h.core.sweep();
+    assert.deepEqual([h.fs.isFile(PLAIN), h.fs.isFile(PLAIN_SIDECAR), h.fs.isFile(ARCHIVE)], [true, true, false]);
+  });
+
+  it('HK-38: still reads an agent sidecar of exactly 64 KiB and sweeps its pair into the archive', async () => {
+    const h = seeded(SIDECAR_LIMIT);
+    await h.core.sweep();
+    assert.notDeepEqual(
+      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      [],
+      'setup: the sidecar was not read',
+    );
+    assert.deepEqual([h.fs.isFile(PLAIN), h.fs.isFile(PLAIN_SIDECAR), h.fs.isFile(ARCHIVE)], [false, false, true]);
+  });
+});

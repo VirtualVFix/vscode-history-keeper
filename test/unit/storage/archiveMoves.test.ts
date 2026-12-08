@@ -1000,6 +1000,60 @@ describe('HistoryCore archives: a rename syncs the destination folder before it 
   });
 });
 
+describe('HistoryCore archives: a rename into a storage root that the move creates (HK-31)', () => {
+  /** The folder that holds beta's storage root: where the root's own name lives. */
+  const BETA_PARENT = '/w/beta';
+
+  /** Alpha: an agent checkpoint of `main` (T2) in December's archive next to `util`. The file moved to beta; beta has no storage root yet. */
+  function seeded(): ArchiveHarness {
+    const h = archived();
+    h.archive.plant(ARCHIVE, [
+      { name: entry('main', T2), data: 'archived two' },
+      { name: entry('util', T2), data: 'util' },
+    ]);
+    h.fs.writeOutside(BETA_SRC, 'moved to beta');
+    return h;
+  }
+
+  /** The recorded syncs of folder `folder` through the archive port, by their place in the call record. */
+  function syncsOf(h: ArchiveHarness, folder: string): number[] {
+    return h.archive.files.calls.flatMap((call, at) => (call.op === 'syncFolder' && call.path === folder ? [at] : []));
+  }
+
+  it("HK-31 syncs the folder above the new root after the root's own sync and before the source archive is written", async () => {
+    const h = seeded();
+    await h.core.moveHistory(SRC, BETA_SRC);
+    const calls = h.archive.files.calls;
+    const created = calls.findIndex((call) => ARCHIVE_WRITE_OPS.includes(call.op) && (call.path === BETA_ARCHIVE || call.to === BETA_ARCHIVE));
+    const sourceWritten = calls.findIndex((call, at) => at > created && writesNear(call, ARCHIVE));
+    assert.ok(created >= 0 && sourceWritten > created, "setup: the move should have created beta's archive, then written the source archive");
+    const rootSynced = syncsOf(h, BETA_ROOT).find((at) => at > created);
+    assert.ok(rootSynced !== undefined && rootSynced < sourceWritten, "setup: the root's own sync should come before the source is written");
+    const parentSynced = syncsOf(h, BETA_PARENT).find((at) => at > (rootSynced ?? created));
+    assert.ok(
+      parentSynced !== undefined && parentSynced < sourceWritten,
+      `no syncFolder of ${BETA_PARENT} between syncing ${BETA_ROOT} and writing ${ARCHIVE}`,
+    );
+  });
+
+  it('HK-31 does not sync the folder above a storage root that existed before the move', async () => {
+    const h = seeded();
+    h.fs.mkdirOutside(BETA_ROOT);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.deepEqual(await namesIn(h, BETA_ARCHIVE), [entry('main', T2)], 'setup: the version should have landed in beta');
+    assert.deepEqual(syncsOf(h, BETA_PARENT), []);
+  });
+
+  it('HK-31 keeps the versions in the source archive and names them when the sync of the folder above the new root fails', async () => {
+    const h = seeded();
+    h.archive.files.failNext('syncFolder', BETA_PARENT, portError('EIO', 'syncFolder', BETA_PARENT));
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.notDeepEqual(syncsOf(h, BETA_PARENT), [], 'setup: the move never synced the folder above the root');
+    assert.deepEqual(await namesIn(h, ARCHIVE), [entry('main', T2), entry('util', T2)].sort());
+    assert.notDeepEqual(warningsNaming(h, ARCHIVE, 'its versions stay here'), []);
+  });
+});
+
 describe('HistoryCore archives: a rename into a destination month with two parts (L1)', () => {
   /**
    * Alpha: an agent checkpoint of `main` (T2) in December's archive next to `util`. Beta: December part 1 as `part1` gives
