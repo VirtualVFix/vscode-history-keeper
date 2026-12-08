@@ -3,7 +3,7 @@
 // stopped after each step, batches, a checkpoint deleted before its claim, and the HK-06 host gap on the claim.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
-import { lockPathOf } from '../../../src/core/archive/names';
+import { lockPathOf, tempPathOf } from '../../../src/core/archive/names';
 import { ArchiveError } from '../../../src/core/archive/ports';
 import type { SaveOutcome } from '../../../src/contracts';
 import { ArchiveIntake } from '../../../src/core/storage/archiveIntake';
@@ -1111,6 +1111,425 @@ describe('HistoryCore.notePlainChange: events that need no look (M2)', () => {
       gate.open();
       await settleLonger();
     }
+  });
+});
+
+describe('HistoryCore.notePlainChange: a new folder whose files sent no event', () => {
+  /** The folder levels below a storage root that the intake walk reads (MAX_DEPTH in archiveIntake.ts, not exported). */
+  const WALK_DEPTH = 64;
+  /** A new folder in the root, as an agent makes one for its checkpoint. */
+  const FRESH = `${ROOT}/fresh`;
+  const FRESH_AG = `${FRESH}/main_${T_AG}.ts`;
+  const FRESH_ENTRY = `fresh/main_${T_AG}.ts`;
+
+  /** The watcher's create event. */
+  function noteCreate(h: ArchiveHarness, changedPath: string): void {
+    h.core.notePlainChange(changedPath, 'create');
+  }
+
+  /** Whether `candidate` is `folder` or anything under it. */
+  function isAtOrUnder(folder: string, candidate: string): boolean {
+    return candidate === folder || candidate.startsWith(folder + '/');
+  }
+
+  /** The folders under or at `folder` that were listed, in call order. */
+  function listedAtOrUnder(h: ArchiveHarness, folder: string): string[] {
+    return h.fs
+      .callsOf('readDirectory')
+      .map((call) => call.path)
+      .filter((listed) => isAtOrUnder(folder, listed));
+  }
+
+  /** Whether neither file of the plain pair at `versionPath` is left at its public name. */
+  function pairGone(h: ArchiveHarness, versionPath: string): boolean {
+    return !h.fs.isFile(versionPath) && !h.fs.isFile(versionPath + META);
+  }
+
+  /** How many folder levels `folder` is below ROOT: 0 for ROOT itself. */
+  function levelsBelowRoot(folder: string): number {
+    return folder === ROOT ? 0 : folder.slice(ROOT.length + 1).split('/').length;
+  }
+
+  /** A chain of folders `${ROOT}/l1/l2/...` down to `levels` below the root, with a file that is not a version at the bottom. */
+  function deepChain(h: ArchiveHarness, levels: number): void {
+    let deepest = ROOT;
+    for (let level = 1; level <= levels; level += 1) {
+      deepest = `${deepest}/l${level}`;
+    }
+    h.fs.writeOutside(`${deepest}/notes.txt`, 'far down', NOW - 50);
+  }
+
+  /** Collects the unhandled promise rejections while `body` runs and a while after. */
+  async function unhandledDuring(body: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      seen.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await body();
+      await settleLonger();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    return seen;
+  }
+
+  it("sweeps an agent checkpoint in a new folder 2 s after the folder's create event, not before, when its files are older than the event", async () => {
+    const h = archived();
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, FRESH);
+    await h.timers.advanceTo(NOW + 2 * SECOND - 1);
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT, 'the checkpoint was swept less than 2 s after the create event');
+    assert.equal(h.fs.isFile(ARCHIVE), false, 'an archive was written less than 2 s after the create event');
+    await h.timers.advanceTo(NOW + 2 * SECOND);
+    await waitFor(() => pairGone(h, FRESH_AG), 'the checkpoint in the new folder swept 2 s after the create event');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [FRESH_ENTRY, FRESH_ENTRY + META]);
+  });
+
+  it('sweeps an agent checkpoint three new folders down, with only the create event of the top folder', async () => {
+    const h = archived();
+    const top = `${ROOT}/run`;
+    const nested = `${top}/step/inner/main_${T_AG}.ts`;
+    const entry = `run/step/inner/main_${T_AG}.ts`;
+    writePlain(h, nested, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, top);
+    await advanceInSteps(h, NOW + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, nested), 'the checkpoint in the nested new folders swept');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [entry, entry + META]);
+  });
+
+  it('sweeps an agent checkpoint in a new folder with a unicode name', async () => {
+    const h = archived();
+    const folder = `${ROOT}/черновик агента`;
+    const plain = `${folder}/файл_${T_AG}.md`;
+    const entry = `черновик агента/файл_${T_AG}.md`;
+    writePlain(h, plain, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, folder);
+    await advanceInSteps(h, NOW + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, plain), 'the checkpoint in the unicode folder swept');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [entry, entry + META]);
+  });
+
+  it('leaves a labeled version and a classic one in a new folder plain while it sweeps the agent checkpoint next to them', async () => {
+    const h = archived();
+    const labeled = `${FRESH}/util_${T_AG}.ts`;
+    const classic = `${FRESH}/main_${T1}.ts`;
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    writePlain(h, labeled, 'labeled by the user', LABEL, NOW - 50);
+    writePlain(h, classic, 'classic', undefined, NOW - 50);
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, NOW + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, FRESH_AG), 'setup: the agent checkpoint next to them was never swept');
+    await settleLonger();
+    assert.equal(h.fs.text(labeled), 'labeled by the user');
+    assert.equal(h.fs.text(labeled + META), LABEL);
+    assert.equal(h.fs.text(classic), 'classic');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [FRESH_ENTRY, FRESH_ENTRY + META]);
+  });
+
+  it('lists each folder of a new tree once for a burst of 1000 create events for it and its subfolders sent before its look', async () => {
+    const h = archived();
+    const top = `${ROOT}/moved`;
+    const folders = [top];
+    for (let i = 0; i < 9; i += 1) {
+      folders.push(`${top}/s${i}`, `${top}/s${i}/inner`);
+    }
+    // No version files, so no sweep check lists a folder: every listing counted is the look's.
+    for (const folder of folders) {
+      h.fs.writeOutside(`${folder}/notes.txt`, 'not a version', NOW - 50);
+    }
+    // The top folder first, as a watcher reports a moved tree; then its subfolders and itself again, round after round.
+    for (let i = 0; i < 1000; i += 1) {
+      noteCreate(h, folders[i % folders.length] ?? top);
+    }
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    const listings = folders.map((folder) => `${folder}: ${h.fs.callsOf('readDirectory').filter((call) => call.path === folder).length}`);
+    assert.deepEqual(
+      listings,
+      folders.map((folder) => `${folder}: 1`),
+    );
+  });
+
+  it('looks again at a folder created anew after its first look ran', async () => {
+    const h = archived();
+    h.fs.writeOutside(`${FRESH}/notes.txt`, 'not a version', NOW - 50);
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, NOW + 2 * SECOND, SECOND);
+    assert.equal(listedAtOrUnder(h, FRESH).length, 1, 'setup: the first create event of the folder was never looked at');
+    h.fs.deleteOutside(FRESH);
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, h.now - 50);
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, h.now + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, FRESH_AG), 'the checkpoint in the folder created anew swept');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [FRESH_ENTRY, FRESH_ENTRY + META]);
+  });
+
+  it('lists a new folder tree down to the depth limit of the walk below the root and no deeper', async () => {
+    const h = archived();
+    const top = `${ROOT}/l1`;
+    deepChain(h, WALK_DEPTH + 6);
+    noteCreate(h, top);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    const depths = listedAtOrUnder(h, top).map(levelsBelowRoot);
+    assert.ok(depths.includes(WALK_DEPTH), `the look stopped before the folder ${WALK_DEPTH} levels below the root: ${JSON.stringify(depths)}`);
+    assert.deepEqual(
+      depths.filter((depth) => depth > WALK_DEPTH),
+      [],
+      `a folder more than ${WALK_DEPTH} levels below the root was listed`,
+    );
+  });
+
+  it('sweeps the agent checkpoints directly in a storage root and in a folder of it, with only the create event of the root', async () => {
+    const h = archived();
+    const atRoot = `${ROOT}/main_${T_AG}.ts`;
+    const inSub = `${ROOT}/sub/util_${T_AG}.ts`;
+    writePlain(h, atRoot, AG_TEXT, AGENT_LABEL, NOW - 50);
+    writePlain(h, inSub, 'sub checkpoint', AGENT_LABEL, NOW - 50);
+    noteCreate(h, ROOT);
+    await advanceInSteps(h, NOW + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, atRoot) && pairGone(h, inSub), 'both checkpoints of the new root swept');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [`main_${T_AG}.ts`, `main_${T_AG}.ts${META}`, `sub/util_${T_AG}.ts`, `sub/util_${T_AG}.ts${META}`]);
+  });
+
+  it('lists no top-level folder named like an archive when it looks at the whole root', async () => {
+    const h = archived();
+    // A source folder called so: its history stays plain, as the migration leaves it.
+    const namedLikeArchive = `${ROOT}/history-2026-11.zip`;
+    const inNamed = `${namedLikeArchive}/main_${T_AG}.ts`;
+    const inSub = `${ROOT}/sub/util_${T_AG}.ts`;
+    writePlain(h, inNamed, AG_TEXT, AGENT_LABEL, NOW - 50);
+    writePlain(h, inSub, 'sub checkpoint', AGENT_LABEL, NOW - 50);
+    noteCreate(h, ROOT);
+    await advanceInSteps(h, NOW + 3 * SECOND, 100);
+    await waitFor(() => pairGone(h, inSub), 'setup: the checkpoint in a plain folder of the root was never swept');
+    await settleLonger();
+    assert.deepEqual(listedAtOrUnder(h, namedLikeArchive), [], 'the folder named like an archive was listed');
+    assert.equal(h.fs.text(inNamed), AG_TEXT);
+    assert.equal(h.fs.text(inNamed + META), AGENT_LABEL);
+  });
+
+  it('lists down to the depth limit of the walk and no deeper when it looks at the whole root', async () => {
+    const h = archived();
+    deepChain(h, WALK_DEPTH + 6);
+    noteCreate(h, ROOT);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    const depths = listedAtOrUnder(h, ROOT).map(levelsBelowRoot);
+    assert.ok(depths.includes(WALK_DEPTH), `the look stopped before the folder ${WALK_DEPTH} levels below the root: ${JSON.stringify(depths)}`);
+    assert.deepEqual(
+      depths.filter((depth) => depth > WALK_DEPTH),
+      [],
+      `a folder more than ${WALK_DEPTH} levels below the root was listed`,
+    );
+  });
+
+  it('lists each folder once for create events sent inner folder first, then its parent, then the top folder', async () => {
+    const h = archived();
+    const top = `${ROOT}/moved`;
+    const middle = `${top}/mid`;
+    const inner = `${middle}/inner`;
+    const sibling = `${top}/other`;
+    const folders = [top, middle, inner, sibling];
+    // No version files, so no sweep check lists a folder: every listing counted is the look's.
+    for (const folder of folders) {
+      h.fs.writeOutside(`${folder}/notes.txt`, 'not a version', NOW - 50);
+    }
+    for (const folder of [inner, middle, sibling, top]) {
+      noteCreate(h, folder);
+    }
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    const listings = folders.map((folder) => `${folder}: ${h.fs.callsOf('readDirectory').filter((call) => call.path === folder).length}`);
+    assert.deepEqual(
+      listings,
+      folders.map((folder) => `${folder}: 1`),
+    );
+  });
+
+  it('sweeps a pair whose look found only its agent sidecar, once the version written after the look is quiet too', async () => {
+    const h = archived();
+    h.fs.writeOutside(FRESH_AG + META, AGENT_LABEL, NOW - 50);
+    noteCreate(h, FRESH);
+    await settleLonger();
+    assert.ok(listedAtOrUnder(h, FRESH).length > 0, 'setup: the look never listed the new folder');
+    await h.timers.advanceTo(NOW + 500);
+    // No event of its own: only the look knows of this pair.
+    h.fs.writeOutside(FRESH_AG, AG_TEXT, NOW + 500);
+    await h.timers.advanceTo(NOW + 500 + 2 * SECOND - 1);
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT, 'the pair was swept before its version was quiet for 2 s');
+    await advanceInSteps(h, NOW + 4 * SECOND, 100);
+    await waitFor(() => pairGone(h, FRESH_AG), 'the pair swept once both files were quiet');
+    assert.deepEqual(await sortedNames(h, ARCHIVE), [FRESH_ENTRY, FRESH_ENTRY + META]);
+  });
+
+  it("never moves a sweep check that a file's event armed to earlier than 2 s after that event", async () => {
+    const h = archived();
+    // Files that keep an older stamp (a copy that keeps times), so only the event's time holds the sweep back.
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    const gate = gateFolderLooks(h.fs, FRESH);
+    try {
+      noteCreate(h, FRESH);
+      await settleLonger();
+      assert.ok(gate.held() > 0, 'setup: the look never listed the new folder');
+      // While the look waits on its listing, the version's own event arms its folder's check for NOW + 3 s.
+      await h.timers.advanceTo(NOW + SECOND);
+      h.core.notePlainChange(FRESH_AG);
+    } finally {
+      gate.open();
+    }
+    await settleLonger();
+    await h.timers.advanceTo(NOW + 3 * SECOND - 1);
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT, "the checkpoint was swept less than 2 s after its file's event");
+    await h.timers.advanceTo(NOW + 3 * SECOND);
+    await waitFor(() => pairGone(h, FRESH_AG), "the checkpoint swept 2 s after its file's event");
+  });
+
+  it('stops a look that a dispose came before: nothing listed or swept, and whenIdle resolves', async () => {
+    const h = archived();
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, FRESH);
+    h.core.dispose();
+    const idle = track(h.core.whenIdle());
+    await until(idle.done, 'whenIdle after a dispose before the look', 2000);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(listedAtOrUnder(h, FRESH), []);
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT);
+    assert.equal(h.fs.text(FRESH_AG + META), AGENT_LABEL);
+  });
+
+  it('logs one warning naming the folder, with no unhandled rejection, when the listing of a look fails, and whenIdle resolves', async () => {
+    const h = archived();
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    h.fs.failNext('readDirectory', (call) => call.path === FRESH);
+    const unhandled = await unhandledDuring(async () => {
+      noteCreate(h, FRESH);
+      const idle = track(h.core.whenIdle());
+      await until(idle.done, 'whenIdle after a look whose listing failed', 2000);
+    });
+    assert.deepEqual(unhandled, []);
+    const warnings = h.log.warnings.filter((line) => line.includes(FRESH));
+    assert.equal(warnings.length, 1, JSON.stringify(h.log.warnings));
+  });
+
+  it("gives a create event at an archive's file name no stat and no listing", async () => {
+    const h = archived();
+    h.archive.plant(ARCHIVE, [{ name: 'src/x_20261201100000.ts', data: 'x' }]);
+    h.archive.plant(PART_2, [{ name: 'src/y_20261201100000.ts', data: 'y' }]);
+    h.archive.plant(NOVEMBER, [{ name: 'src/z_20261115100000.ts', data: 'z' }]);
+    const named = [ARCHIVE, PART_2, NOVEMBER];
+    h.fs.clearCalls();
+    for (const archivePath of named) {
+      noteCreate(h, archivePath);
+    }
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(
+      h.fs.callsOf('stat', 'readDirectory').filter((call) => named.includes(call.path)),
+      [],
+    );
+  });
+
+  it("gives a create event at an archive's lock or temp file no stat and no listing", async () => {
+    const h = archived();
+    h.archive.plant(ARCHIVE, [{ name: 'src/x_20261201100000.ts', data: 'x' }]);
+    const named = [lockPathOf(ARCHIVE), tempPathOf(ARCHIVE, '0123456789abcdef')];
+    for (const filePath of named) {
+      h.fs.writeOutside(filePath, 'a file next to the archive');
+    }
+    h.fs.clearCalls();
+    for (const filePath of named) {
+      noteCreate(h, filePath);
+    }
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(
+      h.fs.callsOf('stat', 'readDirectory').filter((call) => named.includes(call.path)),
+      [],
+    );
+  });
+
+  it('gives a create event at a name with the temp suffix no stat and no listing', async () => {
+    const h = archived();
+    const stagedVersion = `${DIR}/main_${T1}.ts.0123abcd${TEMP_SUFFIX}`;
+    const stagedOther = `${DIR}/notes${TEMP_SUFFIX}`;
+    const folderNamedSo = `${ROOT}/folder${TEMP_SUFFIX}`;
+    const named = [stagedVersion, stagedOther, folderNamedSo];
+    h.fs.writeOutside(stagedVersion, 'staged');
+    h.fs.writeOutside(stagedOther, 'staged');
+    // A folder too, so a look would have something to list.
+    writePlain(h, `${folderNamedSo}/main_${T_AG}.ts`, AG_TEXT, AGENT_LABEL, NOW - 50);
+    h.fs.clearCalls();
+    for (const tempPath of named) {
+      noteCreate(h, tempPath);
+    }
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(
+      h.fs.callsOf('stat', 'readDirectory').filter((call) => named.includes(call.path)),
+      [],
+    );
+  });
+
+  it('lists nothing for a create event of a new file that is not a version', async () => {
+    const h = archived();
+    const notes = `${FRESH}/notes.txt`;
+    h.fs.writeOutside(notes, 'not a version', NOW - 50);
+    noteCreate(h, notes);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(listedAtOrUnder(h, ROOT), []);
+    assert.equal(h.timers.pending(), 0);
+  });
+
+  it('lists nothing and arms nothing for a create event at a path where nothing is by its look', async () => {
+    const h = archived();
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(listedAtOrUnder(h, ROOT), []);
+    assert.equal(h.timers.pending(), 0);
+  });
+
+  it('lists nothing for a create event of a new folder outside every storage root', async () => {
+    const h = archived();
+    const outside = '/w/alpha/generated';
+    writePlain(h, `${outside}/main_${T_AG}.ts`, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, outside);
+    await advanceInSteps(h, NOW + 4 * SECOND, SECOND);
+    assert.deepEqual(listedAtOrUnder(h, outside), []);
+    assert.equal(h.fs.text(`${outside}/main_${T_AG}.ts`), AG_TEXT);
+  });
+
+  it('arms nothing for a change event of a new folder, as before', async () => {
+    const h = archived();
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    h.core.notePlainChange(FRESH);
+    await advanceInSteps(h, NOW + 10 * SECOND, SECOND);
+    assert.deepEqual(listedAtOrUnder(h, FRESH), [], 'a change event of a folder was looked at');
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT);
+    assert.equal(h.fs.text(FRESH_AG + META), AGENT_LABEL);
+    assert.equal(h.timers.pending(), 0);
+  });
+
+  it('looks at nothing and sweeps nothing for a create event while storage.archive is off', async () => {
+    const h = archived({ settings: { storageArchive: 'off' } });
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, NOW + 10 * SECOND, SECOND);
+    assert.deepEqual(
+      h.fs.callsOf('stat', 'readDirectory').filter((call) => isAtOrUnder(FRESH, call.path)),
+      [],
+    );
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT);
+    assert.equal(h.fs.text(FRESH_AG + META), AGENT_LABEL);
+    assert.equal(h.fs.isFile(ARCHIVE), false);
+  });
+
+  it('looks at nothing and sweeps nothing for a create event in a root it may not write', async () => {
+    const h = archived({}, { mayWriteArchives: (storageRoot) => storageRoot !== ROOT });
+    writePlain(h, FRESH_AG, AG_TEXT, AGENT_LABEL, NOW - 50);
+    noteCreate(h, FRESH);
+    await advanceInSteps(h, NOW + 10 * SECOND, SECOND);
+    assert.deepEqual(
+      h.fs.callsOf('stat', 'readDirectory').filter((call) => isAtOrUnder(FRESH, call.path)),
+      [],
+    );
+    assert.equal(h.fs.text(FRESH_AG), AG_TEXT);
+    assert.equal(h.fs.isFile(ARCHIVE), false);
   });
 });
 
