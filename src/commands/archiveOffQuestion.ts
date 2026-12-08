@@ -6,7 +6,7 @@ import { errorText } from '../hooks/errorText';
 import type { HooksUi } from '../hooks/ui';
 import type { ArchiveMode } from '../model';
 import { affectsSettings, readSettings } from '../shared/settings';
-import { UNPACK_QUESTION, unpackWithProgress, type ArchiveOffNotice } from './unpack';
+import { SETTING_CHANGED_TEXT, UNPACK_QUESTION, unpackWithProgress, type ArchiveOffNotice } from './unpack';
 
 /** Typing in the Settings editor changes the value on every key, so the question waits for this long without a change. */
 const DEBOUNCE_MS = 1000;
@@ -93,15 +93,29 @@ export class ArchiveOffQuestion implements Disposable, ArchiveOffNotice {
       if (!(await store.holdsArchives()) || this.disposed) {
         return;
       }
+      // The look takes a while too: the question is about archives being off, so it asks only while they still are.
+      if (!this.stillOff()) {
+        return;
+      }
       const answer = await ui.ask(UNPACK_QUESTION, true, QUESTION_DETAIL, [UNPACK, KEEP_ARCHIVES] as const);
+      // The setting may have gone back to monthly while the question was open: those are not the terms the user saw.
       if (answer === UNPACK && !this.disposed) {
-        await this.deps.persist(unpackWithProgress({ store, ui }));
+        if (this.stillOff()) {
+          await this.deps.persist(unpackWithProgress({ store, ui }));
+        } else {
+          ui.info(SETTING_CHANGED_TEXT);
+        }
       }
     } catch (error) {
       const message = `Couldn't unpack archives: ${errorText(error)}`;
       log.error(message);
       ui.error(message);
     }
+  }
+
+  /** Whether `storage.archive` is `off` now, read fresh. */
+  private stillOff(): boolean {
+    return readSettings().storageArchive === 'off';
   }
 
   dispose(): void {

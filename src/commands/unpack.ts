@@ -21,6 +21,9 @@ const TURN_OFF_DETAIL =
 /** What the command's confirmation says while archives are off. */
 const UNPACK_DETAIL = "Each version in a monthly archive is written back as a plain file, and the archive is deleted. A version whose file name is taken stays in its archive.";
 
+/** What the user is told when `storage.archive` changed while a question about unpacking was open. */
+export const SETTING_CHANGED_TEXT = 'The archive setting changed while the question was open. Nothing was unpacked.';
+
 /** What the `off` listener tells the command: the setting was changed by the command, so no question follows. */
 export interface ArchiveOffNotice {
   /** Takes the setting's current value as the one the listener compares the next change with. */
@@ -98,6 +101,12 @@ async function unpackArchives(deps: CommandDeps): Promise<void> {
     ? await deps.ui.confirm('Unpack archived history and turn archives off?', TURN_OFF_DETAIL, 'Unpack and Turn Off')
     : await deps.ui.confirm(UNPACK_QUESTION, UNPACK_DETAIL, 'Unpack');
   if (!confirmed) {
+    return;
+  }
+  // The dialog may stay open for a long time, and the setting can change meanwhile (another window, the Settings editor).
+  // The user confirmed the terms shown, so nothing else is done under other ones.
+  if ((readSettings().storageArchive === 'monthly') !== archivesOn) {
+    deps.ui.info(SETTING_CHANGED_TEXT);
     return;
   }
   // A write the user confirmed: shutdown waits for it.
