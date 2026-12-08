@@ -537,10 +537,27 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
     await untilWatched(fixture.hooks, path);
   }
 
-  /** Proves the watcher of `path` works: a change gets a `disk` version. */
+  /**
+   * Proves the watcher of `path` works: a change gets a `disk` version. Then leaves the recent list as the opt-out will
+   * find it. A change to the recent list starts a rebuild that stats every file in it, and a stat gate set up before that
+   * rebuild ends would hold it, with the rebuild for the setting change waiting behind it. Two changes would come late
+   * otherwise: `path` joins the list only after its version is listed, and the opt-out writes a workspace setting, which
+   * newer VS Code builds report as a save of the workspace file, an outside file that then goes to the front of the list.
+   * Writing a workspace setting here puts the workspace file in front first, so the opt-out's save changes nothing. The
+   * save event can come after the write resolves, and older builds send none, so there is nothing to wait for but time.
+   */
   async function control(path: string): Promise<void> {
     await writeUntilSeen(fixture.hooks, path, 'control change\n');
     await waitForDiskVersion(fixture.store, path, 'control change\n');
+    await waitFor(() => inRecentList(path), `${path} to join the recent list after its control version`, 15000);
+    await cleanup.setting('watchOutsideFiles', true);
+    await settle(fixture.hooks, 1000);
+  }
+
+  /** Whether the recent list in `workspaceState` holds `path`. */
+  function inRecentList(path: string): boolean {
+    const stored = fixture.hooks.storedOutsideFiles();
+    return Array.isArray(stored) && stored.includes(path);
   }
 
   /** A hold on the extension's `workspace.fs.stat` calls of one file, and a count of its `workspace.fs.readFile` calls. */

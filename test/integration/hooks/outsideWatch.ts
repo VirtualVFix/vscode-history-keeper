@@ -11,6 +11,12 @@ import { type Cleanup, sleep, versionsOf, versionText, waitFor } from './helpers
 /** How long a write may take to show as a change event once its file is watched: a new watcher can take a while to start. */
 const EVENT_TIMEOUT_MS = 8000;
 
+/**
+ * How long a tab, setting or folder change may take to reach the watched set: an event, then a rebuild. It took up to
+ * about 5 s with four test containers sharing the CPU.
+ */
+const WATCHED_SET_TIMEOUT_MS = 15000;
+
 /** How long to wait for one event before writing again. */
 const RETRY_MS = 1000;
 
@@ -81,12 +87,12 @@ export async function writeUntilSeen(hooks: HooksTestHooks, path: string, text: 
 }
 
 /** Waits until `path` is in the watched set of outside files. */
-export async function untilWatched(hooks: HooksTestHooks, path: string, timeoutMs = 5000): Promise<void> {
+export async function untilWatched(hooks: HooksTestHooks, path: string, timeoutMs = WATCHED_SET_TIMEOUT_MS): Promise<void> {
   await waitFor(() => hooks.watchedOutsideFiles().includes(path), `${path} to be in the watched set of outside files`, timeoutMs);
 }
 
 /** Waits until `path` has left the watched set of outside files. */
-export async function untilNotWatched(hooks: HooksTestHooks, path: string, timeoutMs = 5000): Promise<void> {
+export async function untilNotWatched(hooks: HooksTestHooks, path: string, timeoutMs = WATCHED_SET_TIMEOUT_MS): Promise<void> {
   await waitFor(() => !hooks.watchedOutsideFiles().includes(path), `${path} to leave the watched set of outside files`, timeoutMs);
 }
 
