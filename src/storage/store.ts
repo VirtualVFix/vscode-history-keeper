@@ -202,8 +202,13 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   /** Resolves when no migration, intake, sweep or unpack is running or waiting. For the integration tests, through the test hooks only. */
-  whenIdle(): Promise<void> {
+  whenIdle(): Promise<boolean> {
     return this.core.whenIdle();
+  }
+
+  /** Test-hook support, called only by the storage test hook `idle()`: see `HistoryCore.runSweepChecksForTests`. */
+  runSweepChecksForTests(): void {
+    this.core.runSweepChecksForTests();
   }
 
   unpackArchives(): Promise<UnpackReport> {

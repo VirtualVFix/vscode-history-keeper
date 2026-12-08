@@ -752,10 +752,26 @@ export class HistoryCore {
    * Resolves once no migration (running or chained), sweep, sweep check (running or armed) or Unpack is left, and again
    * for any that started meanwhile. For the integration tests: the activation and the setting changes start a migration in
    * the background, which would otherwise race their setup and cleanup. After `dispose` no check stays armed, and the work
-   * that runs stops at its next step.
+   * that runs stops at its next step. Resolves true when something was running or armed at the call, so a caller can skip
+   * a second round when the core was idle already.
    */
-  async whenIdle(): Promise<void> {
+  async whenIdle(): Promise<boolean> {
+    const foundWork = this.activeWork > 0 || this.sweepChecks.size > 0;
     await waitUntil(() => this.activeWork === 0 && this.sweepChecks.size === 0, this.idleWaiters);
+    return foundWork;
+  }
+
+  /**
+   * Test-hook support, called only by the storage test hook `idle()`: starts every armed sweep check now instead of at its
+   * timer. A check is only a look, so this changes no outcome: a pair that isn't an agent's is skipped, and an agent pair
+   * that isn't quiet yet is timed again for the rest of its quiet time. Users' timers and quiet times are untouched.
+   */
+  runSweepChecksForTests(): void {
+    // Same path as the timer: a pair that isn't quiet yet is re-armed by `sweepFolder` with its remaining wait.
+    for (const [dir, check] of [...this.sweepChecks]) {
+      this.clearTimer(check.timer);
+      this.runSweepCheck(dir);
+    }
   }
 
   /** Runs `work` and counts it as running for `whenIdle`, from this call on. */
