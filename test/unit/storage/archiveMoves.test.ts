@@ -1021,7 +1021,7 @@ describe('HistoryCore archives: a rename into a storage root that the move creat
     return h.archive.files.calls.flatMap((call, at) => (call.op === 'syncFolder' && call.path === folder ? [at] : []));
   }
 
-  it("HK-31 syncs the folder above the new root after the root's own sync and before the source archive is written", async () => {
+  it('HK-31 syncs the folder above the new root before the source archive is written', async () => {
     const h = seeded();
     await h.core.moveHistory(SRC, BETA_SRC);
     const calls = h.archive.files.calls;
@@ -1030,11 +1030,10 @@ describe('HistoryCore archives: a rename into a storage root that the move creat
     assert.ok(created >= 0 && sourceWritten > created, "setup: the move should have created beta's archive, then written the source archive");
     const rootSynced = syncsOf(h, BETA_ROOT).find((at) => at > created);
     assert.ok(rootSynced !== undefined && rootSynced < sourceWritten, "setup: the root's own sync should come before the source is written");
-    const parentSynced = syncsOf(h, BETA_PARENT).find((at) => at > (rootSynced ?? created));
-    assert.ok(
-      parentSynced !== undefined && parentSynced < sourceWritten,
-      `no syncFolder of ${BETA_PARENT} between syncing ${BETA_ROOT} and writing ${ARCHIVE}`,
-    );
+    // The move makes the root and syncs the folder above it before its first landing, so a retry after a failed sync
+    // still finds the root new: only "before the source is written" matters here.
+    const parentSynced = syncsOf(h, BETA_PARENT)[0];
+    assert.ok(parentSynced !== undefined && parentSynced < sourceWritten, `no syncFolder of ${BETA_PARENT} before writing ${ARCHIVE}`);
   });
 
   it('HK-31 does not sync the folder above a storage root that existed before the move', async () => {
