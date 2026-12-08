@@ -9,7 +9,7 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
-## Unreleased
+## 0.2.0
 - Changed where new versions go: into one zip per storage folder and month, `history-YYYY-MM.zip`, instead of one file each. A very busy month continues in `history-YYYY-MM.2.zip`, then `.3.zip`. Versions that are plain files are still read, and the History view shows both.
 - Added `historyKeeper.storage.archive`, `monthly` by default. `off` writes new versions as plain files, and still shows the versions that are already in zips.
 - Changed workspaces you haven't trusted: new versions in the project's `.history` stay plain files, and archives there are never changed. A damaged zip is not repaired, and a delete of an archived version is refused, with a line in the Output channel.
