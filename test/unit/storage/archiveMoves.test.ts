@@ -1259,7 +1259,11 @@ describe('HistoryCore archives: a rename into a destination month with two parts
   });
 });
 
-describe('HistoryCore archives: batches of a rename into another project', () => {
+describe('HistoryCore archives: batches of a rename into another project', function () {
+  // 33 MiB go through deflate, crc and inflate, and the 32 MiB hold limit can't be set smaller from a test. Node 22 in
+  // Docker: 1.6-1.9 s alone, 2.3 s and once past 2 s in a full unit run (HK-37); about 5x the slowest.
+  this.timeout(12_000);
+
   it('never puts more than the byte limit into one lock hold of the destination, not even by one entry', async () => {
     const h = archived();
     const big = (fill: number): Uint8Array => new Uint8Array(11 * 1024 * 1024).fill(fill);
