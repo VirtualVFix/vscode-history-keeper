@@ -22,6 +22,9 @@ const PINNED_ACTIONS = [
   'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2',
 ];
 
+/** The Node major every workflow job runs on: the current LTS. */
+const CI_NODE_VERSION = '24';
+
 /** The files the release commit holds, produced by the build job. */
 const RELEASE_COMMIT_FILES = ['CHANGELOG.md', 'package-lock.json', 'package.json'];
 
@@ -1829,6 +1832,18 @@ describe('release.yml', () => {
             continue;
           }
           assert.ok(PINNED_ACTIONS.includes(value), `${file}: unreviewed action reference: ${value}`);
+        }
+      });
+    }
+
+    // The unit suite's 2 s timeouts hold on Node 24 and fail on Node 22, and the Docker runner takes its image from
+    // ci.yml's node-version: one Node line for CI, the release and local runs.
+    for (const file of ['ci.yml', 'release.yml']) {
+      it(`every setup-node step in ${file} installs Node ${CI_NODE_VERSION}`, () => {
+        const setups = allSteps(readWorkflow(file)).filter(({ step }) => step.uses?.trim().startsWith('actions/setup-node@') ?? false);
+        assert.ok(setups.length > 0, `${file} has no setup-node step`);
+        for (const { job: j, step } of setups) {
+          assert.equal(unquote(step.with.get('node-version') ?? ''), CI_NODE_VERSION, `${file}, job ${j.name}, step ${step.index}: node-version`);
         }
       });
     }
