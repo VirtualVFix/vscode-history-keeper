@@ -190,6 +190,17 @@ export async function advanceInSteps(h: ArchiveHarness, end: number, stepMs: num
   await settleLonger();
 }
 
+/**
+ * Lets queued work run until `done` holds or `maxMs` of real time pass, without moving the fake clock. Work that waits on
+ * the thread pool (an archive read inflates there) can outlast `settleLonger`'s fixed turns under load late in a long run.
+ */
+export async function settleUntil(done: () => boolean, maxMs: number): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  while (!done() && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
 /** Lets queued work run further than one `settle`: an intake runs several queue tasks one after the other. */
 export async function settleLonger(turns = 50): Promise<void> {
   for (let turn = 0; turn < turns; turn += 1) {

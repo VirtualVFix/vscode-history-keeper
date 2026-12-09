@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { lockPathOf, tempPathOf } from '../../../src/core/archive/names';
 import { ArchiveError } from '../../../src/core/archive/ports';
 import type { SaveOutcome } from '../../../src/contracts';
-import { ArchiveIntake } from '../../../src/core/storage/archiveIntake';
+import { ArchiveIntake, INTAKE_BATCH_SIZE } from '../../../src/core/storage/archiveIntake';
 import { ArchiveStore } from '../../../src/core/storage/archiveStore';
 import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import { track, until } from '../archive/lockTestKit';
@@ -44,6 +44,7 @@ import {
   renamesOnto,
   replaceDuringHold,
   settleLonger,
+  settleUntil,
   sortedNames,
   stagedFilesOf,
   tempFilesIn,
@@ -519,8 +520,11 @@ describe('HistoryCore.migrate: stopped part way, then run again on a fresh core'
   });
 });
 
-describe('HistoryCore.migrate: batches', () => {
-  const COUNT = 501;
+describe('HistoryCore.migrate: batches', function () {
+  // Three batches: a first, one in the middle and a last that is not full.
+  const COUNT = 2 * INTAKE_BATCH_SIZE + 1;
+  // Node 22 in Docker: 0.02-0.16 s alone, 2.0-4.6 s late in a full unit run (HK-37); about 5x the slowest.
+  this.timeout(25_000);
 
   /** `COUNT` classic December versions of different files. */
   function seedMany(h: ArchiveHarness): string[] {
@@ -544,7 +548,7 @@ describe('HistoryCore.migrate: batches', () => {
       plainPaths.filter((plainPath) => h.fs.isFile(plainPath)),
       [],
     );
-    assert.equal(await h.archive.text(ARCHIVE, `src/f500_${T1}.ts`), 'file 500');
+    assert.equal(await h.archive.text(ARCHIVE, `src/f${COUNT - 1}_${T1}.ts`), `file ${COUNT - 1}`);
   });
 
   it('runs a save asked for during the first batch before the second batch', async () => {
@@ -1045,7 +1049,10 @@ describe('HistoryCore sweep: a checkpoint with an mtime in the future (M1)', () 
   });
 });
 
-describe('HistoryCore.notePlainChange: events that need no look (M2)', () => {
+describe('HistoryCore.notePlainChange: events that need no look (M2)', function () {
+  // The bursts of 1000 events, Node 22 in Docker: 0.06-0.26 s alone, 1.4-3.0 s in a full unit run (HK-37); about 5x the slowest.
+  this.timeout(15_000);
+
   it('arms no sweep check for an event at a version path where no file is, as after a delete', async () => {
     const h = archived();
     h.fs.mkdirOutside(DIR);
@@ -2053,10 +2060,23 @@ describe('HistoryCore.migrate: a pair with an mtime in the future (N4)', () => {
   });
 });
 
-describe('HistoryCore sweep: a new file at the path of one dated in the future (N4)', () => {
+describe('HistoryCore sweep: a new file at the path of one dated in the future (N4)', function () {
+  // A sweep into an archive that already holds an entry reads it, and that read inflates on the thread pool. Alone it
+  // lands within the fixed turns of one step; with the pool busy it took about 50 ms more and the check came too early.
+  // The fake clock stops at 6 s, then up to SWEEP_SETTLE_MS of real time lets that work land. Node 22 in Docker: 0.01-0.1 s
+  // alone, 1.2-1.9 s in full unit runs (HK-37); the timeout covers the settle and that.
+  const SWEEP_SETTLE_MS = 5000;
+  this.timeout(3 * SWEEP_SETTLE_MS);
+
   /** The agent checkpoint, both files dated 30 days ahead. */
   function writeFutureCheckpoint(h: ArchiveHarness): void {
     writePlain(h, AG, AG_TEXT, AGENT_LABEL, NOW + 30 * DAY);
+  }
+
+  /** Moves the fake clock 6 s on from now, then lets a sweep it started finish in real time. */
+  async function sixSecondsLater(h: ArchiveHarness, end = h.now + 6 * SECOND): Promise<void> {
+    await advanceInSteps(h, end, SECOND);
+    await settleUntil(() => checkpointGone(h), SWEEP_SETTLE_MS);
   }
 
   it('gives a new future-dated checkpoint its own 2 s wait after the one first seen at that path was deleted', async () => {
@@ -2070,7 +2090,7 @@ describe('HistoryCore sweep: a new file at the path of one dated in the future (
     writeFutureCheckpoint(h);
     await h.core.sweep();
     assert.equal(h.fs.isFile(AG) ? h.fs.text(AG) : 'swept', AG_TEXT, 'the new checkpoint was swept the first time the core saw it');
-    await advanceInSteps(h, h.now + 6 * SECOND, SECOND);
+    await sixSecondsLater(h);
     assert.ok(checkpointGone(h), 'the new checkpoint was not swept within 6 s');
   });
 
@@ -2078,13 +2098,13 @@ describe('HistoryCore sweep: a new file at the path of one dated in the future (
     const h = archived();
     writeFutureCheckpoint(h);
     await h.core.sweep();
-    await advanceInSteps(h, NOW + 6 * SECOND, SECOND);
+    await sixSecondsLater(h, NOW + 6 * SECOND);
     assert.ok(checkpointGone(h), 'setup: the first checkpoint was not swept within 6 s');
     await advanceInSteps(h, NOW + 60 * SECOND, SECOND);
     writeFutureCheckpoint(h);
     await h.core.sweep();
     assert.equal(h.fs.isFile(AG) ? h.fs.text(AG) : 'swept', AG_TEXT, 'the new checkpoint was swept the first time the core saw it');
-    await advanceInSteps(h, h.now + 6 * SECOND, SECOND);
+    await sixSecondsLater(h);
     assert.ok(checkpointGone(h), 'the new checkpoint was not swept within 6 s');
   });
 });

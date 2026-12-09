@@ -925,7 +925,11 @@ describe('HistoryCore archives: compaction after a drop', () => {
   });
 });
 
-describe('HistoryCore archives: shutdown (HK-16)', () => {
+describe('HistoryCore archives: shutdown (HK-16)', function () {
+  // The lock waits run on the archive's fake clock, so this bounds real time only. Node 22 in Docker: 0.3 s at most alone,
+  // up to 1.9 s and 3.7 s in full unit runs (HK-37); about 5x the slowest.
+  this.timeout(20_000);
+
   it('HK-16: writes a held version into the archive when flushHeld runs', async () => {
     const h = archived({ settings: { mergeWindow: 60 } });
     savedVersion(await saveBytesAt(h, NOW, utf8('v1')));
