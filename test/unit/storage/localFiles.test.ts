@@ -171,7 +171,7 @@ describe('localFiles: createNewFile (HK-01)', () => {
     assert.equal(fs.existsSync(target), false);
   });
 
-  it('HK-01: removes the file it created when closing it fails', async () => {
+  it('HK-01: keeps the complete file when only closing it fails, and rejects with that error', async () => {
     const steps = stepsWith({
       close: async (handle) => {
         await NODE_CREATE_STEPS.close(handle);
@@ -179,7 +179,67 @@ describe('localFiles: createNewFile (HK-01)', () => {
       },
     });
     await assert.rejects(createNewFile(target, DATA, steps), withCode('EIO'));
+    assert.deepEqual(new Uint8Array(fs.readFileSync(target)), DATA);
+  });
+
+  /**
+   * The real steps, each logged by name in `calls` when it starts. A step named in `fail` rejects with that code instead
+   * of running; a failing close still closes the handle first, so no descriptor is left open.
+   */
+  function recordedSteps(calls: string[], fail: Partial<Record<keyof CreateSteps, string>> = {}): CreateSteps {
+    const step = async <T>(name: keyof CreateSteps, run: () => Promise<T>): Promise<T> => {
+      calls.push(name);
+      const code = fail[name];
+      if (code === undefined) {
+        return run();
+      }
+      if (name === 'close') {
+        await run();
+      }
+      throw errno(code);
+    };
+    return {
+      open: (filePath, flags, mode) => step('open', () => NODE_CREATE_STEPS.open(filePath, flags, mode)),
+      identify: (handle) => step('identify', () => NODE_CREATE_STEPS.identify(handle)),
+      write: (handle, data) => step('write', () => NODE_CREATE_STEPS.write(handle, data)),
+      sync: (handle) => step('sync', () => NODE_CREATE_STEPS.sync(handle)),
+      close: (handle) => step('close', () => NODE_CREATE_STEPS.close(handle)),
+      identityAt: (filePath) => step('identityAt', () => NODE_CREATE_STEPS.identityAt(filePath)),
+      unlink: (filePath) => step('unlink', () => NODE_CREATE_STEPS.unlink(filePath)),
+    };
+  }
+
+  it('HK-01: after a failed write, compares the name with its file and unlinks it while the file is still open, and closes last', async () => {
+    const calls: string[] = [];
+    await assert.rejects(createNewFile(target, DATA, recordedSteps(calls, { write: 'ENOSPC' })), withCode('ENOSPC'));
+    assert.deepEqual(calls, ['open', 'identify', 'write', 'identityAt', 'unlink', 'close']);
     assert.equal(fs.existsSync(target), false);
+  });
+
+  it('HK-01: after a failed flush, compares the name with its file and unlinks it while the file is still open, and closes last', async () => {
+    const calls: string[] = [];
+    await assert.rejects(createNewFile(target, DATA, recordedSteps(calls, { sync: 'EIO' })), withCode('EIO'));
+    assert.deepEqual(calls, ['open', 'identify', 'write', 'sync', 'identityAt', 'unlink', 'close']);
+    assert.equal(fs.existsSync(target), false);
+  });
+
+  it('HK-01: when only the close fails, neither looks at the name nor unlinks', async () => {
+    const calls: string[] = [];
+    await assert.rejects(createNewFile(target, DATA, recordedSteps(calls, { close: 'EIO' })), withCode('EIO'));
+    assert.deepEqual(calls, ['open', 'identify', 'write', 'sync', 'close']);
+    assert.equal(fs.existsSync(target), true);
+  });
+
+  it('HK-01: closes the file after a failed write even when the removal fails, and rejects with the write error', async () => {
+    const calls: string[] = [];
+    await assert.rejects(createNewFile(target, DATA, recordedSteps(calls, { write: 'ENOSPC', unlink: 'EPERM' })), withCode('ENOSPC'));
+    assert.deepEqual(calls, ['open', 'identify', 'write', 'identityAt', 'unlink', 'close']);
+  });
+
+  it('HK-01: makes no step after a good write, flush and close but the close', async () => {
+    const calls: string[] = [];
+    await createNewFile(target, DATA, recordedSteps(calls));
+    assert.deepEqual(calls, ['open', 'identify', 'write', 'sync', 'close']);
   });
 
   it('HK-01: keeps a file another writer put at the name after the failure, byte for byte, and leaves its own where it went', async () => {
