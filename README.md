@@ -269,7 +269,7 @@ Another program can change a file while you work: a coding agent, a formatter ru
 - A save, restore or rename that VS Code does itself doesn't count as a change on disk.
 - The version of a change on disk can be held until the end of the file's time window. See `historyKeeper.mergeWindow` under Settings.
 
-Files outside the workspace folders are watched too, when `historyKeeper.watchOutsideFiles` is on (the default). A file is watched while it is open in a tab, or when it got a version in this window: you saved it, you ran Save Checkpoint on it, or a change on disk was kept. A change is dropped when the file leaves the watched files before its bytes are read or kept, for example when you turn `watchOutsideFiles` off while the change waits.
+Files outside the workspace folders are watched too, when `historyKeeper.watchOutsideFiles` is on (the default). A file is watched while it is open in a tab, or when it got a version in this window: you saved it, you ran Save Checkpoint on it, or a change on disk was kept. A change is dropped when the file leaves the watched files before its bytes are read or kept, for example when you turn `watchOutsideFiles` off while the change waits, even behind an earlier change of the same file.
 
 - The rules are the same as for the workspace's files: `captureExternalChanges` (`tracked` means the file has history or is open in a tab), `exclude`, `maxFileSizeMB` and `enabled`. Nothing outside is watched when `enabled` isn't `always`, or when `captureExternalChanges` is `off`.
 - The window remembers up to 100 such files across reloads, newest first, in its workspace state. A file that is gone drops off the list when the window opens or another file joins it.
