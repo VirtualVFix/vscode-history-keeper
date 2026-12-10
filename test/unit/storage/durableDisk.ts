@@ -161,6 +161,11 @@ export class DurableDisk {
     this.failingFolderSyncs.add(folderPath);
   }
 
+  /** Lets the syncs of the folder `folderPath` work again after `failFolderSyncs`, as for a retry once the disk recovered. */
+  allowFolderSyncs(folderPath: string): void {
+    this.failingFolderSyncs.delete(folderPath);
+  }
+
   /** Makes every data sync of a file under `folderPath` (`syncFile`, or an archive handle's `sync`) reject with EIO. */
   failDataSyncsUnder(folderPath: string): void {
     this.failingDataSyncs.push(folderPath);
