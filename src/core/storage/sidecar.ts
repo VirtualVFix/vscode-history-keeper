@@ -46,7 +46,15 @@ function noteFields(note: string): Pick<VersionMeta, 'note' | 'noteDigest'> {
     return {};
   }
   const shown = capNote(note);
-  return shown === note ? { note } : { note: shown, noteDigest: createHash('sha256').update(note, 'utf8').digest('hex') };
+  return shown === note ? { note } : { note: shown, noteDigest: digestOf(note) };
+}
+
+/**
+ * The SHA-256 (hex) of `note`'s UTF-16 code units. JSON can give a string a lone surrogate (`"\ud800"`), which UTF-8 would
+ * write as U+FFFD: the code units keep two such notes apart.
+ */
+function digestOf(note: string): string {
+  return createHash('sha256').update(Buffer.from(note, 'utf16le')).digest('hex');
 }
 
 /**
