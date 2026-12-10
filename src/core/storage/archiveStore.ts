@@ -587,7 +587,7 @@ export class ArchiveStore {
 
   /**
    * `plain` and `archived` as one list, newest first, without the plain versions that an archived entry of the same file
-   * name already stands for: the same size, CRC-32 and bytes, and the same label (kind, note and source), as when a pair
+   * name already stands for: the same size, CRC-32 and bytes, and the same label (kind, whole note and source), as when a pair
    * was moved into an archive and the plain files are still there. Other bytes or another label under the same name are
    * another version, and stay.
    */

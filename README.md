@@ -163,7 +163,7 @@ Next to a version there can be a sidecar, `<version file name>.meta.json`, for e
 | Field | Meaning |
 |-------|---------|
 | `kind` | How the version came to be, from the table below. Left out means `save` |
-| `note` | Optional. One line about the version. Shows as the row's description. A note longer than 1,000 characters is cut to the first 1,000 when it is read. The file is not changed |
+| `note` | Optional. One line about the version. Shows as the row's description. A note longer than 1,000 characters is cut to the first 1,000 when it is read. The file is not changed, and two notes that differ only after the cut still count as different labels |
 | `source` | Optional. `"agent"` for a version a coding agent wrote. Any other value is dropped |
 
 | Kind | Made by | Icon | Label in the view |

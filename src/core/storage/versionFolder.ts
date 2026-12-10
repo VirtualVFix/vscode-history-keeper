@@ -51,30 +51,24 @@ export async function readMeta(deps: FolderDeps, sidecarPath: string): Promise<V
   return { kind: 'save' };
 }
 
-/** `version` with the kind, note and source of `meta`. */
-export function withMeta(version: Version, meta: VersionMeta): Version {
+/** The fields of `meta` that a version carries, without the ones it doesn't have. */
+function labelOf(meta: VersionMeta): VersionMeta {
   return {
-    sourcePath: version.sourcePath,
-    versionPath: version.versionPath,
-    timestamp: version.timestamp,
-    time: version.time,
     kind: meta.kind,
     ...(meta.note === undefined ? {} : { note: meta.note }),
+    ...(meta.noteDigest === undefined ? {} : { noteDigest: meta.noteDigest }),
     ...(meta.source === undefined ? {} : { source: meta.source }),
   };
 }
 
+/** `version` with the kind, note and source of `meta`. */
+export function withMeta(version: Version, meta: VersionMeta): Version {
+  return { sourcePath: version.sourcePath, versionPath: version.versionPath, timestamp: version.timestamp, time: version.time, ...labelOf(meta) };
+}
+
 /** A `Version` from a parsed file name and its meta. */
 export function buildVersion(sourcePath: string, versionPath: string, parsed: ParsedVersionName, meta: VersionMeta): Version {
-  return {
-    sourcePath,
-    versionPath,
-    timestamp: parsed.timestamp,
-    time: parsed.time,
-    kind: meta.kind,
-    ...(meta.note === undefined ? {} : { note: meta.note }),
-    ...(meta.source === undefined ? {} : { source: meta.source }),
-  };
+  return { sourcePath, versionPath, timestamp: parsed.timestamp, time: parsed.time, ...labelOf(meta) };
 }
 
 /**

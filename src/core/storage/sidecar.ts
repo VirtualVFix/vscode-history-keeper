@@ -1,4 +1,5 @@
 // Version sidecars: `<version file>.meta.json` with the kind, a note and the source of a version.
+import { createHash } from 'node:crypto';
 import { VERSION_KINDS, type VersionKind, type VersionMeta, type VersionSource } from '../../model';
 
 /** What reading a sidecar gives: the meta, or why it was ignored. */
@@ -23,7 +24,10 @@ export function sidecarEntryTooLarge(entry: { readonly size: number; readonly co
   return entry.size > MAX_SIDECAR_BYTES || entry.compressedSize > MAX_SIDECAR_STORED_BYTES;
 }
 
-/** The most code points of a note that are kept in memory and shown. The sidecar on disk is never cut. */
+/**
+ * The most code points of a note that are kept in memory and shown. The sidecar on disk is never cut, and a cut note
+ * keeps a digest of the whole one, so two notes that differ only after this point stay two labels.
+ */
 export const MAX_NOTE_CODE_POINTS = 1000;
 
 /** `note` cut to `MAX_NOTE_CODE_POINTS` code points, never between the two halves of a surrogate pair. */
@@ -36,10 +40,19 @@ export function capNote(note: string): string {
   return points.length <= MAX_NOTE_CODE_POINTS ? note : points.slice(0, MAX_NOTE_CODE_POINTS).join('');
 }
 
+/** The note fields of a meta for the trimmed `note`: the shown part, and the digest of the whole note when that part is cut. */
+function noteFields(note: string): Pick<VersionMeta, 'note' | 'noteDigest'> {
+  if (note === '') {
+    return {};
+  }
+  const shown = capNote(note);
+  return shown === note ? { note } : { note: shown, noteDigest: createHash('sha256').update(note, 'utf8').digest('hex') };
+}
+
 /**
  * Reads a sidecar's text. Not JSON, not an object, or a `kind` that isn't a `VersionKind` is an error. A missing `kind`
  * reads as `save`. A `note` that isn't a string, or is blank, is dropped, a note is trimmed, and a long one is cut to
- * `MAX_NOTE_CODE_POINTS`. A `source` other than `agent` is dropped. Other fields are ignored.
+ * `MAX_NOTE_CODE_POINTS` with `noteDigest` set. A `source` other than `agent` is dropped. Other fields are ignored.
  */
 export function parseSidecar(text: string): SidecarResult {
   let data: unknown;
@@ -58,10 +71,10 @@ export function parseSidecar(text: string): SidecarResult {
     return { ok: false, error: `unknown kind: ${JSON.stringify(rawKind)}` };
   }
   const rawNote = record['note'];
-  const note = typeof rawNote === 'string' ? capNote(rawNote.trim()) : '';
+  const note = typeof rawNote === 'string' ? rawNote.trim() : '';
   return {
     ok: true,
-    meta: { kind, ...(note === '' ? {} : { note }), ...(record['source'] === 'agent' ? { source: 'agent' as const } : {}) },
+    meta: { kind, ...noteFields(note), ...(record['source'] === 'agent' ? { source: 'agent' as const } : {}) },
   };
 }
 
@@ -75,9 +88,12 @@ export function serializeSidecar(meta: VersionMeta): string {
   return JSON.stringify(fields, null, 2) + '\n';
 }
 
-/** Whether two labels say the same: the same kind, note and source. A missing sidecar says `save` with nothing else. */
+/**
+ * Whether two labels say the same: the same kind, whole note and source. A missing sidecar says `save` with nothing else.
+ * A cut note and an uncut one are never the same, even when the uncut one is the cut one's shown part.
+ */
 export function sameMeta(a: VersionMeta, b: VersionMeta): boolean {
-  return a.kind === b.kind && (a.note ?? '') === (b.note ?? '') && a.source === b.source;
+  return a.kind === b.kind && (a.note ?? '') === (b.note ?? '') && a.noteDigest === b.noteDigest && a.source === b.source;
 }
 
 /** Whether a version needs a sidecar: a kind other than `save`, a non-blank note, or a source. */
