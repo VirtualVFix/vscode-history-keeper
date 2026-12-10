@@ -292,6 +292,76 @@ describe('HistoryCore archives: a plain pair and an archived pair with the same 
   });
 });
 
+describe('HistoryCore archives: two pairs of the same bytes whose long notes differ after the part that is shown (HK-35)', () => {
+  /** 1,000 code points, the most of a note a row shows; the astral letters make code points and UTF-16 units differ. */
+  const SHOWN = '𝒜'.repeat(500) + 'b'.repeat(500);
+  const PLAIN_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} plain ending` });
+  const ARCHIVED_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} archived ending` });
+
+  it('HK-35: lists two rows when the bytes are the same and the notes differ only after 1,000 code points', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-35: shows each row the first 1,000 code points of its note', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    const versions = await h.core.listVersions(SRC);
+    assert.equal(listed(versions, PLAIN).note, SHOWN);
+    assert.equal(listed(versions, ARCHIVED).note, SHOWN);
+  });
+
+  it('HK-35: keeps the plain pair and its whole note when the archived row of the same bytes is deleted', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [PLAIN]);
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+    assert.equal(h.fs.text(PLAIN + META), PLAIN_LABEL);
+  });
+
+  it('HK-35: keeps the archived pair and its whole note when the plain row of the same bytes is deleted', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: PLAIN_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), PLAIN)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+    assert.equal(await h.archive.text(ARCHIVE, ENTRY), 'same bytes');
+    assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), ARCHIVED_LABEL);
+    assert.equal(h.fs.isFile(PLAIN), false);
+  });
+
+  it('HK-35: lists two rows when one note is exactly 1,000 code points and the other goes on after them', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: sidecarText({ kind: 'checkpoint', note: SHOWN }) }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-35: keeps the plain pair whose note is exactly 1,000 code points when the archived row with a longer note is deleted', async () => {
+    const h = archived();
+    const atCap = sidecarText({ kind: 'checkpoint', note: SHOWN });
+    sideBySideLabeled(h, { text: 'same bytes', label: atCap }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.equal(h.fs.text(PLAIN), 'same bytes');
+    assert.equal(h.fs.text(PLAIN + META), atCap);
+  });
+
+  it('HK-35: lists one row, the archived one, when the bytes and the whole long notes are the same', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: ARCHIVED_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+  });
+
+  it('HK-35: deletes the plain twin with the archived row when the bytes and the whole long notes are the same', async () => {
+    const h = archived();
+    sideBySideLabeled(h, { text: 'same bytes', label: ARCHIVED_LABEL }, { text: 'same bytes', label: ARCHIVED_LABEL });
+    await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+    assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), []);
+    assert.equal(h.fs.isFile(PLAIN), false);
+    assert.equal(h.fs.isFile(PLAIN + META), false);
+  });
+});
+
 describe('HistoryCore archives: an archived version read back', () => {
   it('lists an archived version with its size', async () => {
     const h = archived();

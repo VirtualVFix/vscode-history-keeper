@@ -2273,7 +2273,7 @@ describe('HK-37: a migration batch is bounded by bytes', () => {
     const rig = seeded();
     await migrateRig(rig);
     assert.deepEqual(
-      rig.fs.callsOf('readFile').filter((call) => call.path === BIG),
+      rig.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === BIG),
       [],
     );
   });
@@ -2394,10 +2394,10 @@ function betweenSelectionAndLoad(h: ArchiveHarness, versionPath: string, action:
   let selected = false;
   let ran = false;
   h.fs.onNext(
-    ['stat', 'readFile'],
+    ['stat', 'readFile', 'readFileUpTo'],
     (call) => {
       if (!selected) {
-        selected = call.op === 'readFile' && call.path === versionPath + META;
+        selected = (call.op === 'readFile' || call.op === 'readFileUpTo') && call.path === versionPath + META;
         return false;
       }
       return call.path === versionPath || call.path === versionPath + META;
@@ -2506,11 +2506,11 @@ describe('HK-47: a pair that changed between the sweep selection and the load', 
 // HK-37: a pair is read only as long as it was measured.
 
 describe('HK-37: a pair that changed size between the measure and the read', () => {
-  /** Runs `action` once, right before the first read of `filePath`: after the batch measured it by stat. */
+  /** Runs `action` once, right before the first read of `filePath`, whole or bounded: after the batch measured it by stat. */
   function beforeReadOf(h: ArchiveHarness, filePath: string, action: () => void): { readonly ran: () => boolean } {
     let ran = false;
     h.fs.onNext(
-      'readFile',
+      ['readFile', 'readFileUpTo'],
       (call) => call.path === filePath,
       () => {
         ran = true;
@@ -2574,5 +2574,76 @@ describe('HK-37: a pair that changed size between the measure and the read', () 
     assert.equal(h.fs.isFile(MAIN_NOV.plain), false);
     assert.deepEqual(await novemberNames(h), [MAIN_NOV.entry]);
     assert.equal(await h.archive.text(NOVEMBER, MAIN_NOV.entry), MAIN_NOV.text);
+  });
+
+  /** Far more than any seeded file: what a file that kept growing could hold by the time it is read. */
+  const GROWN = 'x'.repeat(64 * 1024);
+
+  /**
+   * Fails unless every read of `filePath` was bounded at `measured` bytes and one more: none read the file whole, at
+   * least one ran, each asked for at most that, and none gave more.
+   */
+  function assertReadUpTo(h: ArchiveHarness, filePath: string, measured: number): void {
+    assert.deepEqual(
+      h.fs.callsOf('readFile').filter((call) => call.path === filePath),
+      [],
+      `${filePath} was read whole`,
+    );
+    const reads = h.fs.boundedReadsOf(filePath);
+    assert.ok(reads.length > 0, `${filePath} was never read with a bound`);
+    for (const read of reads) {
+      assert.ok(read.limit <= measured + 1, `a read of ${filePath} asked for ${read.limit} bytes, over the ${measured} measured and one more`);
+      assert.ok(read.returned <= measured + 1, `a read of ${filePath} gave ${read.returned} bytes, over the ${measured} measured and one more`);
+    }
+  }
+
+  it('HK-37: reads a version that grew after it was measured only up to its measured size and one byte more', async () => {
+    const h = archived();
+    seed(h, [MAIN_NOV]);
+    const measured = utf8(MAIN_NOV.text).byteLength;
+    const hook = beforeReadOf(h, MAIN_NOV.plain, () => h.fs.writeOutside(MAIN_NOV.plain, GROWN));
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the version was never read');
+    assertReadUpTo(h, MAIN_NOV.plain, measured);
+    assert.equal(h.fs.text(MAIN_NOV.plain), GROWN);
+    assert.deepEqual(await novemberNames(h), []);
+  });
+
+  it('HK-37: reads a label that grew after it was measured only up to its measured size and one byte more', async () => {
+    const h = archived();
+    seed(h, [MAIN_DEC]);
+    const measured = utf8(LABEL).byteLength;
+    const grown = `${LABEL}${GROWN}`;
+    const hook = beforeReadOf(h, MAIN_DEC.plain + META, () => h.fs.writeOutside(MAIN_DEC.plain + META, grown));
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the sidecar was never read');
+    assertReadUpTo(h, MAIN_DEC.plain + META, measured);
+    assert.equal(h.fs.text(MAIN_DEC.plain + META), grown);
+    assert.deepEqual((await h.archive.names(ARCHIVE)) ?? [], []);
+  });
+
+  it('HK-37: reads each pair of the month only as far as it was measured, and still moves the others when one grew', async () => {
+    const h = archived();
+    seed(h, [MAIN_DEC, UTIL_DEC, README_DEC]);
+    beforeReadOf(h, README_DEC.plain, () => h.fs.writeOutside(README_DEC.plain, GROWN));
+    await h.core.migrate();
+    assertReadUpTo(h, README_DEC.plain, utf8(README_DEC.text).byteLength);
+    for (const pair of [MAIN_DEC, UTIL_DEC]) {
+      assertReadUpTo(h, pair.plain, utf8(pair.text).byteLength);
+      assertReadUpTo(h, pair.plain + META, utf8(pair.sidecar ?? '').byteLength);
+    }
+    assert.equal(h.fs.text(README_DEC.plain), GROWN);
+    assert.deepEqual([...((await h.archive.names(ARCHIVE)) ?? [])].sort(), expectedNames([MAIN_DEC, UTIL_DEC], ARCHIVE));
+    assertPlainGone(h, [MAIN_DEC, UTIL_DEC]);
+  });
+
+  it('HK-37: leaves a version plain that shrank after it was measured', async () => {
+    const h = archived();
+    seed(h, [MAIN_NOV]);
+    const hook = beforeReadOf(h, MAIN_NOV.plain, () => h.fs.writeOutside(MAIN_NOV.plain, 'main'));
+    await h.core.migrate();
+    assert.equal(hook.ran(), true, 'setup: the version was never read');
+    assert.equal(h.fs.text(MAIN_NOV.plain), 'main');
+    assert.deepEqual(await novemberNames(h), []);
   });
 });

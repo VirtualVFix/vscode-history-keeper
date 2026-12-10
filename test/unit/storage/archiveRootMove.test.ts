@@ -462,6 +462,53 @@ describe('HistoryCore archives: a crash between the publish and the removal at t
       assert.deepEqual(pathsOf(await h.core.listVersions(FILE)), [`${DEST_ROOT}/src/main_${T1}.ts`, `${DEST_NOV}/${entry('main', T_NOV)}`]);
     });
   }
+
+  describe('when the two copies of the entry have notes that differ only after 1,000 code points (HK-35)', () => {
+    /** 1,000 code points, the most of a note a row shows. */
+    const SHOWN = 'n'.repeat(1000);
+    const SOURCE_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} at the source`, source: 'agent' });
+    const DEST_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} at the destination`, source: 'agent' });
+
+    /** `crashed`, then the copy at each place gets its own long note: the same bytes, two versions. */
+    async function twoLabels(): Promise<ArchiveHarness> {
+      const { h } = await crashed(new Map());
+      h.archive.plant(SRC_NOV, [
+        { name: entry('main', T_NOV), data: 'november' },
+        { name: entry('main', T_NOV) + META, data: SOURCE_LABEL },
+      ]);
+      h.archive.plant(DEST_NOV, [
+        { name: entry('main', T_NOV), data: 'november' },
+        { name: entry('main', T_NOV) + META, data: DEST_LABEL },
+      ]);
+      return h;
+    }
+
+    it('HK-35 lists the entry at each place as a version of its own', async () => {
+      const h = await twoLabels();
+      assert.deepEqual(
+        (await h.core.listVersions(FILE)).map((v) => v.timestamp),
+        [T1, T_NOV, T_NOV],
+      );
+    });
+
+    it('HK-35 keeps the entry and its whole note at the source when the one at the destination is deleted', async () => {
+      const h = await twoLabels();
+      const row = (await h.core.listVersions(FILE)).find((v) => v.versionPath === `${DEST_NOV}/${entry('main', T_NOV)}`);
+      assert.ok(row !== undefined, 'setup: the destination row should be listed');
+      await h.core.deleteVersions([row]);
+      assert.equal(await h.archive.text(SRC_NOV, entry('main', T_NOV)), 'november');
+      assert.equal(await h.archive.text(SRC_NOV, entry('main', T_NOV) + META), SOURCE_LABEL);
+    });
+
+    it('HK-35 keeps the entry and its whole note at the destination when the one at the source is deleted', async () => {
+      const h = await twoLabels();
+      const row = (await h.core.listVersions(FILE)).find((v) => v.versionPath === `${SRC_NOV}/${entry('main', T_NOV)}`);
+      assert.ok(row !== undefined, 'setup: the source row should be listed');
+      await h.core.deleteVersions([row]);
+      assert.equal(await h.archive.text(DEST_NOV, entry('main', T_NOV)), 'november');
+      assert.equal(await h.archive.text(DEST_NOV, entry('main', T_NOV) + META), DEST_LABEL);
+    });
+  });
 });
 
 describe('HistoryCore archives: a crash before a merge removed what it moved from the source (HK-14)', () => {

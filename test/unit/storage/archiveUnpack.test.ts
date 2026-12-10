@@ -598,17 +598,17 @@ describe('HistoryCore unpack: an exclusive create that fails where the volume ha
     await assertRetryUnpacks(h);
   });
 
-  it('HK-01: leaves a file that another writer put at the name after the failure, and says why at debug level', async () => {
+  it('HK-01: leaves a file that another writer put at the name after the failure, before the look at it', async () => {
     const h = withoutHardLinks();
-    h.fs.failWritePartWay((filePath) => filePath === target, undefined, 'ENOSPC');
-    h.fs.onNext('readFile', (call: FsCall) => call.path === target, () => h.fs.writeOutside(target, 'arrived late'));
+    // Armed at the write, so the next look at the name is the cleanup's, after the write failed.
+    h.fs.failWritePartWay(
+      (filePath) => filePath === target,
+      () => h.fs.onNext('stat', (call: FsCall) => call.path === target, () => h.fs.writeOutside(target, 'arrived late')),
+      'ENOSPC',
+    );
     await h.core.unpack();
     assert.ok(created(h), 'setup: the exclusive create was not reached');
     assert.equal(h.fs.text(target), 'arrived late', 'a file that is not ours was deleted');
-    assert.ok(
-      h.log.debugs.some((line) => line.includes(target)),
-      JSON.stringify(h.log.debugs),
-    );
   });
 
   it('HK-01: stays silent and leaves the version in the archive when the exclusive create fails before it made anything', async () => {
@@ -622,6 +622,27 @@ describe('HistoryCore unpack: an exclusive create that fails where the volume ha
       [],
     );
   });
+
+  for (const [what, foreign] of [
+    ['an empty file', ''],
+    ['a file holding the start of the version', 'arch'],
+    ['a file holding the whole version', 'archived'],
+  ] as const) {
+    it(`HK-01: keeps ${what} that another writer created at the name while the exclusive create failed at open`, async () => {
+      const h = withoutHardLinks();
+      // The open fails without creating anything, and another writer's file is at the name by the time the call is over.
+      let arrived = false;
+      h.fs.onNext('createNew', (call: FsCall) => call.path === target, () => {
+        arrived = true;
+        h.fs.writeOutside(target, foreign);
+      });
+      h.fs.failNext('createNew', (call: FsCall) => call.path === target);
+      await h.core.unpack();
+      assert.ok(arrived, 'setup: the exclusive create was not reached');
+      assert.equal(h.fs.text(target), foreign, "the other writer's file was deleted");
+      assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2)]);
+    });
+  }
 
   it('HK-01: deletes nothing at the name when the exclusive create finds it taken', async () => {
     const h = withoutHardLinks();

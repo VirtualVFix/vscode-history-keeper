@@ -313,6 +313,11 @@ export class DiskCapture implements Disposable {
       }
       // The store decides whether the bytes equal the newest version, and whether the file's version window holds them back.
       await turn.ready;
+      // The earlier capture of the path can take a while, and an outside file may leave the watched set meanwhile.
+      if (!this.outside.isMember(path, readSettings())) {
+        this.logDecision(path, times, 'dropped after its turn: the file left the watched set', deadline);
+        return;
+      }
       const outcome = await store.saveVersion(path, { kind: 'disk', content, time, eligibility: 'allowed' });
       if (outcome.saved || outcome.reason === 'deferred') {
         this.logDecision(path, times, outcome.saved ? 'kept' : 'kept for the end of the window', deadline);

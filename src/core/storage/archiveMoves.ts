@@ -10,7 +10,7 @@ import { ArchiveError, type ArchiveHandle, type FileStamp } from '../archive/por
 import { NameSpace } from '../archive/writeSupport';
 import { archivePathOf, entryFileName, entryFolder, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
-import { addFoldersUpToRoot, errnoOf, syncPlainPair } from './durable';
+import { addFoldersUpToRoot, errnoOf, flushed, syncArchiveUpToRoot, syncFoldersNamed, syncPlainPair } from './durable';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { orphanSidecarNames, parseVersionFileName, versionFileName } from './names';
@@ -84,6 +84,11 @@ interface Landing {
   readonly clashed: Clash[];
   /** The plain folders the landed versions sit in, from the folder of each up to the destination root: synced before the source is touched. */
   readonly folders: Set<string>;
+  /**
+   * The destination archives where a version counted as landed because they held it with the same bytes already: this move
+   * didn't write those, so their bytes are synced before the source is touched (HK-31). Their folder is the destination root.
+   */
+  readonly copiesIn: Set<string>;
 }
 
 /**
@@ -97,21 +102,6 @@ export interface RootBirth {
   pending: boolean;
   /** The folders that don't exist yet, the root first and then each one above it, deepest first. Empty when the root exists. */
   readonly created: readonly string[];
-}
-
-/**
- * Runs a flush of the plain file port. Its Node error becomes an `io` archive error, so a move that can't flush keeps its
- * source and says so, like one that can't write an archive, instead of failing as a bug.
- */
-async function flushed(flushedPath: string, flush: () => Promise<void>): Promise<void> {
-  try {
-    await flush();
-  } catch (error) {
-    if (error instanceof ArchiveError) {
-      throw error;
-    }
-    throw new ArchiveError('io', flushedPath, `Couldn't flush ${flushedPath}: ${error instanceof Error ? error.message : String(error)}`, error);
-  }
 }
 
 /** What one append into a destination archive did. */
@@ -290,7 +280,7 @@ export class ArchiveMover {
         // The other parts of the month: a new name they hold is taken as much as one this part holds.
         const layout = await this.kit.layoutOf(storageRoot);
         const parts = (await this.heldInMonth(layout, ref.month)).filter((part) => part.archivePath !== ref.archivePath);
-        renamed += await this.kit.archives.update(ref.archivePath, (w) => this.renameUnderLock(w, ref.archivePath, renamer, parts));
+        renamed += await this.kit.archives.update(ref.archivePath, (w) => this.renameUnderLock(w, storageRoot, ref.archivePath, renamer, parts));
       } catch (error) {
         this.failed(error, ref.archivePath, 'its versions stay under the old name');
       }
@@ -298,9 +288,14 @@ export class ArchiveMover {
     return renamed;
   }
 
-  /** The task of a rename: decided from the archive as the lock holder finds it. */
+  /**
+   * The task of a rename: decided from the archive as the lock holder finds it. A version dropped because another part of
+   * the month holds it is dropped only once that part is durable (HK-31): this rename didn't write it, and an earlier
+   * attempt may have left its bytes or its name unflushed. A failed sync stops the rename of this archive.
+   */
   private async renameUnderLock(
     w: ArchiveWriter,
+    storageRoot: string,
     archivePath: string,
     renamer: Renamer,
     otherParts: readonly { archivePath: string; live: ReadonlyMap<string, ArchiveEntry> }[],
@@ -308,6 +303,7 @@ export class ArchiveMover {
     const targets = new TargetNames(w);
     const rename = new Map<string, string>();
     const drop: string[] = [];
+    const copiesIn = new Set<string>();
     let count = 0;
     for (const plan of select(w.directory.entries, renamer)) {
       if (plan.to === plan.from) {
@@ -331,6 +327,9 @@ export class ArchiveMover {
         }
         if (alike) {
           drop.push(...entryNamesOf(plan));
+          if (elsewhere !== undefined) {
+            copiesIn.add(elsewhere.archivePath);
+          }
           count += 1;
         } else {
           this.left(`${archivePath}/${plan.from}`, `${holder.archivePath}/${plan.to} holds a different version or label with the same name.`);
@@ -345,6 +344,9 @@ export class ArchiveMover {
         }
         count += 1;
       }
+    }
+    for (const copy of copiesIn) {
+      await syncArchiveUpToRoot(this.deps, copy, storageRoot);
     }
     if (rename.size > 0 || drop.length > 0) {
       await w.rewrite({ rename, drop });
@@ -475,7 +477,8 @@ export class ArchiveMover {
    * Lands versions of the archive `source` with `land`, then removes from `source` what arrived and names what clashed. A
    * landing that fails partway still has what it landed removed from the source, so no version is left at both places; but
    * nothing is removed before the destination folder is synced, so a crash can't lose what only the source still held.
-   * A root the move created has its own name synced too, in the folder above it, before anything is removed (HK-31).
+   * A root the move created has its own name synced too, in the folder above it, before anything is removed (HK-31), and
+   * so are the bytes of a destination archive that held a version already (an earlier attempt may have left it unflushed).
    * Returns how many versions arrived at the destination, and the first failure. With `left`, what stays is added to it.
    */
   private async landAndRemove(
@@ -485,7 +488,7 @@ export class ArchiveMover {
     land: (landing: Landing) => Promise<void>,
     left?: string[],
   ): Promise<{ arrived: number; failure: unknown }> {
-    const landing: Landing = { gone: [], clashed: [], folders: new Set() };
+    const landing: Landing = { gone: [], clashed: [], folders: new Set(), copiesIn: new Set() };
     let failure: unknown;
     try {
       await land(landing);
@@ -496,7 +499,10 @@ export class ArchiveMover {
     if (landing.gone.length > 0) {
       try {
         // Plain landings: the nested folders first, up to the root (their files were synced as they were placed).
-        await this.syncPlainFolders(landing.folders);
+        await syncFoldersNamed(this.deps, landing.folders);
+        for (const archivePath of landing.copiesIn) {
+          await flushed(archivePath, () => this.deps.fs.syncFile(archivePath));
+        }
         await this.kit.files.syncFolder(toRoot);
         if (birth.pending) {
           // Only for a root that something else created meanwhile: the landings make it through `createRoot`, which syncs above it.
@@ -559,6 +565,9 @@ export class ArchiveMover {
           const current = pending;
           const result = await this.kit.archives.update(archivePath, (w) => this.appendUnderLock(w, archivePath, current, data));
           landing.gone.push(...result.same, ...result.added);
+          if (result.same.length > 0) {
+            landing.copiesIn.add(archivePath);
+          }
           landing.clashed.push(...result.clashed);
           pending = result.full ? result.free : [];
           part += result.full ? 1 : 0;
@@ -600,6 +609,7 @@ export class ArchiveMover {
       const readTheirs = (name: string): Promise<Uint8Array> => this.kit.archives.readEntry(part.archivePath, name);
       if (await this.knownSameAtNewName(part.live, plan, data, readTheirs)) {
         landing.gone.push(plan);
+        landing.copiesIn.add(part.archivePath);
       } else {
         landing.clashed.push({ plan, why: `${part.archivePath}/${plan.to} holds a different version or label with the same name.` });
       }
@@ -883,18 +893,6 @@ export class ArchiveMover {
         this.deps.log.debug(`Left the new folder ${folder}: it couldn't be removed (${error instanceof Error ? error.message : String(error)}).`);
         return;
       }
-    }
-  }
-
-  /**
-   * Syncs each of `folders` once, the deepest first (so a name made in a new folder is durable before the folder's own name
-   * is), on the plain port. A failure is named with the folder it came from, since Node's error carries no path, and stops
-   * the rest: the caller keeps what it would have removed.
-   */
-  private async syncPlainFolders(folders: Iterable<string>): Promise<void> {
-    const depth = (folder: string): number => folder.split(this.deps.path.sep).length;
-    for (const folder of [...new Set(folders)].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
-      await flushed(folder, () => this.deps.fs.syncFolder(folder));
     }
   }
 

@@ -53,6 +53,8 @@ export interface VersionMeta {
   readonly kind: VersionKind;
   /** One line the user or agent wrote about the version. */
   readonly note?: string;
+  /** The SHA-256 (hex) of the whole trimmed note, set only when `note` was cut to the part that is shown. Never stored or shown. */
+  readonly noteDigest?: string;
   readonly source?: VersionSource;
 }
 
@@ -72,6 +74,8 @@ export interface Version {
   readonly time: number;
   readonly kind: VersionKind;
   readonly note?: string;
+  /** As in `VersionMeta`: tells two cut notes apart. */
+  readonly noteDigest?: string;
   readonly source?: VersionSource;
   /** The version's size in bytes, when known: always for an archived version (from its archive's directory). */
   readonly size?: number;

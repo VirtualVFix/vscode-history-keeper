@@ -224,11 +224,11 @@ interface ArchivedSelection {
 
 /**
  * What makes two archived entries at two places of a root one entry: the name in its archive, the size and the CRC-32, and
- * what its sidecar says (kind, note and source), so the same bytes with other labels stay two versions.
+ * what its sidecar says (kind, whole note and source), so the same bytes with other labels stay two versions.
  */
 function archivedKey(found: ArchivedVersion): string {
-  const { kind, note, source } = found.version;
-  return [found.entryName, found.entry.size, found.entry.crc32, kind, note ?? '', source ?? ''].join('\0');
+  const { kind, note, noteDigest, source } = found.version;
+  return [found.entryName, found.entry.size, found.entry.crc32, kind, note ?? '', noteDigest ?? '', source ?? ''].join('\0');
 }
 
 /** The source path of a parsed version name when it names the file at `loc`, else undefined. */

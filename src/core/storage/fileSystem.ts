@@ -29,6 +29,11 @@ export interface HistoryFileSystem {
   stat(path: string): Promise<EntryStat | undefined>;
   /** The file's bytes. Rejects when it can't be read. */
   readFile(path: string): Promise<Uint8Array>;
+  /**
+   * The file's first bytes, and never more than `limit` of them, however large the file is or grows. Asking for one byte
+   * more than a file should hold tells a file that grew from one that didn't. Rejects when it can't be read.
+   */
+  readFileUpTo(path: string, limit: number): Promise<Uint8Array>;
   /** Writes the file, replacing it, and creates missing parent folders. */
   writeFile(path: string, data: Uint8Array): Promise<void>;
   /**
@@ -81,9 +86,11 @@ export interface HistoryFileSystem {
    */
   linkNew(existing: string, newPath: string): Promise<void>;
   /**
-   * Creates a new file at `path` with `data` (O_CREAT, O_EXCL, O_NOFOLLOW): rejects with an EEXIST error when anything is
-   * at `path`, a link included, and creates no parent folder. For where `linkNew` isn't supported: the name is bound
-   * exclusively, but a crash during the write can leave it with part of `data`.
+   * Creates a new file at `path` with `data` and flushes its bytes (O_CREAT, O_EXCL, O_NOFOLLOW, then `fsync`): rejects
+   * with an EEXIST error when anything is at `path`, a link included, and creates no parent folder. For where `linkNew`
+   * isn't supported: the name is bound exclusively, but a crash during the write can leave it with part of `data`. When
+   * the write or the flush fails, the file is removed while the name still leads to the file this call created, and the
+   * call rejects; a create that failed at open removed nothing, and a file that isn't provably the one created stays.
    */
   createNew(path: string, data: Uint8Array): Promise<void>;
 }

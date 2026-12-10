@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { commands, Uri, window, workspace, type FileStat } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
+import type { SaveOutcome, SaveRequest } from '../../../src/contracts';
 import { EXPECTED_WRITE_MS } from '../../../src/core/rules/expectedWrites';
 import { DEFAULT_SETTINGS } from '../../../src/model';
 import { stubInput, stubTooLarge } from '../commands/helpers';
@@ -731,5 +732,86 @@ describe('outside files: leaving the watched set while a change waits (HK-43)', 
     gate.open();
 
     await waitForDiskVersion(store, inside, 'changed inside the workspace\n');
+  });
+
+  /** A second capture of one file that passed its last check and waits for the turn of the first, which the store holds. */
+  interface WaitingSecond {
+    /** Lets the held save of the first capture, and every later save, through. */
+    release(): void;
+  }
+
+  /**
+   * Holds the store's saves of `path`, then has two captures of it: the first reaches the store and waits there, the
+   * second reads its bytes, sits out its burst hold and passes its last check of the rules, which is the first look at
+   * the storage roots for `path` after its read. From there it can only wait for the first capture's turn.
+   */
+  async function secondWaitsForFirst(path: string, firstText: string, secondText: string): Promise<WaitingSecond> {
+    const { store, hooks } = fixture;
+    const gate = gateFile(path);
+    let releaseSaves: () => void = () => undefined;
+    const savesHeld = new Promise<void>((resolve) => {
+      releaseSaves = resolve;
+    });
+    let saveCalls = 0;
+    const save = store.saveVersion.bind(store);
+    cleanup.store(store, 'saveVersion', async (sourcePath: string, request: SaveRequest): Promise<SaveOutcome> => {
+      if (sourcePath === path) {
+        saveCalls += 1;
+        await savesHeld;
+      }
+      return save(sourcePath, request);
+    });
+    const release = (): void => {
+      gate.open();
+      releaseSaves();
+    };
+    openGate = release;
+
+    await writeUntilSeen(hooks, path, firstText);
+    await waitFor(() => saveCalls > 0, 'setup not reached: the first capture to reach the store', 10000);
+    const readsBefore = gate.reads();
+    let passedLastCheck = false;
+    const isHistoryPath = store.isHistoryPath.bind(store);
+    cleanup.store(store, 'isHistoryPath', (candidate: string): boolean => {
+      if (candidate === path && gate.reads() > readsBefore) {
+        passedLastCheck = true;
+      }
+      return isHistoryPath(candidate);
+    });
+    await writeUntilSeen(hooks, path, secondText);
+    await waitFor(() => passedLastCheck, 'setup not reached: the second capture to pass its last check', 15000);
+    assert.equal(saveCalls, 1, 'setup: the second capture reached the store before the first was let through');
+    return { release };
+  }
+
+  it('HK-43: keeps no disk version of bytes whose capture waited for an earlier capture of the file while watching outside files was turned off', async () => {
+    const { store, hooks } = fixture;
+    const file = outsideFile('second-in-line.txt');
+    await openWatched(file);
+    await control(file);
+    const second = await secondWaitsForFirst(file, 'first capture\n', 'second capture\n');
+
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, file);
+    second.release();
+    await settle(hooks, 3000);
+
+    assert.equal(await hasVersionWith(store, file, 'second capture\n'), false, 'the capture that waited its turn kept its bytes after the file left the watched set');
+  });
+
+  it('HK-43: keeps the second capture of a workspace file that waited for an earlier capture while watching outside files was turned off', async () => {
+    const { store, hooks } = fixture;
+    const outside = outsideFile('withdrawn-too.txt');
+    await openWatched(outside);
+    const inside = hooksFile('alpha', 'hk43-second', '.txt');
+    cleanup.writeFile(store, inside, 'inside\n');
+    await window.showTextDocument(await workspace.openTextDocument(Uri.file(inside)), { preview: false });
+    const second = await secondWaitsForFirst(inside, 'first inside\n', 'second inside\n');
+
+    await cleanup.setting('watchOutsideFiles', false);
+    await untilNotWatched(hooks, outside);
+    second.release();
+
+    await waitForDiskVersion(store, inside, 'second inside\n');
   });
 });

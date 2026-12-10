@@ -4,6 +4,7 @@ import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { resolveRealPath } from '../../../src/core/storage/realPath';
+import { createNewFile, readUpTo } from '../../../src/storage/localFiles';
 
 function isNotFound(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR');
@@ -25,6 +26,10 @@ export class NodeFileSystem implements HistoryFileSystem {
 
   async readFile(filePath: string): Promise<Uint8Array> {
     return new Uint8Array(await fsp.readFile(filePath));
+  }
+
+  readFileUpTo(filePath: string, limit: number): Promise<Uint8Array> {
+    return readUpTo(filePath, limit);
   }
 
   async writeFile(filePath: string, data: Uint8Array): Promise<void> {
@@ -153,9 +158,8 @@ export class NodeFileSystem implements HistoryFileSystem {
     await fsp.link(existing, newPath);
   }
 
-  async createNew(filePath: string, data: Uint8Array): Promise<void> {
-    // 'wx' is O_CREAT | O_EXCL: a link at the name counts as taken and is never followed.
-    await fsp.writeFile(filePath, data, { flag: 'wx' });
+  createNew(filePath: string, data: Uint8Array): Promise<void> {
+    return createNewFile(filePath, data);
   }
 
   async realPath(target: string): Promise<string> {

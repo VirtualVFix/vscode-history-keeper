@@ -10,6 +10,7 @@ import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src
 export type FsOperation =
   | 'stat'
   | 'readFile'
+  | 'readFileUpTo'
   | 'writeFile'
   | 'rename'
   | 'delete'
@@ -23,11 +24,19 @@ export type FsOperation =
   | 'linkNew'
   | 'createNew';
 
-/** One call to the fake, in order. `to` is set for `rename` and `linkNew`. */
+/** One call to the fake, in order. `to` is set for `rename` and `linkNew`, `limit` for `readFileUpTo`. */
 export interface FsCall {
   readonly op: FsOperation;
   readonly path: string;
   readonly to?: string;
+  readonly limit?: number;
+}
+
+/** One `readFileUpTo` that returned: the bytes asked for at most, and the bytes it gave. */
+export interface BoundedRead {
+  readonly path: string;
+  readonly limit: number;
+  readonly returned: number;
 }
 
 /** Operations that change the disk. */
@@ -119,6 +128,8 @@ interface FakeLink {
 export class FakeFileSystem implements HistoryFileSystem {
   /** Every call through the port, in order. */
   readonly calls: FsCall[] = [];
+  /** Every `readFileUpTo` that returned, in order: the recording of what a bounded read asked for and got. */
+  readonly boundedReads: BoundedRead[] = [];
   /** Keyed by `key(path)`. */
   private readonly files = new Map<string, FakeFile>();
   /** Key to the folder's path in its own case. */
@@ -247,6 +258,12 @@ export class FakeFileSystem implements HistoryFileSystem {
   /** Forgets the call log, so a test can look at what one step did. */
   clearCalls(): void {
     this.calls.length = 0;
+    this.boundedReads.length = 0;
+  }
+
+  /** The bounded reads of `filePath` that returned, in order. */
+  boundedReadsOf(filePath: string): BoundedRead[] {
+    return this.boundedReads.filter((read) => read.path === filePath);
   }
 
   // Accessors for the archive port bridge (`fakeArchiveFiles.ts`): it works on the same files, unlogged.
@@ -366,6 +383,21 @@ export class FakeFileSystem implements HistoryFileSystem {
       throw Object.assign(new Error(`ENOENT: no such file: ${filePath}`), { code: 'ENOENT' });
     }
     return new Uint8Array(file.data);
+  }
+
+  /** `readFile`, but the first `limit` bytes at most; recorded in `boundedReads` with what it gave. */
+  async readFileUpTo(filePath: string, limit: number): Promise<Uint8Array> {
+    this.log({ op: 'readFileUpTo', path: filePath, limit });
+    const file = this.files.get(this.key(filePath));
+    if (file === undefined) {
+      if (this.isFolder(filePath)) {
+        throw new Error(`EISDIR: is a folder: ${filePath}`);
+      }
+      throw Object.assign(new Error(`ENOENT: no such file: ${filePath}`), { code: 'ENOENT' });
+    }
+    const data = file.data.slice(0, Math.max(0, limit));
+    this.boundedReads.push({ path: filePath, limit, returned: data.byteLength });
+    return data;
   }
 
   async writeFile(filePath: string, data: Uint8Array): Promise<void> {
@@ -590,8 +622,12 @@ export class FakeFileSystem implements HistoryFileSystem {
   }
 
   /**
-   * An exclusive create: EEXIST when anything is at `filePath` (a link included, checked after any `onNext` change),
-   * ENOENT when its parent folder is missing. `failWritePartWay` applies, as to `writeFile`.
+   * An exclusive create and flush, as the port says. The `createNew` call is the open: `failNext('createNew')` fails it
+   * before anything is made, and EEXIST comes when anything is at `filePath` (a link included, checked after any `onNext`
+   * change), ENOENT when its parent folder is missing. Then the write, where `failWritePartWay` applies as to `writeFile`,
+   * and the flush, logged as a `syncFile` of `filePath` that `failNext('syncFile')` fails. After a failed write or flush,
+   * the look at the name is logged as a `stat` (`onNext('stat')` can put another writer's file there first), and the file
+   * is removed only while the name still holds the one this call made.
    */
   async createNew(filePath: string, data: Uint8Array): Promise<void> {
     this.log({ op: 'createNew', path: filePath });
@@ -606,13 +642,33 @@ export class FakeFileSystem implements HistoryFileSystem {
     const [partial] = partialIndex >= 0 ? this.partialWrites.splice(partialIndex, 1) : [];
     partial?.before?.();
     const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
-    this.files.set(this.fold(at), { data: written, mtime: this.tick(), name: at });
-    if (partial !== undefined) {
-      throw partialWriteError(partial, filePath);
+    const created: FakeFile = { data: written, mtime: this.tick(), name: at };
+    this.files.set(this.fold(at), created);
+    try {
+      if (partial !== undefined) {
+        throw partialWriteError(partial, filePath);
+      }
+      this.log({ op: 'syncFile', path: filePath });
+    } catch (error) {
+      this.removeIfCreated(filePath, at, created);
+      throw error;
     }
   }
 
   // Internals.
+
+  /** The cleanup of a failed `createNew`: a logged look at the name, then the removal while `at` still holds `created`. */
+  private removeIfCreated(filePath: string, at: string, created: FakeFile): void {
+    try {
+      this.log({ op: 'stat', path: filePath });
+    } catch {
+      // A look that fails can't tell whose file it is: it stays.
+      return;
+    }
+    if (this.files.get(this.fold(at)) === created) {
+      this.files.delete(this.fold(at));
+    }
+  }
 
   /** The key of the entry a path reaches, links resolved. */
   private key(somePath: string): string {
