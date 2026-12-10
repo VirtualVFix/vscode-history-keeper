@@ -57,35 +57,39 @@ export const NODE_CREATE_STEPS: CreateSteps = {
 
 /**
  * Creates a new file at `path` with `data` and flushes it, exclusively (O_CREAT, O_EXCL, O_NOFOLLOW): anything at `path`
- * makes the open reject with EEXIST. When a step after the open fails, the file is removed only while the name still
- * leads to the file this call created, as its own handle saw it right after the open; then the step's error is rethrown.
- * An open that fails made nothing, so nothing is removed. A file whose identity couldn't be taken, or that the name no
- * longer leads to, stays. Between the last look at the name and the unlink, another writer could still swap the file:
- * no `unlinkat` by handle exists to close that.
+ * makes the open reject with EEXIST. When the write or the flush fails, the file is removed only while the name still
+ * leads to the file this call created, as its own handle saw it right after the open, and the look and the unlink both
+ * happen while that handle is open: the file's inode can't be freed and given to another file meanwhile. The handle is
+ * closed last, then the step's error is rethrown. An open that fails made nothing, so nothing is removed. A file whose
+ * identity couldn't be taken, or that the name no longer leads to, stays. A close that fails after a good write and
+ * flush leaves a complete file whose ownership can't be proved any more: it stays, and the close's error is rethrown.
+ * Between the look at the name and the unlink, another writer could still swap the file: no `unlinkat` by handle exists
+ * to close that.
  */
 export async function createNewFile(path: string, data: Uint8Array, steps: CreateSteps = NODE_CREATE_STEPS): Promise<void> {
   const handle = await steps.open(path, CREATE_NEW, 0o644);
-  let created: FileIdentity | undefined;
   let failure: { readonly error: unknown } | undefined;
   try {
-    created = await steps.identify(handle).catch(() => undefined);
-    await steps.write(handle, data);
-    await steps.sync(handle);
-  } catch (error) {
-    failure = { error };
+    const created = await steps.identify(handle).catch(() => undefined);
+    try {
+      await steps.write(handle, data);
+      await steps.sync(handle);
+    } catch (error) {
+      failure = { error };
+      if (created !== undefined) {
+        await removeIfStill(path, created, steps);
+      }
+    }
+  } finally {
+    try {
+      await steps.close(handle);
+    } catch (error) {
+      failure ??= { error };
+    }
   }
-  try {
-    await steps.close(handle);
-  } catch (error) {
-    failure ??= { error };
+  if (failure !== undefined) {
+    throw failure.error;
   }
-  if (failure === undefined) {
-    return;
-  }
-  if (created !== undefined) {
-    await removeIfStill(path, created, steps);
-  }
-  throw failure.error;
 }
 
 /** Unlinks `path` while it leads to the file `created`. Never rejects: the caller's error is the one to report. */
