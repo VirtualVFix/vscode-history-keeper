@@ -233,7 +233,7 @@ describe('HistoryCore.saveVersion: whether the file got history when the user wa
     const outcome = await saveWhileSettingsChange(h, fs, safetyRequest('allowed', false), excludeFile);
 
     assert.deepEqual(
-      h.fs.callsOf('readFile').filter((call) => call.path === FILE),
+      h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === FILE),
       [],
       'the source was read',
     );

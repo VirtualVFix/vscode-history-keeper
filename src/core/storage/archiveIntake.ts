@@ -13,10 +13,10 @@ import { parseArchiveFileName } from '../archive/names';
 import { entryFolderOf, joinEntry, monthOf } from './archivePaths';
 import { byMonth } from './archiveMoves';
 import type { AppendedEntry, ArchiveStore, HeldPair, PairClaimer, PairEntry } from './archiveStore';
+import { fileHolds, readMeasured } from './fileBytes';
 import type { EntryStat, HistoryFileSystem } from './fileSystem';
 import { listedAt, removeEmptyFolders } from './folderMove';
 import { parseVersionFileName, tempFileName, TEMP_SUFFIX, versionNameOfSidecar } from './names';
-import { sameBytes } from './rules';
 import { MAX_SIDECAR_BYTES, parseSidecar } from './sidecar';
 import type { FolderDeps } from './versionFolder';
 
@@ -494,7 +494,11 @@ export class ArchiveIntake {
         if (stat?.type !== 'file' || this.deps.now() - stat.mtime < QUIET_MS) {
           continue;
         }
-        const bytes = await fs.readFile(leftover.filePath);
+        // Read no further than the stat measured: a file that changed size since then is no leftover of a pass, and stays.
+        const bytes = await readMeasured(fs, leftover.filePath, stat.size);
+        if (bytes === undefined) {
+          continue;
+        }
         // Under the lock of the part that holds the entry: claims run only under it, so a file that equals the entry and
         // isn't staged by a pass running now is a leftover, however young. Anything else stays where it is.
         await store.actOnHeldEntry(root, leftover.month, leftover.entryName, bytes, async () => {
@@ -723,11 +727,10 @@ export class ArchiveIntake {
     return 'parked';
   }
 
-  /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
+  /** Whether the file at `filePath` holds exactly `bytes`; false when it can't be read. */
   private async holds(filePath: string, bytes: Uint8Array): Promise<boolean> {
     try {
-      const stat = await this.deps.fs.stat(filePath);
-      return stat?.type === 'file' && stat.size === bytes.byteLength && sameBytes(await this.deps.fs.readFile(filePath), bytes);
+      return await fileHolds(this.deps.fs, filePath, bytes);
     } catch {
       return false;
     }

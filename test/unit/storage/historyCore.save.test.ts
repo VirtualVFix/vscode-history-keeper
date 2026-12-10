@@ -44,7 +44,7 @@ describe('HistoryCore.saveVersion: what it writes', () => {
     const h = harness();
     h.fs.writeOutside(SRC, 'on disk');
     await h.core.saveVersion(SRC, { kind: 'save', content: utf8('given') });
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === SRC), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === SRC), []);
   });
 
   it('saves request.content when the source file is missing', async () => {
@@ -264,7 +264,7 @@ describe('HistoryCore.saveVersion: skipUnchanged', () => {
     h.fs.writeOutside(mainAt('20261204110000'), 'short');
     h.fs.writeOutside(SRC, 'a longer text');
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === mainAt('20261204110000')), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === mainAt('20261204110000')), []);
   });
 
   it('saves equal content when skipUnchanged is off', async () => {
@@ -407,7 +407,7 @@ describe('HistoryCore.saveVersion: size limit', () => {
     const h = harness({ settings: { maxFileSizeMB: 1 } });
     h.fs.writeOutside(SRC, new Uint8Array(MB + 1));
     await h.core.saveVersion(SRC, { kind: 'save' });
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === SRC), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === SRC), []);
   });
 
   it('HK-37: reads a file that grew past maxFileSizeMB after the stat only up to the limit and one byte more, and skips it as tooLarge', async () => {

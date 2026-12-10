@@ -11,6 +11,7 @@ import { NameSpace } from '../archive/writeSupport';
 import { archivePathOf, entryFileName, entryFolder, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import type { ArchiveRef, MoveKit, RootLayout } from './archiveStore';
 import { addFoldersUpToRoot, errnoOf, flushed, syncArchiveUpToRoot, syncFoldersNamed, syncPlainPair } from './durable';
+import { fileHolds } from './fileBytes';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { orphanSidecarNames, parseVersionFileName, versionFileName } from './names';
@@ -733,8 +734,8 @@ export class ArchiveMover {
     if (there !== undefined) {
       const same =
         there === 'file' &&
-        (await this.fileHolds(target, data)) &&
-        (sidecarData === undefined ? labelThere === undefined : labelThere === 'file' && (await this.fileHolds(label, sidecarData)));
+        (await fileHolds(this.deps.fs, target, data)) &&
+        (sidecarData === undefined ? labelThere === undefined : labelThere === 'file' && (await fileHolds(this.deps.fs, label, sidecarData)));
       if (!same) {
         return `${target} holds a different version or label with the same name.`;
       }
@@ -742,7 +743,7 @@ export class ArchiveMover {
       await flushed(target, () => syncPlainPair(this.deps, target, sidecarData === undefined ? undefined : label));
       return undefined;
     }
-    const ownLabel = sidecarData !== undefined && labelThere === 'file' && (await this.fileHolds(label, sidecarData));
+    const ownLabel = sidecarData !== undefined && labelThere === 'file' && (await fileHolds(this.deps.fs, label, sidecarData));
     if (labelThere !== undefined && !ownLabel) {
       return `${label} is a label of another version.`;
     }
@@ -778,12 +779,6 @@ export class ArchiveMover {
       await takeBackLabelCopy(this.deps, label, sidecarData);
     }
     return 'taken';
-  }
-
-  /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
-  private async fileHolds(filePath: string, bytes: Uint8Array): Promise<boolean> {
-    const stat = await this.deps.fs.stat(filePath);
-    return stat?.type === 'file' && stat.size === bytes.byteLength && sameBytes(await this.deps.fs.readFile(filePath), bytes);
   }
 
   /**

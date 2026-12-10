@@ -16,6 +16,7 @@ import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex'
 import { contentIdentityOf } from './contentIdentity';
 import { syncArchiveUpToRoot } from './durable';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
+import { readMeasured } from './fileBytes';
 import type { HistoryFileSystem } from './fileSystem';
 import { orphanSidecarNames } from './names';
 import { buildVersion } from './versionFolder';
@@ -619,7 +620,10 @@ export class ArchiveStore {
   private async hasTwin(version: Version, archived: readonly ArchivedVersion[]): Promise<boolean> {
     const { fs } = this.deps;
     const stat = await fs.stat(version.versionPath);
-    const candidates = archived.filter((found) => found.entry.size === stat?.size && sameMeta(found.version, version));
+    if (stat === undefined) {
+      return false;
+    }
+    const candidates = archived.filter((found) => found.entry.size === stat.size && sameMeta(found.version, version));
     if (candidates.length === 0) {
       return false;
     }
@@ -627,10 +631,14 @@ export class ArchiveStore {
     if (sidecar !== undefined && (sidecar.type !== 'file' || sidecar.size > MAX_SIDECAR_BYTES)) {
       return false;
     }
-    let bytes: Uint8Array;
+    let bytes: Uint8Array | undefined;
     try {
-      bytes = await fs.readFile(version.versionPath);
+      // A file that changed size since the stat is no copy of a candidate.
+      bytes = await readMeasured(fs, version.versionPath, stat.size);
     } catch {
+      return false;
+    }
+    if (bytes === undefined) {
       return false;
     }
     for (const found of candidates) {
@@ -655,11 +663,16 @@ export class ArchiveStore {
       return undefined;
     }
     const twin = versionPathOfEntry(storageRoot, entryName, path);
-    if ((await fs.stat(twin))?.type !== 'file') {
+    const stat = await fs.stat(twin);
+    if (stat?.type !== 'file') {
       return undefined;
     }
     try {
-      const data = await fs.readFile(twin);
+      // A file that changed size since the stat is not the copy that was looked at.
+      const data = await readMeasured(fs, twin, stat.size);
+      if (data === undefined) {
+        return undefined;
+      }
       const archivedMeta = (await this.hasBytes(archivePath, entryName, data)) ? await this.archivedMetaOf(archivePath, entryName) : undefined;
       const label = archivedMeta === undefined ? undefined : await this.plainLabelOf(twin);
       if (archivedMeta === undefined || label === undefined || !sameMeta(archivedMeta, label.meta)) {

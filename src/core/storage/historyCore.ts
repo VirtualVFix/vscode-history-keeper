@@ -36,8 +36,8 @@ import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer,
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
-import { matchesIdentity } from './contentIdentity';
 import { eligibilityOfVerdict } from './eligibility';
+import { fileHolds, fileMatchesIdentity } from './fileBytes';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
@@ -81,7 +81,7 @@ import {
   type ParsedVersionName,
 } from './names';
 import { readProjectFile, writeProjectFile } from './projectFile';
-import { exceedsSizeLimit, newestFirst, sameBytes, selectPurge } from './rules';
+import { exceedsSizeLimit, newestFirst, selectPurge } from './rules';
 import { deleteIfFile } from './safeDelete';
 import { needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
@@ -2209,8 +2209,7 @@ export class HistoryCore {
     if (archived !== undefined) {
       return this.archiveStore !== undefined && this.archiveStore.sameBytes(archived, content);
     }
-    const stat = await this.fs.stat(version.versionPath);
-    return stat !== undefined && stat.size === content.byteLength && sameBytes(await this.fs.readFile(version.versionPath), content);
+    return fileHolds(this.fs, version.versionPath, content);
   }
 
   // Listing and deleting. These never queue, so queued methods can call them.
@@ -2536,14 +2535,10 @@ export class HistoryCore {
     return { staged, publicPath };
   }
 
-  /** Whether the file at `filePath` has the size and CRC-32 of `identity`. Sizes first, so a file of another size is not read. */
+  /** Whether the file at `filePath` has the size and CRC-32 of `identity`; false when it can't be read. */
   private async hasIdentity(filePath: string, identity: ContentIdentity): Promise<boolean> {
     try {
-      const stat = await this.fs.stat(filePath);
-      if (stat?.type !== 'file' || stat.size !== identity.size) {
-        return false;
-      }
-      return matchesIdentity(await this.fs.readFile(filePath), identity);
+      return await fileMatchesIdentity(this.fs, filePath, identity);
     } catch {
       return false;
     }

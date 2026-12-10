@@ -2,10 +2,10 @@
 import { randomBytes } from 'node:crypto';
 import { META_SUFFIX } from '../../model';
 import { confirmPlainCopy } from './durable';
+import { fileHolds, sameFileBytes } from './fileBytes';
 import type { ListedEntryType } from './fileSystem';
 import { isInside } from './layout';
 import { parseVersionFileName, tempFileName } from './names';
-import { sameBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
 import type { FolderDeps } from './versionFolder';
 
@@ -179,7 +179,7 @@ export async function takeBackLabelCopy(deps: FolderDeps, label: string, written
   const { fs, path } = deps;
   // A label that is not our copy is someone's: leave it be rather than claim it. A look that fails goes on to the claim,
   // which decides.
-  if (!(await holdsBytes(deps, label, written).catch(() => true))) {
+  if (!(await fileHolds(deps.fs, label, written).catch(() => true))) {
     return;
   }
   const claimed = path.join(path.dirname(label), tempFileName(path.basename(label), randomBytes(4).toString('hex')));
@@ -193,19 +193,13 @@ export async function takeBackLabelCopy(deps: FolderDeps, label: string, written
     }
     return;
   }
-  const isOurCopy = await holdsBytes(deps, claimed, written).catch(() => false);
+  const isOurCopy = await fileHolds(deps.fs, claimed, written).catch(() => false);
   if (isOurCopy) {
     // A failed delete leaves a temp file that listings ignore; it is never retried by path.
     await fs.deleteFile(claimed).catch(() => undefined);
     return;
   }
   deps.log.warn(`Kept the entry that was at ${label} as ${claimed}: it is not, or could not be read as, the move's own label copy.`);
-}
-
-/** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
-async function holdsBytes(deps: FolderDeps, filePath: string, bytes: Uint8Array): Promise<boolean> {
-  const stat = await deps.fs.stat(filePath);
-  return stat?.type === 'file' && stat.size === bytes.byteLength && sameBytes(await deps.fs.readFile(filePath), bytes);
 }
 
 /**
@@ -316,7 +310,7 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
   } catch (error) {
     // Best effort: the move's error is the one to report. A version at `to` with the source's bytes is this move's own
     // copy (only the delete of the source failed), and keeps the label it came with.
-    if (!(await sameFileBytes(deps, from, to).catch(() => false))) {
+    if (!(await sameFileBytes(deps.fs, from, to).catch(() => false))) {
       await takeBackLabelCopy(deps, to + META_SUFFIX, label);
     }
     throw error;
@@ -346,19 +340,10 @@ function leave(deps: FolderDeps, ctx: MergeContext, from: string, why: string): 
 /** Whether the version at `from` and the one at `to` have the same bytes, and the same sidecar bytes or none. */
 async function sameVersionPair(deps: FolderDeps, from: string, to: string, hints: PairHints): Promise<boolean> {
   const toHasSidecar = hints.existingSidecar === 'file';
-  if (hints.hasSidecar !== toHasSidecar || !(await sameFileBytes(deps, from, to))) {
+  if (hints.hasSidecar !== toHasSidecar || !(await sameFileBytes(deps.fs, from, to))) {
     return false;
   }
-  return !hints.hasSidecar || sameFileBytes(deps, from + META_SUFFIX, to + META_SUFFIX);
-}
-
-/** Whether the files at `a` and `b` have the same bytes. Sizes first, so files of different sizes are not read. */
-async function sameFileBytes(deps: FolderDeps, a: string, b: string): Promise<boolean> {
-  const [statA, statB] = await Promise.all([deps.fs.stat(a), deps.fs.stat(b)]);
-  if (statA === undefined || statB === undefined || statA.size !== statB.size) {
-    return false;
-  }
-  return sameBytes(await deps.fs.readFile(a), await deps.fs.readFile(b));
+  return !hints.hasSidecar || sameFileBytes(deps.fs, from + META_SUFFIX, to + META_SUFFIX);
 }
 
 /**
@@ -529,7 +514,7 @@ async function moveOntoFile(deps: FolderDeps, from: string, to: string, ctx: Mer
   if (from.toLowerCase() === to.toLowerCase()) {
     return;
   }
-  if (await sameFileBytes(deps, from, to)) {
+  if (await sameFileBytes(deps.fs, from, to)) {
     // Found, not written by this move: synced before the source goes (HK-31).
     const unconfirmed = await confirmPlainCopy(deps, to, undefined, rootOf(deps, ctx, to));
     if (unconfirmed !== undefined) {

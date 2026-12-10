@@ -464,13 +464,13 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
         h.fs.onNext('rename', isClaim(label), () => {
           h.fs.writeOutside(label, SAME_SIZE);
           swap.ran = true;
-          h.fs.failNext('readFile', (call) => isTempNextTo(label, call.path));
+          h.fs.failNext('readFileUpTo', (call) => isTempNextTo(label, call.path));
         });
       });
       await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
       assert.equal(swap.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
       assert.ok(
-        h.fs.callsOf('readFile').some((call) => isTempNextTo(label, call.path)),
+        h.fs.callsOf('readFile', 'readFileUpTo').some((call) => isTempNextTo(label, call.path)),
         'setup: the rollback never read the claimed file, so its failure was not tested',
       );
       assertNothingAtLabel(h, label);
