@@ -9,7 +9,7 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
-## Unreleased
+## 0.2.1
 - Fixed Restore writing another version than the one you picked. Restore now checks the bytes it is about to write against the version you were asked about, and follows it when a sweep or a move put it elsewhere. When it is gone or was replaced by another version of the same name, nothing is restored, no safety version is kept, and a warning says so.
 - Fixed Unpack Archives writing over a file that appears at the name while it unpacks. Each plain file is created only where nothing is, and a write that fails removes the file it made, only while the name still leads to that file: a file another program put there stays, even an empty one. The count it reports now counts the same version in two projects twice.
 - Fixed versions being lost when power fails during a conversion. Before Unpack Archives, the start-up move into zips or a storage move removes a zip or a plain copy, what replaces it is flushed to disk first: the versions, their folders, and a storage folder the move creates with the folders above it. When that fails, the zip or the plain copy stays where it is.
