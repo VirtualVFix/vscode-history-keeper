@@ -1130,7 +1130,10 @@ for (const shell of shells()) {
       function checkpointAt(box: Box, file: string, tool?: ZipToolName, before: readonly Part[] = []): { result: RunResult; vname: string } {
         fakeDate(box, STAMPS);
         fakeSleep(box);
-        const result = run(box, [...zipParts({ root: box.root, file }, tool), ...before, guidePart('checkpoint'), show('vname')], { shell, fakeBin: true });
+        const result = run(box, [...zipParts({ root: box.root, file }, tool), ...before, guidePart('checkpoint'), show('vname'), guidePart('checkpoint-keep')], {
+          shell,
+          fakeBin: true,
+        });
         return { result, vname: vars(result)['vname'] ?? '' };
       }
 
@@ -1337,7 +1340,7 @@ for (const shell of shells()) {
           assert.match(script, line, `expected a line matching ${String(line)} in the example block`);
           script = script.replace(line, replacement);
         }
-        const result = run(box, [rawPart('example', script), show('vname')], { shell, fakeBin: true });
+        const result = run(box, [rawPart('example', script), show('vname'), guidePart('checkpoint-keep')], { shell, fakeBin: true });
         await assertMovedOn(core, file, taken, vars(result)['vname'] ?? '', codeLocation(box, file));
         assert.deepEqual(tempFilesUnder(box.dir), []);
       });
@@ -2134,8 +2137,9 @@ for (const shell of shells()) {
 
       /** The checkpoint block, or the example block pointed at the box's project, as one part. */
       const WRITERS: readonly (readonly [string, string, (box: Box, file: string) => Part[]])[] = [
-        ['checkpoint', 'my app', (box, file) => [...zipParts({ root: box.root, file }), guidePart('checkpoint')]],
-        ['example', 'alpha', (box) => [rawPart('checkpoint', block('example').split(EXAMPLE_ROOT).join(box.root))]],
+        // Each ends with checkpoint-keep, as for an agent that keeps the checkpoint: its staged files go.
+        ['checkpoint', 'my app', (box, file) => [...zipParts({ root: box.root, file }), guidePart('checkpoint'), guidePart('checkpoint-keep')]],
+        ['example', 'alpha', (box) => [rawPart('checkpoint', block('example').split(EXAMPLE_ROOT).join(box.root)), guidePart('checkpoint-keep')]],
       ];
 
       for (const [writer, rootName, parts] of WRITERS) {

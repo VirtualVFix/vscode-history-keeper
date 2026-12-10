@@ -779,6 +779,8 @@ for (const shell of shells()) {
             options.checkpoint === undefined ? guidePart('checkpoint') : rawPart('checkpoint', options.checkpoint),
             show('vname', 'vdir', 'stmp', 'vtmp', 'ts'),
             rawPart('pid', "printf '%s' \"$$\""),
+            // An agent that keeps the checkpoint: the staged files go, the pair stays.
+            guidePart('checkpoint-keep'),
           ],
           { shell, fakeBin: options.fakeBin ?? false },
         );
@@ -1049,7 +1051,7 @@ for (const shell of shells()) {
         const file = path.join(box.root, 'src', 'parse.ts');
         writeFile(file, 'export function parse() {}\n');
         const from = formatTimestamp(Date.now());
-        const result = run(box, [rawPart('example', script), show('vdir', 'name', 'ext', 'vname')], { shell });
+        const result = run(box, [rawPart('example', script), show('vdir', 'name', 'ext', 'vname'), guidePart('checkpoint-keep')], { shell });
         const to = formatTimestamp(Date.now());
         const values = vars(result);
         const loc = codeLocation(box, file);
@@ -1106,7 +1108,7 @@ for (const shell of shells()) {
         const userSidecar = serializeSidecar({ kind: 'disk' });
         const fake = fakeLink(box, { on: 'version', content: 'user save\n', sidecar: userSidecar });
         const script = block('example').split(EXAMPLE_ROOT).join(box.root);
-        const result = run(box, [rawPart('example', script), show('vname')], { shell, fakeBin: true });
+        const result = run(box, [rawPart('example', script), show('vname'), guidePart('checkpoint-keep')], { shell, fakeBin: true });
         const taken = racedFor(fake);
         assert.equal(fs.readFileSync(taken, 'utf8'), 'user save\n', "the user's version changed");
         assert.equal(fs.readFileSync(taken + META_SUFFIX, 'utf8'), userSidecar, "the user's sidecar changed");
@@ -1384,6 +1386,7 @@ for (const shell of shells()) {
 
     describe('cleanup', () => {
       covers('cleanup');
+      covers('checkpoint-keep');
 
       /** The user's history of `file` and an earlier agent checkpoint of another file, all made by the code. */
       async function mixedHistory(box: Box, file: string): Promise<{ userCheckpoint: string; escapedNote: string; otherAgent: string }> {
@@ -1495,6 +1498,114 @@ for (const shell of shells()) {
         const { written } = checkpointThenCleanup(box, file, `printf '%s' ${shQuote(theirs)} > "$vdir/$vname.meta.json"`);
         assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), theirs, "the other agent's sidecar is gone or changed");
         assert.ok(fs.existsSync(written), 'the version is gone');
+      });
+
+      // A shell function stands in for a command of the block and swaps a file in under the pair's name right after the
+      // command ran, once: the interval between cleanup's checks and its removal, or between the link and the checksum.
+      // `mv -f` gives the name a new file, as an independent writer would.
+      function swapAfter(command: string, target: string, content: string): string {
+        return [
+          `${command}() {`,
+          `  command ${command} "$@"; hk_status=$?`,
+          `  if [ ! -e "$root/.hk-swapped" ]; then`,
+          `    : > "$root/.hk-swapped"`,
+          `    printf '%s' ${shQuote(content)} > "${target}.swap" && mv -f -- "${target}.swap" "${target}"`,
+          '  fi',
+          '  return $hk_status',
+          '}',
+        ].join('\n');
+      }
+
+      it('HK-45: keeps, with its exact bytes, a version that took the name after cleanup checked its checksum', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const { result, written } = checkpointThenCleanup(box, file, swapAfter('cksum', '$vdir/$vname', 'replaced after the check\n'));
+        assert.equal(fs.readFileSync(written, 'utf8'), 'replaced after the check\n', 'the replacement is gone or changed');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'the sidecar of a disputed pair is gone');
+        assert.match(output(result, 'cleanup').stdout, new RegExp(posix.basename(written).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the block does not report the kept pair');
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+      });
+
+      it('HK-45: keeps, with its exact bytes, a sidecar that took the name after cleanup compared it', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const theirs = serializeSidecar({ kind: 'checkpoint', note: 'another agent', source: 'agent' });
+        const { written } = checkpointThenCleanup(box, file, swapAfter('cmp', '$vdir/$vname.meta.json', theirs));
+        assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), theirs, "the other sidecar is gone or changed");
+        assert.ok(fs.existsSync(written), 'the version of a disputed pair is gone');
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+      });
+
+      it('HK-45: keeps a version that replaced the linked one before the checkpoint recorded its checksum, since the checksum comes from the staged bytes', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const swapVersion = [
+          'link() {',
+          '  command link "$@"; hk_status=$?',
+          '  case $2 in',
+          `    *${META_SUFFIX}) ;;`,
+          '    *) if [ "$hk_status" -eq 0 ] && [ ! -e "$root/.hk-swapped" ]; then',
+          '         : > "$root/.hk-swapped"',
+          `         printf 'theirs\\n' > "$2.swap" && mv -f -- "$2.swap" "$2"`,
+          '       fi ;;',
+          '  esac',
+          '  return $hk_status',
+          '}',
+        ].join('\n');
+        const result = run(
+          box,
+          [
+            ...zipParts({ root: box.root, file }),
+            rawPart('swap', swapVersion),
+            guidePart('checkpoint'),
+            show('vname', 'vsum'),
+            rawPart('cksum', 'command cksum < "$file"'),
+            guidePart('cleanup'),
+          ],
+          { shell },
+        );
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(codeLocation(box, file).versionDir, vname);
+        assert.equal(fs.readFileSync(written, 'utf8'), 'theirs\n', 'the replacement is gone or changed');
+        assert.deepEqual(cksumFields(vars(result)['vsum'] ?? ''), cksumFields(cleanStdout(result, 'cksum')), 'vsum is not the checksum of the bytes the block staged');
+      });
+
+      it('HK-45: keeps a copy with the same bytes that took the name of its version, since it is not the file the block linked', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const { written } = checkpointThenCleanup(box, file, 'cp -- "$vdir/$vname" "$vdir/$vname.copy" && mv -f -- "$vdir/$vname.copy" "$vdir/$vname"');
+        assert.equal(fs.readFileSync(written, 'utf8'), 'current\n', 'the copy is gone or changed');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'the sidecar of a disputed pair is gone');
+      });
+
+      it('HK-45: checkpoint-keep removes the two staged temp files and leaves the pair', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('checkpoint'), show('vname'), guidePart('checkpoint-keep')], { shell });
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(codeLocation(box, file).versionDir, vname);
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+        assert.deepEqual(fs.readFileSync(written), fs.readFileSync(file), 'the version is gone or changed');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'the sidecar is gone');
+      });
+
+      it('HK-45: the checkpoint keeps its two staged temp files as the same files as the pair, until cleanup', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const result = run(box, [...zipParts({ root: box.root, file }), guidePart('checkpoint'), show('vname', 'stmp', 'vtmp')], { shell });
+        const { vname = '', stmp = '', vtmp = '' } = vars(result);
+        assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(codeLocation(box, file).versionDir, vname);
+        assert.equal(fs.statSync(vtmp).ino, fs.statSync(written).ino, 'the staged version is not the linked version');
+        assert.equal(fs.statSync(stmp).ino, fs.statSync(written + META_SUFFIX).ino, 'the staged sidecar is not the linked sidecar');
       });
 
       for (const which of ['userCheckpoint', 'escapedNote'] as const) {
