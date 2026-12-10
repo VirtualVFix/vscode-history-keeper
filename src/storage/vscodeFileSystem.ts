@@ -6,6 +6,7 @@ import { FileSystemError, FileType, Uri, workspace, type FileStat } from 'vscode
 import type { EntryStat, HistoryFileSystem } from '../core/storage/fileSystem';
 import { listedEntryType, statEntryType } from '../core/storage/fileTypes';
 import { resolveRealPath } from '../core/storage/realPath';
+import { readUpTo } from './localFiles';
 
 /** Error codes that mean "there is nothing at this path". */
 const MISSING_CODES = new Set(['FileNotFound', 'FileNotADirectory', 'ENOENT', 'ENOTDIR']);
@@ -73,6 +74,10 @@ export function createVscodeFileSystem(): HistoryFileSystem {
     },
     readFile(path) {
       return Promise.resolve(fs.readFile(Uri.file(path)));
+    },
+    // `workspace.fs` reads a file whole; a bounded read needs a handle.
+    readFileUpTo(path, limit) {
+      return readUpTo(path, limit);
     },
     async writeFile(path, data) {
       await fs.createDirectory(parentOf(path));

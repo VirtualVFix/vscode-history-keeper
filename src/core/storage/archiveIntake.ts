@@ -627,14 +627,15 @@ export class ArchiveIntake {
 
   /**
    * The bytes of a measured pair, or undefined when a file is gone or can't be read, when a file is not the size it was
-   * measured at (it was grouped by that size, so reading it whole could pass the batch budget), or (a sweep pair) is no
-   * longer the agent pair that was selected: the pair is left for the next pass.
+   * measured at, or (a sweep pair) is no longer the agent pair that was selected: the pair is left for the next pass. The
+   * pair was grouped by its measured sizes, so each file is read up to that size and one byte more, never whole: one that
+   * grew since can't take more of the batch budget than that byte (HK-37).
    */
   private async load({ pair, version, sidecar: sidecarStat }: MeasuredPair): Promise<LoadedPair | undefined> {
     const { fs } = this.deps;
     try {
-      const data = await fs.readFile(pair.versionPath);
-      const sidecar = pair.sidecarPath === undefined ? undefined : await fs.readFile(pair.sidecarPath);
+      const data = await fs.readFileUpTo(pair.versionPath, version.size + 1);
+      const sidecar = pair.sidecarPath === undefined ? undefined : await fs.readFileUpTo(pair.sidecarPath, (sidecarStat?.size ?? 0) + 1);
       if (data.byteLength !== version.size || (sidecar !== undefined && sidecar.byteLength !== sidecarStat?.size)) {
         this.deps.log.debug(`Skipped ${pair.versionPath}: its size changed since it was measured.`);
         return undefined;

@@ -639,6 +639,10 @@ class WindowsDisk implements HistoryFileSystem {
     return this.disk.readFile(onDisk(filePath));
   }
 
+  readFileUpTo(filePath: string, limit: number): Promise<Uint8Array> {
+    return this.disk.readFileUpTo(onDisk(filePath), limit);
+  }
+
   writeFile(filePath: string, data: Uint8Array): Promise<void> {
     return this.disk.writeFile(onDisk(filePath), data);
   }

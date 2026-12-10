@@ -60,6 +60,11 @@ export class BoundaryFileSystem implements HistoryFileSystem {
     return this.deps.fs.readFile(path);
   }
 
+  async readFileUpTo(path: string, limit: number): Promise<Uint8Array> {
+    await this.assertInside(path, true, 'read');
+    return this.deps.fs.readFileUpTo(path, limit);
+  }
+
   async writeFile(path: string, data: Uint8Array): Promise<void> {
     await this.assertInside(path, true, 'write');
     return this.deps.fs.writeFile(path, data);
