@@ -778,7 +778,7 @@ export class ArchiveStore {
         this.keptPlain(request.sourcePath, archivePath, error.kind);
         return PLAIN_RESULT;
       }
-      await this.dropFromOtherParts(ofMonth, archivePath, request.entryName);
+      await this.dropFromOtherParts(ofMonth, archivePath, request.entryName, request.refuseProtected === true);
       return { outcome: 'archived', archivePath };
     }
     this.keptPlain(request.sourcePath, archivePathOf(storageRoot, month, part, this.deps.path), 'full');
@@ -809,7 +809,7 @@ export class ArchiveStore {
   /**
    * Throws `ProtectedVersionFound` when this archive, held by `writer`, or another part of the month holds a version at the
    * save's entry name whose sidecar says it is not plain. The other parts are read without a lock: a checkpoint that is
-   * committed there from now on is the next save's to see, as it would be for a save made at once.
+   * committed there from now on is not refused, and `dropFromOtherParts` leaves it where it is.
    */
   private async refuseProtectedSecond(writer: ArchiveWriter, request: ArchiveSaveRequest, archivePath: string, ofMonth: readonly ArchiveRef[]): Promise<void> {
     const { entryName } = request;
@@ -853,6 +853,12 @@ export class ArchiveStore {
 
   /** The label a sidecar entry gives: `save` for one that is too large, can't be read or doesn't parse, as in a listing. */
   private async metaOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta> {
+    const label = await this.labelOfSidecarEntry(sidecar, read);
+    return label === 'unreadable' ? { kind: 'save' } : label;
+  }
+
+  /** `metaOfSidecarEntry`, but `unreadable` for an entry the archive layer couldn't read, for a caller to whom that is no answer. */
+  private async labelOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta | 'unreadable'> {
     if (sidecarEntryTooLarge(sidecar)) {
       return { kind: 'save' };
     }
@@ -861,7 +867,7 @@ export class ArchiveStore {
       return parsed.ok ? parsed.meta : { kind: 'save' };
     } catch (error) {
       if (error instanceof ArchiveError) {
-        return { kind: 'save' };
+        return 'unreadable';
       }
       throw error;
     }
@@ -888,15 +894,24 @@ export class ArchiveStore {
     }
   }
 
-  /** A same-second version in an older part of the month is replaced by the new one in the latest part: it goes from there. */
-  private async dropFromOtherParts(ofMonth: readonly ArchiveRef[], written: string, entryName: string): Promise<void> {
+  /**
+   * A same-second version in an older part of the month is replaced by the new one in the latest part: it goes from there.
+   * For a held save (`keepProtected`) the look at the older parts before the write took none of their locks, so each part
+   * is checked again under its own lock: a version that isn't plain there, or whose label can't be read, stays.
+   */
+  private async dropFromOtherParts(ofMonth: readonly ArchiveRef[], written: string, entryName: string, keepProtected: boolean): Promise<void> {
     for (const { archivePath } of ofMonth) {
       if (archivePath === written) {
         continue;
       }
       try {
         const directory = await this.directoryOf(archivePath);
-        if (directory?.entries.some((entry) => entry.name === entryName) === true) {
+        if (directory?.entries.some((entry) => entry.name === entryName) !== true) {
+          continue;
+        }
+        if (keepProtected) {
+          await this.dropUnlessProtected(archivePath, entryName);
+        } else {
           await this.removeEntries(archivePath, [entryName], 'drop');
         }
       } catch (error) {
@@ -904,6 +919,24 @@ export class ArchiveStore {
         this.deps.log.debug(`Couldn't remove the replaced version from ${archivePath}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+  }
+
+  /**
+   * Drops `entryName` from `archivePath` in `drop` mode, unless the archive, as its lock holder sees it, labels that
+   * version as not plain or can't read its label. Such a version stays next to the held save's, as a row of its own.
+   */
+  private async dropUnlessProtected(archivePath: string, entryName: string): Promise<void> {
+    const done = await this.archives.update(archivePath, async (writer): Promise<RemoveDone> => {
+      const entries = writer.directory.entries;
+      const sidecar = entries.find((entry) => entry.name === entryName + META_SUFFIX);
+      const label = sidecar === undefined ? undefined : await this.labelOfSidecarEntry(sidecar, (name) => writer.readEntry(name));
+      if (label === 'unreadable' || (label !== undefined && !isPlainRequest(label))) {
+        this.deps.log.debug(`Left ${entryName} in ${archivePath}: ${label === 'unreadable' ? "its label couldn't be read" : 'it is not a plain save'}.`);
+        return { entries, touched: [], compact: false, removedNames: [] };
+      }
+      return this.removeUnderLock(writer, [entryName], 'drop');
+    });
+    this.advanceBaseline(archivePath, done.entries, done.touched);
   }
 
   /** Makes the storage root, which the archive port doesn't. */
