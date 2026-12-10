@@ -6,6 +6,7 @@ import type { SaveOutcome } from '../../../src/contracts';
 import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import type { ProjectInfo } from '../../../src/model';
 import { FakeFileSystem, type FsCall, type FsOperation } from './fakeFileSystem';
+import { assertReadStopsAt, growBeforeRead, GROWN, type Growth } from './growingFiles';
 import { NOW_STAMP, harness, savedVersion, sidecarText, utf8 } from './helpers';
 
 const HIST = '/w/alpha/.history';
@@ -463,13 +464,13 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
         h.fs.onNext('rename', isClaim(label), () => {
           h.fs.writeOutside(label, SAME_SIZE);
           swap.ran = true;
-          h.fs.failNext('readFile', (call) => isTempNextTo(label, call.path));
+          h.fs.failNext('readFileUpTo', (call) => isTempNextTo(label, call.path));
         });
       });
       await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
       assert.equal(swap.ran, true, 'the rollback never claimed its label copy with a rename to a temp name in its folder');
       assert.ok(
-        h.fs.callsOf('readFile').some((call) => isTempNextTo(label, call.path)),
+        h.fs.callsOf('readFile', 'readFileUpTo').some((call) => isTempNextTo(label, call.path)),
         'setup: the rollback never read the claimed file, so its failure was not tested',
       );
       assertNothingAtLabel(h, label);
@@ -477,6 +478,23 @@ describe('HistoryCore.moveHistory: an independent version and label that arrive 
       assert.equal(parkWarnings(h, parkedPath, label).length, 1, JSON.stringify(h.log.warnings));
       assertSourcePairWhole(h);
       assert.equal(h.fs.text(FILE_TO), 'their payload');
+    });
+
+    it('HK-37: reads the claimed label only up to the size of its own copy and one byte more, and parks it when it grew after the stat', async () => {
+      const h = fileRename();
+      const label = `${FILE_TO}.meta.json`;
+      let growth: Growth | undefined;
+      versionArrivesBeforeMove(h, FILE_FROM, FILE_TO, () => {
+        growth = growBeforeRead(h.fs, (filePath) => isTempNextTo(label, filePath));
+      });
+      await h.core.moveHistory(SRC, '/w/alpha/src/app.ts').catch(() => undefined);
+      const claimed = growth?.grownPath();
+      assert.ok(claimed !== undefined, 'setup: the rollback never read the label it claimed');
+      assertReadStopsAt(h.fs, claimed, utf8(OURS).byteLength + 1);
+      assert.equal(h.fs.text(claimed), GROWN, 'the claimed label that grew was deleted or cut');
+      assert.equal(parkWarnings(h, claimed, label).length, 1, JSON.stringify(h.log.warnings));
+      assertNothingAtLabel(h, label);
+      assertSourcePairWhole(h);
     });
 
     it('HK-06 leaves its own label copy under the claimed temp name when deleting it fails, and nothing at the label name', async () => {

@@ -12,6 +12,7 @@ import { TEMP_SUFFIX } from '../../../src/core/storage/names';
 import { track, until } from '../archive/lockTestKit';
 import { FakeFileSystem, RecordingLog, type FsCall } from './fakeFileSystem';
 import { settle } from './fakeTimers';
+import { assertReadStopsAt, growBeforeRead, GROWN as GROWN_TEXT } from './growingFiles';
 import {
   ALPHA,
   ArchiveKit,
@@ -2673,5 +2674,38 @@ describe('HK-37: a pair that changed size between the measure and the read', () 
     assert.equal(hook.ran(), true, 'setup: the version was never read');
     assert.equal(h.fs.text(MAIN_NOV.plain), 'main');
     assert.deepEqual(await novemberNames(h), []);
+  });
+});
+
+describe('HK-37: a file the intake compares after a stat, grown before the read', () => {
+  it('HK-37: reads a claimed version under its staged name only up to the archived size and one byte more, keeps it when it grew, and still moves its unchanged neighbor', async () => {
+    const h = archived();
+    seed(h, [MAIN_DEC, UTIL_DEC]);
+    const growth = growBeforeRead(h.fs, (filePath) => isStagedNameOf(MAIN_DEC.plain, filePath));
+    await h.core.migrate();
+    const staged = growth.grownPath();
+    assert.ok(staged !== undefined, 'setup: the claimed version was never read under its staged name');
+    assertReadStopsAt(h.fs, staged, utf8(MAIN_DEC.text).byteLength + 1);
+    assert.equal(h.fs.isFile(staged), true, 'the staged file that grew was deleted');
+    assert.equal(h.fs.bytes(staged)?.byteLength, utf8(GROWN_TEXT).byteLength, 'the staged file that grew lost bytes');
+    assert.equal(await h.archive.text(ARCHIVE, MAIN_DEC.entry), MAIN_DEC.text);
+    assert.equal(await h.archive.text(ARCHIVE, UTIL_DEC.entry), UTIL_DEC.text);
+    assertPlainGone(h, [UTIL_DEC]);
+    assert.deepEqual(stagedFilesOf(h, UTIL_DEC.plain), [], 'the unchanged neighbor left a staged file');
+  });
+
+  it('HK-37: reads a staged leftover only up to its measured size and one byte more, and keeps it when it grew', async () => {
+    const h = archived();
+    h.archive.plant(ARCHIVE, [
+      { name: MAIN_DEC.entry, data: MAIN_DEC.text },
+      { name: MAIN_DEC.entry + META, data: LABEL },
+    ]);
+    const staged = `${MAIN_DEC.plain}.0a1b2c3d${TEMP_SUFFIX}`;
+    h.fs.writeOutside(staged, MAIN_DEC.text, NOW - 90 * DAY);
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === staged);
+    await h.core.migrate();
+    assert.equal(growth.grownPath(), staged, 'setup: the leftover was never read');
+    assertReadStopsAt(h.fs, staged, utf8(MAIN_DEC.text).byteLength + 1);
+    assert.equal(h.fs.bytes(staged)?.byteLength, utf8(GROWN_TEXT).byteLength, 'the leftover that grew was deleted or cut');
   });
 });

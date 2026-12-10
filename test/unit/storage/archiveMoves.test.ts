@@ -9,6 +9,7 @@ import type { ProjectInfo } from '../../../src/model';
 import { zipBytes, type ZipItem } from '../archive/lockTestKit';
 import { ARCHIVE_WRITE_OPS, portError, type ArchiveCall } from './fakeArchiveFiles';
 import type { FsCall } from './fakeFileSystem';
+import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
 import {
   ALPHA,
   ALPHA_HASH,
@@ -793,6 +794,18 @@ describe('HistoryCore archives: a rename into a root that takes no archives', ()
       assert.equal(h.fs.text(`${BETA_ROOT}/src/main_${T_NOV}.ts`), 'november');
       assert.equal(h.fs.isFile(NOVEMBER), false);
     });
+  });
+
+  it('HK-37: reads a plain file at the destination name only up to the archived size and one byte more, and keeps it and the entry when it grew after the stat', async () => {
+    const h = seeded(OFF);
+    const target = `${BETA_ROOT}/src/main_${T_NOV}.ts`;
+    h.fs.writeOutside(target, 'november');
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === target);
+    await h.core.moveHistory(SRC, BETA_SRC);
+    assert.equal(growth.grownPath(), target, 'setup: the file at the destination name was never read');
+    assertReadStopsAt(h.fs, target, 'november'.length + 1);
+    assert.equal(h.fs.text(target), GROWN);
+    assert.equal(await h.archive.text(NOVEMBER, entry('main', T_NOV)), 'november');
   });
 });
 

@@ -4,7 +4,9 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { folderRootName, rootHash } from '../../../src/core/storage/layout';
 import type { ProjectInfo } from '../../../src/model';
+import { MAX_SIDECAR_BYTES } from '../../../src/core/storage/sidecar';
 import { FakeFileSystem } from './fakeFileSystem';
+import { assertReadStopsAt, growBeforeRead } from './growingFiles';
 import { ALPHA, ALPHA_HASH, BETA, BETA_HASH, DATA, NOW_STAMP, harness, pathsOf, plain, sidecarText, utf8 } from './helpers';
 
 const T1 = '20261201090000';
@@ -136,6 +138,32 @@ describe('HistoryCore.saveVersion: a write that fails', () => {
     h.fs.failNext('rename', (call) => call.to === V_NOW);
     await assert.rejects(h.core.saveVersion(SRC, { kind: 'save', content: utf8('plain'), force: true }));
     assert.equal(h.fs.text(`${V_NOW}.meta.json`), CHECKPOINT);
+  });
+
+  it('puts the old sidecar back when a checkpoint that replaces its version fails at the rename', async () => {
+    const h = harness();
+    h.fs.writeOutside(V_NOW, 'checkpoint');
+    h.fs.writeOutside(`${V_NOW}.meta.json`, CHECKPOINT);
+    h.fs.failNext('rename', (call) => call.to === V_NOW);
+    await assert.rejects(h.core.saveVersion(SRC, { kind: 'checkpoint', note: 'new note', content: utf8('new'), force: true }));
+    assert.equal(h.fs.text(V_NOW), 'checkpoint');
+    assert.equal(h.fs.text(`${V_NOW}.meta.json`), CHECKPOINT);
+  });
+
+  it('HK-38: reads the old sidecar only up to 64 KiB and one byte more, and leaves the default label when it grew past that and the rename fails', async () => {
+    const h = harness();
+    const sidecar = `${V_NOW}.meta.json`;
+    h.fs.writeOutside(V_NOW, 'checkpoint');
+    h.fs.writeOutside(sidecar, CHECKPOINT);
+    const grown = sidecarText({ kind: 'checkpoint', note: 'x'.repeat(MAX_SIDECAR_BYTES) });
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === sidecar, grown);
+    h.fs.failNext('rename', (call) => call.to === V_NOW);
+    await assert.rejects(h.core.saveVersion(SRC, { kind: 'checkpoint', note: 'new note', content: utf8('new'), force: true }));
+    assert.equal(growth.grownPath(), sidecar, 'setup: the old sidecar was never read');
+    assertReadStopsAt(h.fs, sidecar, MAX_SIDECAR_BYTES + 1);
+    assert.equal(h.fs.text(V_NOW), 'checkpoint');
+    assert.equal(h.fs.isFile(sidecar), false, 'a sidecar was put back that is too large to be read as a label');
+    assert.equal((await h.core.listVersions(SRC))[0]?.kind, 'save');
   });
 
   it('clears an orphan sidecar at the name of a plain save', async () => {

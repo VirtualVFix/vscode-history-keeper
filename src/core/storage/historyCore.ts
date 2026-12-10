@@ -36,8 +36,8 @@ import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer,
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
-import { matchesIdentity } from './contentIdentity';
 import { eligibilityOfVerdict } from './eligibility';
+import { fileHolds, fileMatchesIdentity } from './fileBytes';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
@@ -81,9 +81,9 @@ import {
   type ParsedVersionName,
 } from './names';
 import { readProjectFile, writeProjectFile } from './projectFile';
-import { exceedsSizeLimit, newestFirst, sameBytes, selectPurge } from './rules';
+import { exceedsSizeLimit, newestFirst, selectPurge, sizeLimitBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
-import { needsSidecar, serializeSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
 import { ArchiveUnpacker, emptyTally } from './unpack';
 import { foldFolder } from './volume';
@@ -2091,7 +2091,8 @@ export class HistoryCore {
 
   /**
    * The bytes to save: `request.content`, else the source file's. The size limit is checked against the stat before
-   * reading, so a file that is too large is never read.
+   * reading, so a file that is too large is never read, and one that grows past it after the stat is read no further than
+   * one byte past the limit.
    */
   private async contentToSave(sourcePath: string, request: SaveRequest, maxFileSizeMB: number): Promise<Uint8Array | 'missing' | 'tooLarge'> {
     const tooLarge = (size: number): boolean => exceedsSizeLimit(size, maxFileSizeMB);
@@ -2104,7 +2105,8 @@ export class HistoryCore {
       if (tooLarge(stat.size)) {
         return 'tooLarge';
       }
-      content = await this.fs.readFile(sourcePath);
+      const limit = sizeLimitBytes(maxFileSizeMB);
+      content = limit === undefined ? await this.fs.readFile(sourcePath) : await this.fs.readFileUpTo(sourcePath, limit + 1);
     }
     return tooLarge(content.byteLength) ? 'tooLarge' : content;
   }
@@ -2134,7 +2136,14 @@ export class HistoryCore {
       await deleteIfFile(this.folderDeps, sidecarPath);
       return;
     }
-    const previousSidecar = (await this.fs.stat(sidecarPath)) === undefined ? undefined : await this.fs.readFile(sidecarPath).catch(() => undefined);
+    // A sidecar over the limit is no label (it reads as `save`), so none is put back for it, and it is read no further.
+    const previousSidecar =
+      (await this.fs.stat(sidecarPath)) === undefined
+        ? undefined
+        : await this.fs
+            .readFileUpTo(sidecarPath, MAX_SIDECAR_BYTES + 1)
+            .then((bytes) => (bytes.byteLength > MAX_SIDECAR_BYTES ? undefined : bytes))
+            .catch(() => undefined);
     try {
       await this.fs.writeFile(sidecarPath, new TextEncoder().encode(serializeSidecar(meta)));
       await this.writeThenRename(dir, versionName, content);
@@ -2209,8 +2218,7 @@ export class HistoryCore {
     if (archived !== undefined) {
       return this.archiveStore !== undefined && this.archiveStore.sameBytes(archived, content);
     }
-    const stat = await this.fs.stat(version.versionPath);
-    return stat !== undefined && stat.size === content.byteLength && sameBytes(await this.fs.readFile(version.versionPath), content);
+    return fileHolds(this.fs, version.versionPath, content);
   }
 
   // Listing and deleting. These never queue, so queued methods can call them.
@@ -2536,14 +2544,10 @@ export class HistoryCore {
     return { staged, publicPath };
   }
 
-  /** Whether the file at `filePath` has the size and CRC-32 of `identity`. Sizes first, so a file of another size is not read. */
+  /** Whether the file at `filePath` has the size and CRC-32 of `identity`; false when it can't be read. */
   private async hasIdentity(filePath: string, identity: ContentIdentity): Promise<boolean> {
     try {
-      const stat = await this.fs.stat(filePath);
-      if (stat?.type !== 'file' || stat.size !== identity.size) {
-        return false;
-      }
-      return matchesIdentity(await this.fs.readFile(filePath), identity);
+      return await fileMatchesIdentity(this.fs, filePath, identity);
     } catch {
       return false;
     }

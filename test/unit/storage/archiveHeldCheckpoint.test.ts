@@ -329,3 +329,151 @@ describe('HistoryCore archives: a checkpoint committed into an older part after 
     assert.equal(await h.archive.text(PART_2, HELD_ENTRY), 'held text');
   });
 });
+
+describe('HistoryCore archives: a held save whose part holds a version of that second with a label it can not read (HK-33)', () => {
+  /** What the held write met: the entry another window committed, and whether reading its label failed. */
+  interface Unreadable {
+    readonly hook: CommitHook;
+    data: string;
+    sidecar: string;
+    /** The offset of the sidecar entry whose read was made to fail, once. */
+    offset: number | undefined;
+    /** The bytes of part 1 right after the other window's commit. */
+    archiveBytes: Uint8Array | undefined;
+  }
+
+  /**
+   * The first store with a plain save held for second 2, written into `heldPart`: December's only part, or part 2 when
+   * part 1 is older. Once the held write goes for the lock of `heldPart`, another window commits `HELD_ENTRY` with `label`
+   * into part 1, and the next read of that label entry fails, as a transient read error does. The call record starts then.
+   */
+  async function heldMeetingUnreadableLabel(label: string, heldPart: string = ARCHIVE): Promise<{ h: ArchiveHarness; met: Unreadable }> {
+    const h = harness({ archive: true, settings: { mergeWindow: W } });
+    if (heldPart === PART_2) {
+      h.archive.plant(ARCHIVE, [{ name: 'src/util_20261201090000.ts', data: 'util' }]);
+      h.archive.plant(PART_2, [{ name: 'src/main_20261203090000.ts', data: 'older main' }]);
+    }
+    savedVersion(await requestAt(h, NOW, 'a'));
+    assert.deepEqual(plain(await requestAt(h, NOW + 2 * SECOND + 400, 'held text')), { saved: false, reason: 'deferred' });
+    const met: Unreadable = {
+      data: '',
+      sidecar: '',
+      offset: undefined,
+      archiveBytes: undefined,
+      hook: commitBeforeLock(h, heldPart, async () => {
+        await h.archive.otherWindow().update(ARCHIVE, (w) =>
+          w.append(
+            [
+              { name: HELD_ENTRY, data: utf8('checkpoint text'), mtimeMs: NOW + 2 * SECOND },
+              { name: HELD_ENTRY + META, data: utf8(label), mtimeMs: NOW + 2 * SECOND },
+            ],
+            'replace',
+          ),
+        );
+        met.data = await h.archive.text(ARCHIVE, HELD_ENTRY);
+        met.sidecar = await h.archive.text(ARCHIVE, HELD_ENTRY + META);
+        const entry = (await h.archive.directory(ARCHIVE))?.entries.find((candidate) => candidate.name === HELD_ENTRY + META);
+        assert.ok(entry !== undefined, 'setup: part 1 should hold the sidecar entry');
+        met.offset = entry.offset;
+        met.archiveBytes = h.fs.bytes(ARCHIVE);
+        assert.ok(met.archiveBytes !== undefined, 'setup: part 1 should be a file on the disk');
+        h.archive.files.clearCalls();
+        h.archive.files.failWhere('read', (call) => call.path === ARCHIVE && call.position === entry.offset);
+      }),
+    };
+    return { h, met };
+  }
+
+  const CHECKPOINT_LABEL = JSON.stringify({ kind: 'checkpoint', note: 'before the refactor', source: 'agent' }, null, 2) + '\n';
+  const SAVE_LABEL = JSON.stringify({ kind: 'save' }, null, 2) + '\n';
+
+  /** The held write tried to read the label entry in part 1, and that read is the one that failed. */
+  function assertLabelReadFailed(h: ArchiveHarness, met: Unreadable): void {
+    assert.ok(met.hook.ran, 'setup: the other window never committed its version during the held write');
+    assert.ok(
+      h.archive.files.readsOf(ARCHIVE).some((call) => call.position === met.offset),
+      'setup: the held write never read the label entry, so its failure was not tested',
+    );
+  }
+
+  it('HK-33: keeps the exact bytes of the version in its own part when the label can not be read under the lock', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL);
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    assert.equal(met.data, 'checkpoint text');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'checkpoint text');
+  });
+
+  it('HK-33: keeps the exact label, with its kind, note and source, when it can not be read under the lock', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL);
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    assert.equal(met.sidecar, CHECKPOINT_LABEL);
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY + META), CHECKPOINT_LABEL);
+    const ofSecond = (await h.core.listVersions(SRC)).filter((version) => version.timestamp === stamp(2026, 12, 4, 12, 0, 2));
+    assert.deepEqual(
+      ofSecond.map((version) => [version.versionPath, version.kind, version.note, version.source]),
+      [[`${ARCHIVE}/${HELD_ENTRY}`, 'checkpoint', 'before the refactor', 'agent']],
+    );
+  });
+
+  it('HK-33: writes nothing into the archive and keeps no plain version when the label can not be read under the lock', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL);
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    // Taking the lock opens the archive for writing; nothing may be written through that handle.
+    assert.deepEqual(
+      h.archive.files.writesTo(ARCHIVE).filter((call) => call.op !== 'openWrite'),
+      [],
+      'the held write changed the archive',
+    );
+    assert.deepEqual(h.fs.bytes(ARCHIVE), met.archiveBytes, 'the archive file is not byte for byte what the other window left');
+    assert.deepEqual(h.fs.filePaths(DIR), []);
+  });
+
+  it('HK-33: keeps a label it can not read even when that label says save, since it could not know', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(SAVE_LABEL);
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'checkpoint text');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY + META), SAVE_LABEL);
+  });
+
+  it('HK-33: logs at debug level that the held version was skipped because the label could not be read', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL);
+    const before = h.log.debugs.length;
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    const lines = h.log.debugs.slice(before).filter((line) => line.includes(`${ARCHIVE}/${HELD_ENTRY}`) && line.includes("couldn't be read"));
+    assert.equal(lines.length, 1, JSON.stringify(h.log.debugs.slice(before)));
+  });
+
+  it('HK-33: writes nothing into part 2 and keeps part 1 as it was when the label in part 1 can not be read at the look before the write', async () => {
+    const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL, PART_2);
+    await endWindow(h);
+    assertLabelReadFailed(h, met);
+    assert.equal(await holds(h, PART_2, HELD_ENTRY), false, 'the held save was written although a label of its second could not be read');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'checkpoint text');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY + META), CHECKPOINT_LABEL);
+  });
+
+  it('HK-33: still replaces a version of that second whose label reads as a plain save (control)', async () => {
+    const h = harness({ archive: true, settings: { mergeWindow: W } });
+    savedVersion(await requestAt(h, NOW, 'a'));
+    assert.deepEqual(plain(await requestAt(h, NOW + 2 * SECOND + 400, 'held text')), { saved: false, reason: 'deferred' });
+    const hook = commitBeforeLock(h, ARCHIVE, async () => {
+      await h.archive.otherWindow().update(ARCHIVE, (w) =>
+        w.append(
+          [
+            { name: HELD_ENTRY, data: utf8('other window save'), mtimeMs: NOW + 2 * SECOND },
+            { name: HELD_ENTRY + META, data: utf8(SAVE_LABEL), mtimeMs: NOW + 2 * SECOND },
+          ],
+          'replace',
+        ),
+      );
+    });
+    await endWindow(h);
+    assert.ok(hook.ran, 'setup: the other window never committed its save during the held write');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'held text');
+  });
+});

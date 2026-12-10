@@ -4,7 +4,9 @@
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { folderRootName } from '../../../src/core/storage/layout';
+import { MAX_SIDECAR_BYTES } from '../../../src/core/storage/sidecar';
 import { FakeFileSystem } from './fakeFileSystem';
+import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
 import { ALPHA, ALPHA_HASH, DATA, harness, isStagedCopyOf, sidecarText, utf8, type Harness } from './helpers';
 
 const HIST = '/w/alpha/.history';
@@ -108,6 +110,78 @@ describe('HistoryCore.moveHistory: a clash with history of the new name in the s
     assert.equal(h.fs.text(APP_T1), 'same bytes');
     assert.equal(h.fs.text(`${APP_T1}.meta.json`), CHECKPOINT);
     assert.deepEqual(await h.core.listVersions(MAIN), []);
+  });
+
+  for (const [what, grows] of [
+    ['version', APP_T1],
+    ['label', `${APP_T1}.meta.json`],
+  ] as const) {
+    it(`HK-37: reads the ${what} at the new name only up to the size of the source's and one byte more, and keeps both pairs when it grew after the stat`, async () => {
+      const h = harness();
+      seedClash(h, { text: 'same bytes', sidecar: CHECKPOINT }, { text: 'same bytes', sidecar: CHECKPOINT });
+      const measured = what === 'version' ? utf8('same bytes').byteLength : utf8(CHECKPOINT).byteLength;
+      const growth = growBeforeRead(h.fs, (filePath) => filePath === grows);
+      await h.core.moveHistory(MAIN, APP);
+      assert.equal(growth.grownPath(), grows, `setup: the ${what} at the new name was never read`);
+      assertReadStopsAt(h.fs, grows, measured + 1);
+      assert.equal(h.fs.text(grows), GROWN);
+      assert.equal(h.fs.text(MAIN_T1), 'same bytes', 'the source version went although the copy at the new name differs');
+      assert.equal(h.fs.text(`${MAIN_T1}.meta.json`), CHECKPOINT);
+      assert.ok(warnedAbout(h, MAIN_T1, APP_T1), JSON.stringify(h.log.warnings));
+    });
+  }
+
+  describe('a version whose label is over 64 KiB (HK-38)', () => {
+    const LARGE = sidecarText({ kind: 'checkpoint', note: 'x'.repeat(MAX_SIDECAR_BYTES) });
+    const LABEL = `${MAIN_T1}.meta.json`;
+
+    /** The pair and its label stay at the old name, byte for byte, with the clash warning, and nothing is at the new name. */
+    async function assertLeft(h: Harness, label: string): Promise<void> {
+      assert.equal(h.fs.text(MAIN_T1), 'renamed file');
+      assert.equal(h.fs.text(LABEL), label);
+      assert.equal(h.fs.isFile(APP_T1), false);
+      assert.equal(h.fs.isFile(`${APP_T1}.meta.json`), false);
+      assert.ok(h.log.warnings.some((warning) => warning.startsWith(`Left ${MAIN_T1} where it is:`)), JSON.stringify(h.log.warnings));
+      assert.equal((await h.core.listVersions(MAIN)).length, 1);
+    }
+
+    it('HK-38: leaves the pair where it is, reading the label only up to 64 KiB and one byte more', async () => {
+      const h = harness();
+      h.fs.writeOutside(MAIN_T1, 'renamed file');
+      h.fs.writeOutside(LABEL, LARGE);
+      h.fs.writeOutside(APP, 'renamed');
+      await h.core.moveHistory(MAIN, APP);
+      assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === LABEL), [], `${LABEL} was read whole`);
+      for (const read of h.fs.boundedReadsOf(LABEL)) {
+        assert.ok(read.limit <= MAX_SIDECAR_BYTES + 1, `a read of the label asked for ${read.limit} bytes`);
+      }
+      await assertLeft(h, LARGE);
+    });
+
+    it('HK-38: leaves the pair where it is when its label grew past 64 KiB before the move read it', async () => {
+      const h = harness();
+      h.fs.writeOutside(MAIN_T1, 'renamed file');
+      h.fs.writeOutside(LABEL, CHECKPOINT);
+      h.fs.writeOutside(APP, 'renamed');
+      const growth = growBeforeRead(h.fs, (filePath) => filePath === LABEL, LARGE);
+      await h.core.moveHistory(MAIN, APP);
+      assert.equal(growth.grownPath(), LABEL, 'setup: the move never read the label');
+      assertReadStopsAt(h.fs, LABEL, MAX_SIDECAR_BYTES + 1);
+      await assertLeft(h, LARGE);
+    });
+
+    it('HK-38: still moves a pair whose label is exactly 64 KiB', async () => {
+      const h = harness();
+      const atLimit = CHECKPOINT.slice(0, -2) + ' '.repeat(MAX_SIDECAR_BYTES - utf8(CHECKPOINT).byteLength) + '}\n';
+      assert.equal(utf8(atLimit).byteLength, MAX_SIDECAR_BYTES, 'setup: the label must be exactly 64 KiB');
+      h.fs.writeOutside(MAIN_T1, 'renamed file');
+      h.fs.writeOutside(LABEL, atLimit);
+      h.fs.writeOutside(APP, 'renamed');
+      await h.core.moveHistory(MAIN, APP);
+      assert.equal(h.fs.text(APP_T1), 'renamed file');
+      assert.equal(h.fs.text(`${APP_T1}.meta.json`), atLimit);
+      assert.equal(h.fs.isFile(MAIN_T1), false);
+    });
   });
 
   it('HK-06 still moves the versions of the renamed file that do not clash', async () => {

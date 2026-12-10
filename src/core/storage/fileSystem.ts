@@ -89,8 +89,9 @@ export interface HistoryFileSystem {
    * Creates a new file at `path` with `data` and flushes its bytes (O_CREAT, O_EXCL, O_NOFOLLOW, then `fsync`): rejects
    * with an EEXIST error when anything is at `path`, a link included, and creates no parent folder. For where `linkNew`
    * isn't supported: the name is bound exclusively, but a crash during the write can leave it with part of `data`. When
-   * the write or the flush fails, the file is removed while the name still leads to the file this call created, and the
-   * call rejects; a create that failed at open removed nothing, and a file that isn't provably the one created stays.
+   * the write or the flush fails, the file is removed while the name still leads to the file this call created, checked
+   * and unlinked before its handle is closed, and the call rejects; a create that failed at open removed nothing, and a
+   * file that isn't provably the one created stays. A close that alone fails keeps the complete file, and rejects.
    */
   createNew(path: string, data: Uint8Array): Promise<void>;
 }

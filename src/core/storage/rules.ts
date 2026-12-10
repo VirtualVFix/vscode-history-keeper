@@ -18,6 +18,11 @@ export function exceedsSizeLimit(size: number, maxFileSizeMB: number): boolean {
   return maxFileSizeMB > 0 && size > maxFileSizeMB * BYTES_PER_MB;
 }
 
+/** The most bytes `exceedsSizeLimit` allows for `maxFileSizeMB`, or undefined when there is no limit. */
+export function sizeLimitBytes(maxFileSizeMB: number): number | undefined {
+  return maxFileSizeMB > 0 ? Math.floor(maxFileSizeMB * BYTES_PER_MB) : undefined;
+}
+
 /** Whether two byte arrays are equal: sizes first, then bytes. */
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) {

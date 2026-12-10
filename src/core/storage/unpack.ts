@@ -11,11 +11,11 @@ import { ArchiveError } from '../archive/ports';
 import { entryFileName, isArchiveRelatedName, versionPathOfEntry } from './archivePaths';
 import type { MoveKit } from './archiveStore';
 import { addFoldersUpToRoot, publishNew, syncFolders, syncPlainPair } from './durable';
+import { fileHolds } from './fileBytes';
 import type { ListedEntryType } from './fileSystem';
 import { listedAt, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
 import { orphanSidecarNames, parseVersionFileName } from './names';
-import { sameBytes } from './rules';
 import type { FolderDeps } from './versionFolder';
 
 /** What an unpack collects across its archives. */
@@ -242,7 +242,7 @@ export class ArchiveUnpacker {
     const there = await listedAt(this.deps, target);
     const labelThere = await listedAt(this.deps, sidecarPath);
     if (there !== undefined) {
-      const same = there === 'file' && (await this.fileHolds(target, data)) && (await this.labelMatches(sidecarPath, labelThere, label));
+      const same = there === 'file' && (await fileHolds(this.deps.fs, target, data)) && (await this.labelMatches(sidecarPath, labelThere, label));
       if (!same) {
         return `${target} holds a different version or label with the same name.`;
       }
@@ -289,7 +289,7 @@ export class ArchiveUnpacker {
     if (label === undefined) {
       return labelThere === undefined;
     }
-    return labelThere === 'file' && (await this.fileHolds(sidecarPath, label));
+    return labelThere === 'file' && (await fileHolds(this.deps.fs, sidecarPath, label));
   }
 
   /** Takes back the sidecar this unpack wrote when its version could not be written: it would label a file that isn't ours. */
@@ -297,11 +297,5 @@ export class ArchiveUnpacker {
     if (wroteLabel !== undefined) {
       await takeBackLabelCopy(this.deps, sidecarPath, wroteLabel).catch(() => undefined);
     }
-  }
-
-  /** Whether the file at `filePath` holds exactly `bytes`. Sizes first, so a file of another size is not read. */
-  private async fileHolds(filePath: string, bytes: Uint8Array): Promise<boolean> {
-    const stat = await this.deps.fs.stat(filePath);
-    return stat?.type === 'file' && stat.size === bytes.byteLength && sameBytes(await this.deps.fs.readFile(filePath), bytes);
   }
 }

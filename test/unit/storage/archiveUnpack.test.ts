@@ -7,6 +7,7 @@ import { lockPathOf } from '../../../src/core/archive/names';
 import type { Version } from '../../../src/model';
 import { ARCHIVE_WRITE_OPS, type ArchiveCall } from './fakeArchiveFiles';
 import { FakeFileSystem, type FsCall } from './fakeFileSystem';
+import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
 import {
   ALPHA_HASH,
   DATA,
@@ -383,6 +384,17 @@ describe('HistoryCore unpack: a plain file already at the path (HK-01)', () => {
     assert.deepEqual({ extracted: report.extracted, left: [...report.left] }, { extracted: 2, left: [] });
     assert.equal(h.fs.isFile(DECEMBER), false);
     assert.equal(h.fs.text(plainMain(T_DEC2)), 'archived');
+  });
+
+  it('HK-37: reads a plain file at the path only up to the archived size and one byte more, and keeps it and the entry when it grew after the stat', async () => {
+    const h = taken('archived');
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === plainMain(T_DEC2));
+    const report = await h.core.unpack();
+    assert.equal(growth.grownPath(), plainMain(T_DEC2), 'setup: the plain file at the path was never read');
+    assertReadStopsAt(h.fs, plainMain(T_DEC2), 'archived'.length + 1);
+    assert.equal(h.fs.text(plainMain(T_DEC2)), GROWN);
+    assert.deepEqual([...report.left], [through(DECEMBER, mainEntry(T_DEC2))]);
+    assert.deepEqual(await h.archive.names(DECEMBER), [mainEntry(T_DEC2)]);
   });
 
   /**

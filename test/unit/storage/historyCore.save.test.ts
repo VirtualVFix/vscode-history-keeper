@@ -2,6 +2,7 @@
 // temp file then rename, sidecars, the per-file purge, project.json, outside files and the change it reports.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
+import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
 import { ALPHA_HASH, DATA, FALLBACK, NOW, NOW_STAMP, SECOND, harness, localTime, plain, savedVersion, sidecarText, utf8 } from './helpers';
 
 const SRC = '/w/alpha/src/main.ts';
@@ -43,7 +44,7 @@ describe('HistoryCore.saveVersion: what it writes', () => {
     const h = harness();
     h.fs.writeOutside(SRC, 'on disk');
     await h.core.saveVersion(SRC, { kind: 'save', content: utf8('given') });
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === SRC), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === SRC), []);
   });
 
   it('saves request.content when the source file is missing', async () => {
@@ -239,6 +240,17 @@ describe('HistoryCore.saveVersion: skipUnchanged', () => {
     assert.deepEqual(plain(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('same') })), { saved: false, reason: 'unchanged' });
   });
 
+  it('HK-37: reads the newest version only up to the size of the content and one byte more, and saves when it grew after the stat', async () => {
+    const h = harness();
+    const newest = mainAt('20261204110000');
+    h.fs.writeOutside(newest, 'same');
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === newest);
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: utf8('same') }));
+    assert.equal(growth.grownPath(), newest, 'setup: the newest version was never read');
+    assertReadStopsAt(h.fs, newest, utf8('same').byteLength + 1);
+    assert.equal(h.fs.text(newest), GROWN);
+  });
+
   it('saves content of the same size with different bytes', async () => {
     const h = harness();
     h.fs.writeOutside(mainAt('20261204110000'), 'abcd');
@@ -252,7 +264,7 @@ describe('HistoryCore.saveVersion: skipUnchanged', () => {
     h.fs.writeOutside(mainAt('20261204110000'), 'short');
     h.fs.writeOutside(SRC, 'a longer text');
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save' }));
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === mainAt('20261204110000')), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === mainAt('20261204110000')), []);
   });
 
   it('saves equal content when skipUnchanged is off', async () => {
@@ -395,7 +407,25 @@ describe('HistoryCore.saveVersion: size limit', () => {
     const h = harness({ settings: { maxFileSizeMB: 1 } });
     h.fs.writeOutside(SRC, new Uint8Array(MB + 1));
     await h.core.saveVersion(SRC, { kind: 'save' });
-    assert.deepEqual(h.fs.callsOf('readFile').filter((call) => call.path === SRC), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === SRC), []);
+  });
+
+  it('HK-37: reads a file that grew past maxFileSizeMB after the stat only up to the limit and one byte more, and skips it as tooLarge', async () => {
+    const h = harness({ settings: { maxFileSizeMB: 1 } });
+    h.fs.writeOutside(SRC, new Uint8Array(MB));
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === SRC, new Uint8Array(MB + 64 * 1024));
+    assert.deepEqual(plain(await h.core.saveVersion(SRC, { kind: 'save' })), { saved: false, reason: 'tooLarge' });
+    assert.equal(growth.grownPath(), SRC, 'setup: the file was never read');
+    assertReadStopsAt(h.fs, SRC, MB + 1);
+    assert.deepEqual(h.fs.filePaths('/w/alpha/.history'), []);
+  });
+
+  it('HK-37: reads a file that grew past a fractional maxFileSizeMB only up to the limit and one byte more', async () => {
+    const h = harness({ settings: { maxFileSizeMB: 0.5 } });
+    h.fs.writeOutside(SRC, new Uint8Array(MB / 2));
+    growBeforeRead(h.fs, (filePath) => filePath === SRC, new Uint8Array(MB));
+    assert.deepEqual(plain(await h.core.saveVersion(SRC, { kind: 'save' })), { saved: false, reason: 'tooLarge' });
+    assertReadStopsAt(h.fs, SRC, MB / 2 + 1);
   });
 
   it('skips too large content even with force', async () => {
