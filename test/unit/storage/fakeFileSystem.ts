@@ -622,8 +622,12 @@ export class FakeFileSystem implements HistoryFileSystem {
   }
 
   /**
-   * An exclusive create: EEXIST when anything is at `filePath` (a link included, checked after any `onNext` change),
-   * ENOENT when its parent folder is missing. `failWritePartWay` applies, as to `writeFile`.
+   * An exclusive create and flush, as the port says. The `createNew` call is the open: `failNext('createNew')` fails it
+   * before anything is made, and EEXIST comes when anything is at `filePath` (a link included, checked after any `onNext`
+   * change), ENOENT when its parent folder is missing. Then the write, where `failWritePartWay` applies as to `writeFile`,
+   * and the flush, logged as a `syncFile` of `filePath` that `failNext('syncFile')` fails. After a failed write or flush,
+   * the look at the name is logged as a `stat` (`onNext('stat')` can put another writer's file there first), and the file
+   * is removed only while the name still holds the one this call made.
    */
   async createNew(filePath: string, data: Uint8Array): Promise<void> {
     this.log({ op: 'createNew', path: filePath });
@@ -638,13 +642,33 @@ export class FakeFileSystem implements HistoryFileSystem {
     const [partial] = partialIndex >= 0 ? this.partialWrites.splice(partialIndex, 1) : [];
     partial?.before?.();
     const written = partial === undefined ? new Uint8Array(data) : data.slice(0, Math.floor(data.byteLength / 2));
-    this.files.set(this.fold(at), { data: written, mtime: this.tick(), name: at });
-    if (partial !== undefined) {
-      throw partialWriteError(partial, filePath);
+    const created: FakeFile = { data: written, mtime: this.tick(), name: at };
+    this.files.set(this.fold(at), created);
+    try {
+      if (partial !== undefined) {
+        throw partialWriteError(partial, filePath);
+      }
+      this.log({ op: 'syncFile', path: filePath });
+    } catch (error) {
+      this.removeIfCreated(filePath, at, created);
+      throw error;
     }
   }
 
   // Internals.
+
+  /** The cleanup of a failed `createNew`: a logged look at the name, then the removal while `at` still holds `created`. */
+  private removeIfCreated(filePath: string, at: string, created: FakeFile): void {
+    try {
+      this.log({ op: 'stat', path: filePath });
+    } catch {
+      // A look that fails can't tell whose file it is: it stays.
+      return;
+    }
+    if (this.files.get(this.fold(at)) === created) {
+      this.files.delete(this.fold(at));
+    }
+  }
 
   /** The key of the entry a path reaches, links resolved. */
   private key(somePath: string): string {

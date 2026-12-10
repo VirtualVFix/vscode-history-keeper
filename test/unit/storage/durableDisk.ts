@@ -215,7 +215,21 @@ export class DurableDisk {
     fs.writeFile = (filePath: string, data: Uint8Array) => this.thenReconcile(writeFile(filePath, data));
     fs.createDirectory = (folderPath: string) => this.thenReconcile(createDirectory(folderPath));
     fs.deleteEmptyFolder = (folderPath: string) => this.thenReconcile(deleteEmptyFolder(folderPath));
-    fs.createNew = (filePath: string, data: Uint8Array) => this.thenReconcile(createNew(filePath, data));
+    // The port's exclusive create flushes the bytes it wrote: a data sync failure under the folder fails that flush.
+    fs.createNew = async (filePath: string, data: Uint8Array): Promise<void> => {
+      if (this.dataSyncFails(filePath)) {
+        fs.failNext('syncFile', (call) => call.path === filePath);
+      }
+      try {
+        await createNew(filePath, data);
+      } finally {
+        this.reconcile();
+      }
+      const id = this.fileIds.get(filePath);
+      if (id !== undefined) {
+        this.bytesSynced(id);
+      }
+    };
     fs.linkNew = async (existing: string, newPath: string): Promise<void> => {
       this.reconcile();
       try {
