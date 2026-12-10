@@ -4,8 +4,8 @@
 // with other bytes than the document shows, they find no version: a different revision is never taken for it. The
 // scene is a folder mode storage root in a temp folder with `storage.archive` at its default, `monthly`.
 import * as assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { commands, Uri, window, workspace, type TextDocument } from 'vscode';
 import { COMMANDS, HISTORY_SCHEME } from '../../../src/constants';
 import { historyUri } from '../../../src/shared/historyUri';
@@ -136,6 +136,26 @@ describe('commands: a history document of a version the sweep moved', function (
 
     assert.equal(activeDiff(), undefined, `a diff opened: ${JSON.stringify(activeDiff()?.label)}`);
     assert.equal(window.activeTextEditor?.document, document, 'the history document is no longer the active editor');
+  });
+
+  // The old plain path is taken again after the sweep, before the open document is served again: the command stands for
+  // the bytes the document shows, which the archive holds, and never for the newcomer at that path.
+  it('HK-48: Compare with Current diffs the moved checkpoint, not the new version at its old path, from a history document opened before the sweep', async () => {
+    const text = `agent ${id}: swept\n`;
+    const { versionPath, document } = await sweptDocument(text);
+    // The sweep took the folder away with its last plain file.
+    mkdirSync(dirname(versionPath), { recursive: true });
+    writeFileSync(versionPath, `user ${id}: a new version at the old name\n`);
+    track(versionPath);
+    assert.ok(await env.store.versionAt(versionPath), `setup: the store has no version at ${versionPath} again`);
+    assert.equal(document.getText(), text, 'setup: the open document was read again');
+
+    await commands.executeCommand(COMMANDS.compareToCurrent);
+    const diff = await waitForDiff();
+
+    assert.equal(diff.modified.fsPath, Uri.file(source).fsPath, 'the right side is not the source file');
+    const left = workspace.textDocuments.find((candidate) => candidate.uri.toString() === diff.original.toString());
+    assert.equal(left?.getText(), text, 'the left side is not the checkpoint the document shows');
   });
 
   it('HK-48: Show Current File opens nothing from a history document whose name the archive now holds with other bytes', async () => {

@@ -34,9 +34,10 @@ export class ServedVersions {
 
 /**
  * The version a document stands for: the one at its path, else the archived version that plain file became (the sweep
- * or migration moved it). The provider takes the moved one on trust while it served nothing for the document yet, as for
- * an editor restored after a reload. A command takes it only when it holds the bytes the document showed, so a different
- * same-name revision is never taken for it.
+ * or migration moved it). The provider serves what is at the path, and takes the moved one on trust while it served
+ * nothing for the document yet, as for an editor restored after a reload. A command takes a version only when it holds
+ * the bytes the document showed, so a different same-name revision is never taken for it: not one in the archive, and
+ * not a new version that took the old path after the sweep.
  */
 export async function versionOfDocument(
   store: Pick<HistoryStore, 'versionAt' | 'versionMovedFrom' | 'readVersion'>,
@@ -45,11 +46,11 @@ export async function versionOfDocument(
   versionPath: string,
   purpose: DocumentPurpose,
 ): Promise<Version | undefined> {
+  const expected = served.servedFor(uri);
   const version = await store.versionAt(versionPath);
-  if (version !== undefined) {
+  if (version !== undefined && (purpose === 'serve' || expected === undefined || (await holds(store, version, expected)))) {
     return version;
   }
-  const expected = served.servedFor(uri);
   if (expected === undefined && purpose === 'command') {
     return undefined;
   }
@@ -58,5 +59,10 @@ export async function versionOfDocument(
     return moved;
   }
   // A store that doesn't look at `expected` may hand back another revision of the name: a command checks the bytes itself.
-  return mayServeMoved(expected, signatureOf(await store.readVersion(moved))) ? moved : undefined;
+  return (await holds(store, moved, expected)) ? moved : undefined;
+}
+
+/** Whether `version` holds the bytes `expected` describes. */
+async function holds(store: Pick<HistoryStore, 'readVersion'>, version: Version, expected: ContentIdentity): Promise<boolean> {
+  return mayServeMoved(expected, signatureOf(await store.readVersion(version)));
 }

@@ -1,7 +1,7 @@
 // HK-48: what a `historykeeper:` document was served, and the version a document stands for. `ServedVersions` keeps the
 // size and CRC-32 of the bytes last served per URI, for the newest 500 URIs. `versionOfDocument` finds the version: the
 // one at the document's path, else the archived version that plain file became, which the provider may take on trust
-// while it served nothing yet, and which a command or Current File only takes when it holds the bytes the document shows.
+// while it served nothing yet. A command or Current File takes either only when it holds the bytes the document shows.
 import * as assert from 'node:assert/strict';
 import type { ContentIdentity, HistoryStore } from '../../../src/contracts';
 import { ServedVersions, versionOfDocument } from '../../../src/documents/servedVersions';
@@ -207,7 +207,11 @@ describe('versionOfDocument', () => {
 
   for (const purpose of ['serve', 'command'] as const) {
     it(`HK-48: gives the version at the document's path, and looks for no moved one, when there is one (${purpose})`, async () => {
-      const { store, movedCalls } = fakeStore({ [PLAIN_PATH]: plain }, { [PLAIN_PATH]: { version: archived, identity: CHECK_IDENTITY } });
+      const { store, movedCalls } = fakeStore(
+        { [PLAIN_PATH]: plain },
+        { [PLAIN_PATH]: { version: archived, identity: CHECK_IDENTITY } },
+        { bytes: { [PLAIN_PATH]: CHECK_BYTES, [ARCHIVED_PATH]: CHECK_BYTES } },
+      );
       const served = new ServedVersions();
       served.remember(DOCUMENT_URI, CHECK_BYTES);
 
@@ -215,16 +219,6 @@ describe('versionOfDocument', () => {
 
       assert.equal(version, plain);
       assert.deepEqual(movedCalls, []);
-    });
-
-    it(`HK-48: reads no bytes for a version found at the document's path (${purpose})`, async () => {
-      const { store, readCalls } = fakeStore({ [PLAIN_PATH]: plain }, {}, { bytes: { [PLAIN_PATH]: encoder.encode('other bytes\n') } });
-      const served = new ServedVersions();
-      served.remember(DOCUMENT_URI, CHECK_BYTES);
-
-      await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, purpose);
-
-      assert.deepEqual(readCalls, []);
     });
 
     it(`HK-48: gives the archived version the plain file became when it holds the bytes served for the document (${purpose})`, async () => {
@@ -269,6 +263,70 @@ describe('versionOfDocument', () => {
       );
     });
   }
+
+  it("HK-48: serves the version found at the document's path without reading its bytes, whatever was served before", async () => {
+    const { store, readCalls } = fakeStore({ [PLAIN_PATH]: plain }, {}, { bytes: { [PLAIN_PATH]: encoder.encode('other bytes\n') } });
+    const served = new ServedVersions();
+    served.remember(DOCUMENT_URI, CHECK_BYTES);
+
+    const version = await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, 'serve');
+
+    assert.equal(version, plain);
+    assert.deepEqual(readCalls, []);
+  });
+
+  // The sweep moved the served plain version into the archive, and a new version took its name at the old path before
+  // the editor was served again: a command on that editor stands for the bytes it shows, not for the newcomer.
+  it("HK-48: gives a command the moved version that holds the served bytes when the document's path now holds other bytes", async () => {
+    const { store } = fakeStore(
+      { [PLAIN_PATH]: plain },
+      { [PLAIN_PATH]: { version: archived, identity: CHECK_IDENTITY } },
+      { bytes: { [PLAIN_PATH]: encoder.encode('a new version\n'), [ARCHIVED_PATH]: CHECK_BYTES } },
+    );
+    const served = new ServedVersions();
+    served.remember(DOCUMENT_URI, CHECK_BYTES);
+
+    assert.equal(await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, 'command'), archived);
+  });
+
+  it("HK-48: gives a command nothing when the document's path now holds other bytes and no moved version holds the served ones", async () => {
+    const { store } = fakeStore({ [PLAIN_PATH]: plain }, {}, { bytes: { [PLAIN_PATH]: encoder.encode('a new version\n') } });
+    const served = new ServedVersions();
+    served.remember(DOCUMENT_URI, CHECK_BYTES);
+
+    assert.equal(await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, 'command'), undefined);
+  });
+
+  it("HK-48: gives a command nothing when the document's path now holds other bytes and the moved version holds others too", async () => {
+    const { store } = fakeStore(
+      { [PLAIN_PATH]: plain },
+      { [PLAIN_PATH]: { version: archived, identity: { size: 9, crc32: 0x12345678 } } },
+      { ignoresExpected: true, bytes: { [PLAIN_PATH]: encoder.encode('a new version\n'), [ARCHIVED_PATH]: encoder.encode('987654321') } },
+    );
+    const served = new ServedVersions();
+    served.remember(DOCUMENT_URI, CHECK_BYTES);
+
+    assert.equal(await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, 'command'), undefined);
+  });
+
+  it("HK-48: gives a command the version at the document's path when it holds the served bytes, and looks for no moved one", async () => {
+    const { store, movedCalls } = fakeStore(
+      { [PLAIN_PATH]: plain },
+      { [PLAIN_PATH]: { version: archived, identity: CHECK_IDENTITY } },
+      { bytes: { [PLAIN_PATH]: CHECK_BYTES, [ARCHIVED_PATH]: CHECK_BYTES } },
+    );
+    const served = new ServedVersions();
+    served.remember(DOCUMENT_URI, CHECK_BYTES);
+
+    assert.equal(await versionOfDocument(store, served, DOCUMENT_URI, PLAIN_PATH, 'command'), plain);
+    assert.deepEqual(movedCalls, []);
+  });
+
+  it("HK-48: gives a command the version at the document's path when nothing was served for the document, as before", async () => {
+    const { store } = fakeStore({ [PLAIN_PATH]: plain }, {}, { bytes: { [PLAIN_PATH]: encoder.encode('a new version\n') } });
+
+    assert.equal(await versionOfDocument(store, new ServedVersions(), DOCUMENT_URI, PLAIN_PATH, 'command'), plain);
+  });
 
   it('HK-48: serves the moved version with no expected bytes when nothing was served for the document yet, as for an editor restored after a reload', async () => {
     const { store, movedCalls } = fakeStore({}, { [PLAIN_PATH]: { version: archived, identity: CHECK_IDENTITY } });
