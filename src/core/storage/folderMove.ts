@@ -1,6 +1,7 @@
 // Moving storage folders: merging one into another, and removing the folders a delete or a move left empty.
 import { randomBytes } from 'node:crypto';
 import { META_SUFFIX } from '../../model';
+import { confirmPlainCopy } from './durable';
 import type { ListedEntryType } from './fileSystem';
 import { isInside } from './layout';
 import { parseVersionFileName, tempFileName } from './names';
@@ -27,6 +28,11 @@ export interface MergeContext {
    * entries move one by one. For a root that holds archive files, whose locks belong to other windows.
    */
   readonly entryByEntry?: boolean;
+  /**
+   * The storage root the merge moves into. A source dropped because the destination holds the same bytes goes only once
+   * that copy and the folders up to this root are synced (HK-31). Without it, only the copy's own folder is synced.
+   */
+  readonly destinationRoot?: string;
 }
 
 /** What is known about the destination of a version before it moves, so a folder merge reads each folder only once. */
@@ -275,6 +281,11 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
   }
   if (hints.existing === 'file') {
     if (await sameVersionPair(deps, from, to, hints)) {
+      // Found, not written by this move: it may not be on the disk yet, so it is synced before the source goes (HK-31).
+      const unconfirmed = await confirmPlainCopy(deps, to, hints.hasSidecar ? to + META_SUFFIX : undefined, rootOf(deps, ctx, to));
+      if (unconfirmed !== undefined) {
+        return leave(deps, ctx, from, unconfirmed);
+      }
       await deleteIfFile(deps, from);
       if (hints.hasSidecar) {
         await deleteIfFile(deps, from + META_SUFFIX);
@@ -318,6 +329,11 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
   }
   await deleteIfFile(deps, from + META_SUFFIX);
   return 'moved';
+}
+
+/** The root up to which a copy found at `to` is synced: the merge's destination root, or the copy's own folder without one. */
+function rootOf(deps: FolderDeps, ctx: MergeContext, to: string): string {
+  return ctx.destinationRoot ?? deps.path.dirname(to);
 }
 
 /** Logs that `from` stays where it is and records it in `ctx.left`. */
@@ -514,6 +530,12 @@ async function moveOntoFile(deps: FolderDeps, from: string, to: string, ctx: Mer
     return;
   }
   if (await sameFileBytes(deps, from, to)) {
+    // Found, not written by this move: synced before the source goes (HK-31).
+    const unconfirmed = await confirmPlainCopy(deps, to, undefined, rootOf(deps, ctx, to));
+    if (unconfirmed !== undefined) {
+      leave(deps, ctx, from, unconfirmed);
+      return;
+    }
     await deleteIfFile(deps, from);
     return;
   }

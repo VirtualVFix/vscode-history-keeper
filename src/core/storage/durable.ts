@@ -1,7 +1,9 @@
-// Plain files that a conversion places before it removes what they came from (HK-31), and the exclusive publication of a
-// plain file at its exact name (HK-01). Nothing here imports `vscode`.
+// Plain files that a conversion places before it removes what they came from (HK-31), the syncs that make a copy found
+// at the destination durable before its source goes (HK-31), and the exclusive publication of a plain file at its exact
+// name (HK-01). Nothing here imports `vscode`.
 import { randomBytes } from 'node:crypto';
 import type { PlatformPath } from 'node:path';
+import { ArchiveError } from '../archive/ports';
 import { isInside } from './layout';
 import { tempFileName } from './names';
 import { sameBytes } from './rules';
@@ -57,6 +59,66 @@ export async function syncFolders(deps: FolderDeps, folders: Iterable<string>): 
   const depth = (folder: string): number => folder.split(deps.path.sep).length;
   for (const folder of [...new Set(folders)].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
     await deps.fs.syncFolder(folder);
+  }
+}
+
+/**
+ * Runs a flush of the plain file port. Its Node error becomes an `io` archive error that names `flushedPath`, so a step
+ * that can't flush keeps what it would have removed and says so, like one that can't write an archive, instead of failing
+ * as a bug.
+ */
+export async function flushed(flushedPath: string, flush: () => Promise<void>): Promise<void> {
+  try {
+    await flush();
+  } catch (error) {
+    if (error instanceof ArchiveError) {
+      throw error;
+    }
+    throw new ArchiveError('io', flushedPath, `Couldn't flush ${flushedPath}: ${error instanceof Error ? error.message : String(error)}`, error);
+  }
+}
+
+/**
+ * `syncFolders`, with a failure named after the folder it came from (Node's error carries no path) as an `io` archive
+ * error. The first failure stops the rest: the caller keeps what it would have removed.
+ */
+export async function syncFoldersNamed(deps: FolderDeps, folders: Iterable<string>): Promise<void> {
+  const depth = (folder: string): number => folder.split(deps.path.sep).length;
+  for (const folder of [...new Set(folders)].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
+    await flushed(folder, () => deps.fs.syncFolder(folder));
+  }
+}
+
+/**
+ * Makes the archive at `archivePath` durable before anything is claimed or deleted because it holds a copy that this hold
+ * may not have written (HK-31): its bytes, then its folder and each folder above it up to `root`. A copy can be visible
+ * and still not on the disk: an earlier hold may have been cut short before its folder sync, or that sync failed and so
+ * did the removal of its file. `bytesSynced` skips the file's flush when the caller's own write just flushed it. A
+ * failure rejects with an `io` archive error and nothing after it runs.
+ */
+export async function syncArchiveUpToRoot(deps: FolderDeps, archivePath: string, root: string, bytesSynced = false): Promise<void> {
+  if (!bytesSynced) {
+    await flushed(archivePath, () => deps.fs.syncFile(archivePath));
+  }
+  const folders = new Set<string>();
+  addFoldersUpToRoot(folders, deps.path, archivePath, root);
+  await syncFoldersNamed(deps, folders);
+}
+
+/**
+ * Makes the plain copy at `filePath` (and the label at `sidecarPath`, when given) durable before a source is deleted
+ * because the copy holds the same bytes (HK-31): the files' bytes, then their folder and each folder above it up to
+ * `root`. Undefined when that worked; else why the source stays, for the move's "Left ... where it is" line.
+ */
+export async function confirmPlainCopy(deps: FolderDeps, filePath: string, sidecarPath: string | undefined, root: string): Promise<string | undefined> {
+  try {
+    await syncPlainPair(deps, filePath, sidecarPath);
+    const folders = new Set<string>();
+    addFoldersUpToRoot(folders, deps.path, filePath, root);
+    await syncFolders(deps, folders);
+    return undefined;
+  } catch (error) {
+    return `${filePath} holds the same bytes, but it couldn't be flushed to disk (${error instanceof Error ? error.message : String(error)}).`;
   }
 }
 

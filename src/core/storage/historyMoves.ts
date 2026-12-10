@@ -26,7 +26,7 @@ export async function moveFileVersions(deps: FolderDeps, versions: readonly Vers
   if (versions.length === 0) {
     return false;
   }
-  const ctx: MergeContext = { left: [] };
+  const ctx: MergeContext = { left: [], destinationRoot: to.storageRoot };
   let warnedAboutLink = false;
   // The listings tell a link from a file; a stat follows the link, and finds nothing where it leads out of the root. A
   // version that arrives later is caught by the move itself, which never replaces.
@@ -65,7 +65,7 @@ export async function moveFolderVersions(deps: FolderDeps, from: FileLocation, t
   const { path } = deps;
   const fromDir = path.join(from.versionDir, path.basename(from.sourcePath));
   const toDir = path.join(to.versionDir, path.basename(to.sourcePath));
-  const moved = await mergeMove(deps, fromDir, toDir);
+  const moved = await mergeMove(deps, fromDir, toDir, { left: [], destinationRoot: to.storageRoot });
   if (moved) {
     await removeEmptyFolders(deps, path.dirname(fromDir), from.storageRoot);
   }
@@ -94,7 +94,8 @@ export interface RootMove {
  */
 export async function moveStorageRoot(deps: FolderDeps, move: RootMove): Promise<boolean> {
   const { fs, path } = deps;
-  const { from, to, ctx } = move;
+  const { from, to } = move;
+  const ctx: MergeContext = { ...move.ctx, destinationRoot: to };
   if (from === to) {
     return false;
   }
