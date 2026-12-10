@@ -103,12 +103,12 @@ function printedText(result: RunResult, part: string): string {
 /** Fails unless the block publishes files with the two-argument `link` utility and never runs `ln` or `mv` (HK-01). */
 function assertPublishesWithLink(body: string): void {
   const commands = commandText(body);
-  // The one mv allowed is own_aside's (HK-45): it moves a public name aside onto the session's own .hk-tmp name, never
+  // The one mv allowed is own_aside's (HK-45): it moves a public name aside onto the session's own .hk-aside name, never
   // onto a public name, so it publishes nothing.
   const others = commands.replace(/(^|[\s;&|(!])mv -- "\$1" "\$do_aside"/gm, '$1');
   assert.doesNotMatch(others, /(^|[\s;&|(!])mv\s/m, 'the block runs mv onto a name other than its private aside name');
   if (others !== commands) {
-    assert.match(commands, /(^|\s)do_aside="\$1\.\$\$\.aside\.hk-tmp"/m, 'the aside name of own_aside is not a private .hk-tmp name');
+    assert.match(commands, /(^|\s)do_aside="\$1\.\$\$\.hk-aside"/m, 'the aside name of own_aside is not a private .hk-aside name');
   }
   assert.doesNotMatch(commands, /(^|[\s;&|(!])ln\s/m, 'the block runs ln');
   assert.match(commands, /(^|[\s;&|(!])link\s/m, 'the block never runs link');
@@ -1705,6 +1705,19 @@ for (const shell of shells()) {
         assert.deepEqual(fs.readdirSync(path.dirname(written)), [], 'files left in the version folder');
       });
 
+      it('HK-45: own_aside, in locate and in the example, names its private file <name>.<pid>.hk-aside, which the store never reads as a version, a sidecar or a staged copy', () => {
+        for (const name of ['locate', 'example'] as const) {
+          assert.ok(block(name).includes('do_aside="$1.$$.hk-aside"'), `own_aside in ${name} uses another private name`);
+        }
+        // An extensionless version is the hard case: `.<pid>` right after its timestamp reads as an extension.
+        for (const publicName of ['Makefile_20261210120000', 'Makefile_20261210120000.meta.json', 'a_20261210120000.ts', 'a_20261210120000.ts.meta.json']) {
+          const aside = `${publicName}.4242.hk-aside`;
+          assert.equal(parseVersionFileName(aside), undefined, `${aside} reads as a version`);
+          assert.equal(versionNameOfSidecar(aside), undefined, `${aside} reads as a sidecar`);
+          assert.ok(!aside.endsWith(TEMP_SUFFIX), `${aside} reads as a staged copy`);
+        }
+      });
+
       it('HK-45: keeps a foreign sidecar it moved aside under its private name, and names both paths, when a third file takes the name before it can put it back', () => {
         const box = makeBox();
         const file = path.join(box.root, 'src', 'a.ts');
@@ -1720,7 +1733,7 @@ for (const shell of shells()) {
         const { result, written } = checkpointThenCleanup(box, file, `${swapAfter('cmp', '$vdir/$vname.meta.json', theirs)}\n${takeBeforeLink}`);
         const sidecar = written + META_SUFFIX;
         assert.equal(fs.readFileSync(sidecar, 'utf8'), third, 'the third file is gone or changed');
-        const aside = fs.readdirSync(path.dirname(written)).filter((name) => name.startsWith(posix.basename(sidecar) + '.') && name.endsWith(TEMP_SUFFIX));
+        const aside = fs.readdirSync(path.dirname(written)).filter((name) => name.startsWith(posix.basename(sidecar) + '.') && name.endsWith('.hk-aside'));
         assert.equal(aside.length, 1, `no single private name kept: ${JSON.stringify(fs.readdirSync(path.dirname(written)))}`);
         const asidePath = path.join(path.dirname(written), aside[0] ?? '');
         assert.equal(fs.readFileSync(asidePath, 'utf8'), theirs, 'the foreign sidecar is gone or changed');

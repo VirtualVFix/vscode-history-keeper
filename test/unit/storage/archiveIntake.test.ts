@@ -1634,6 +1634,34 @@ describe('HistoryCore intake: a sidecar gone before its claim (M4)', () => {
   });
 });
 
+describe('HistoryCore intake: a file the agents guide moved aside (HK-45)', () => {
+  /** The private name the guide's own_aside gives a name in its folder: `<name>.<pid>.hk-aside`, here with pid 4242. */
+  const ASIDE = '.4242.hk-aside';
+  /** A version of `Makefile`, a file with no extension: its aside name has a dot and digits right after the timestamp. */
+  const BARE = `${ROOT}/Makefile_${T1}`;
+  const BYTES = 'set aside by the guide';
+
+  for (const [what, name] of [
+    ['an extensionless version', BARE],
+    ['the sidecar of an extensionless version', BARE + META],
+  ] as const) {
+    it(`keeps ${what} under its aside name, byte for byte, through migrate and sweep, and lists nothing from it`, async () => {
+      const h = archived();
+      const aside = name + ASIDE;
+      // The archive holds, with the same bytes, the entry a staged reading of the aside name would stand for
+      // (`Makefile_<ts>.4242`, a version of `Makefile.4242`): a staged leftover like that goes on the first pass.
+      h.archive.plant(ARCHIVE, [{ name: `Makefile_${T1}.4242`, data: BYTES }]);
+      h.fs.writeOutside(aside, BYTES, NOW - 30 * 60 * SECOND);
+      await h.core.migrate();
+      await h.core.sweep();
+      assert.equal(h.fs.text(aside), BYTES, 'the file the guide set aside is gone or changed');
+      assert.deepEqual(await h.core.listVersions('/w/alpha/Makefile'), [], 'a version of Makefile lists from the aside name');
+      const listed = (await h.core.listVersions('/w/alpha/Makefile.4242')).map((version) => version.versionPath);
+      assert.ok(!listed.some((versionPath) => versionPath.includes('hk-aside')), `the aside name lists as a version: ${JSON.stringify(listed)}`);
+    });
+  }
+});
+
 describe('HistoryCore.migrate: what earlier passes left (L1)', () => {
   const HOUR = 60 * 60 * SECOND;
   const STAGED = `${MAIN_DEC.plain}.0a1b2c3d${TEMP_SUFFIX}`;
