@@ -360,6 +360,37 @@ describe('HistoryCore archives: two pairs of the same bytes whose long notes dif
     assert.equal(h.fs.isFile(PLAIN), false);
     assert.equal(h.fs.isFile(PLAIN + META), false);
   });
+
+  describe('when the tails differ only as a lone surrogate and U+FFFD', () => {
+    // The sidecars differ (JSON.stringify writes the lone surrogate as `\ud800`), but UTF-8 of the parsed notes doesn't.
+    const LONE_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} x\ud800y` });
+    const REPLACED_LABEL = sidecarText({ kind: 'checkpoint', note: `${SHOWN} x${String.fromCodePoint(0xfffd)}y` });
+
+    it('HK-35: lists two rows', async () => {
+      const h = archived();
+      sideBySideLabeled(h, { text: 'same bytes', label: LONE_LABEL }, { text: 'same bytes', label: REPLACED_LABEL });
+      assert.deepEqual(pathsOf(await h.core.listVersions(SRC)).sort(), [ARCHIVED, PLAIN].sort());
+    });
+
+    it('HK-35: keeps the plain pair and its sidecar when the archived row is deleted', async () => {
+      const h = archived();
+      sideBySideLabeled(h, { text: 'same bytes', label: LONE_LABEL }, { text: 'same bytes', label: REPLACED_LABEL });
+      await h.core.deleteVersions([listed(await h.core.listVersions(SRC), ARCHIVED)]);
+      assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [PLAIN]);
+      assert.equal(h.fs.text(PLAIN), 'same bytes');
+      assert.equal(h.fs.text(PLAIN + META), LONE_LABEL);
+    });
+
+    it('HK-35: keeps the archived pair and its sidecar when the plain row is deleted', async () => {
+      const h = archived();
+      sideBySideLabeled(h, { text: 'same bytes', label: LONE_LABEL }, { text: 'same bytes', label: REPLACED_LABEL });
+      await h.core.deleteVersions([listed(await h.core.listVersions(SRC), PLAIN)]);
+      assert.deepEqual(pathsOf(await h.core.listVersions(SRC)), [ARCHIVED]);
+      assert.equal(await h.archive.text(ARCHIVE, ENTRY), 'same bytes');
+      assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), REPLACED_LABEL);
+      assert.equal(h.fs.isFile(PLAIN), false);
+    });
+  });
 });
 
 describe('HistoryCore archives: an archived version read back', () => {

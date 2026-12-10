@@ -205,4 +205,18 @@ describe('storage sidecar: a note longer than the part that is shown (HK-35)', (
   it('HK-35: calls two long notes the same when the whole notes are', () => {
     assert.equal(sameMeta(withNote(`${SHOWN} same`), withNote(`  ${SHOWN} same \n`)), true);
   });
+
+  // JSON reads `\ud800` as a lone surrogate, which UTF-8 can only write as U+FFFD: the digest must see the string as it is.
+  it('HK-35: calls two long notes different when their tails differ only as a lone surrogate and U+FFFD', () => {
+    const replacement = String.fromCodePoint(0xfffd);
+    assert.equal(sameMeta(withNote(`${SHOWN} x\ud800y`), withNote(`${SHOWN} x${replacement}y`)), false);
+  });
+
+  it('HK-35: calls two long notes different when their tails differ only as two different lone surrogates', () => {
+    assert.equal(sameMeta(withNote(`${SHOWN} x\ud800y`), withNote(`${SHOWN} x\udc00y`)), false);
+  });
+
+  it('HK-35: calls two long notes with the same lone surrogate in their tails the same', () => {
+    assert.equal(sameMeta(withNote(`${SHOWN} x\ud800y`), withNote(`${SHOWN} x\ud800y`)), true);
+  });
 });
