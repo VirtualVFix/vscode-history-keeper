@@ -520,7 +520,7 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 - Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between.
 - Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version, only when the file is still absent.
 
-An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later.
+An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later. With `historyKeeper.storage.folder` empty, a storage folder the agent finds by itself is for reading only: it writes there after you confirm that it is the one your VS Code uses.
 
 The versions an agent writes have `"source": "agent"` in their sidecar. They show with a purple icon, and the tooltip says "Written by an agent". They are yours to keep or delete like any other version.
 

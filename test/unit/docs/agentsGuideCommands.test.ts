@@ -62,6 +62,7 @@ import {
   shQuote,
   shells,
   show,
+  showAs,
   snapshot,
   storeVersions,
   tempFilesUnder,
@@ -270,7 +271,7 @@ for (const shell of shells()) {
           box,
           [
             ...setAndLocate({ root: box.root, file, mode: options.mode ?? 'project', folder: options.folder ?? '' }),
-            show('hist', 'vdir', 'name', 'ext', 'folder'),
+            show('hist', 'vdir', 'name', 'ext', 'folder', 'sf'),
           ],
           { shell },
         );
@@ -369,7 +370,8 @@ for (const shell of shells()) {
       it("uses the extension's global storage folder under HOME when the storage folder is empty", () => {
         const box = makeBox();
         const values = assertLocatesInGlobalStorage(box, path.join(box.root, 'a.ts'), { mode: 'folder', folder: '' });
-        assert.equal(values['folder'], defaultStorageFolder(box.dir));
+        assert.equal(values['sf'], defaultStorageFolder(box.dir), 'sf');
+        assert.equal(values['folder'], '', 'locate wrote the folder it found into folder, which would count as confirmed');
       });
 
       it('uses the global storage folder for a relative storage folder, as the code does (Rule 5)', () => {
@@ -1754,10 +1756,10 @@ for (const shell of shells()) {
         const box = makeBox();
         const insiders = hostFolder(box, 'Code - Insiders');
         const file = path.join(box.root, 'src', 'a.ts');
-        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: '' }), show('folder', 'hist', 'vdir')], { shell });
+        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: '' }), show('sf', 'hist', 'vdir')], { shell });
         const values = vars(result);
         const expected = codeLocation(box, file, { mode: 'folder', folder: insiders });
-        assert.equal(values['folder'], insiders, 'folder');
+        assert.equal(values['sf'], insiders, 'sf');
         assert.equal(values['hist'], expected.storageRoot, 'hist');
         assert.equal(values['vdir'], expected.versionDir, 'vdir');
         assert.ok(output(result, 'locate').stdout.includes(insiders), `locate doesn't print the folder:\n${output(result, 'locate').stdout}`);
@@ -1767,10 +1769,10 @@ for (const shell of shells()) {
         const box = makeBox();
         const server = serverFolder(box);
         const file = path.join(box.dir, 'elsewhere dir', 'notes.md');
-        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'project', folder: '' }), show('folder', 'hist', 'vdir')], { shell });
+        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'project', folder: '' }), show('sf', 'hist', 'vdir')], { shell });
         const values = vars(result);
         const expected = codeLocation(box, file, { mode: 'project', folder: server });
-        assert.equal(values['folder'], server, 'folder');
+        assert.equal(values['sf'], server, 'sf');
         assert.equal(values['hist'], expected.storageRoot, 'hist');
         assert.equal(values['vdir'], expected.versionDir, 'vdir');
       });
@@ -1793,12 +1795,12 @@ for (const shell of shells()) {
           assert.deepEqual(linesOf(unview(result, cleanStdout(result, 'versions'))), expected);
         });
 
-        it(`HK-55: checkpoint writes where the code reads it in the Code - Insiders storage folder, for ${what}`, async () => {
+        it(`HK-55: checkpoint writes where the code reads it in the Code - Insiders storage folder once folder names it, for ${what}`, async () => {
           const box = makeBox();
           const insiders = hostFolder(box, 'Code - Insiders');
           const file = fileOf(box);
           writeFile(file, 'agent copy\n');
-          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: '' }), guidePart('checkpoint'), show('vname')], { shell });
+          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: insiders }), guidePart('checkpoint'), show('vname')], { shell });
           const vname = vars(result)['vname'] ?? '';
           assert.notEqual(vname, '', `no checkpoint: ${output(result, 'checkpoint').stdout}`);
           const agent = (await coreFor(box, { mode, folder: insiders }).listVersions(file)).find((version) => version.source === 'agent');
@@ -1806,6 +1808,98 @@ for (const shell of shells()) {
           assert.ok(!fs.existsSync(defaultStorageFolder(box.dir)), "the block wrote into the stable build's storage folder");
         });
       }
+
+      // A storage folder locate found by itself may be a stale build's while the running VS Code uses a custom user data
+      // folder. Reading it is safe; writing needs folder set to it, the path the user confirmed.
+      it('HK-55: locate says a storage folder it found is not confirmed, keeps it in sf_found, and leaves it for reading', () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        const file = path.join(box.root, 'src', 'a.ts');
+        const result = run(box, [...setAndLocate({ root: box.root, file, mode: 'folder', folder: '' }), show('sf_found', 'store')], { shell });
+        const printed = printedText(result, 'locate');
+        assert.match(printed, /not confirmed/, `locate does not say the folder is not confirmed:\n${printed}`);
+        assert.equal(vars(result)['sf_found'], stable, 'sf_found');
+        assert.equal(vars(result)['store'], codeLocation(box, file, { mode: 'folder', folder: stable }).storageRoot, 'store');
+      });
+
+      for (const [what, mode, fileOf] of CASES) {
+        it(`HK-55: checkpoint writes nothing into a storage folder locate found but nobody confirmed, and names the file, for ${what}`, () => {
+          const box = makeBox();
+          hostFolder(box, 'Code');
+          const file = fileOf(box);
+          writeFile(file, 'agent copy\n');
+          const before = treeOf(box.dir);
+          const result = run(box, [...zipParts({ root: box.root, file, mode, folder: '' }), guidePart('checkpoint'), show('vname')], { shell });
+          assert.deepEqual(treeOf(box.dir), before, `the block wrote: ${output(result, 'checkpoint').stdout}`);
+          assert.equal(vars(result)['vname'], '', 'vname names a checkpoint');
+          const printed = printedText(result, 'checkpoint');
+          assert.match(printed, /not confirmed/, printed);
+          assert.ok(printed.includes(file), `the refusal does not name ${file}:\n${printed}`);
+        });
+      }
+
+      it('HK-55: deleted-restore restores nothing from a storage folder locate found but nobody confirmed, and names the file', async () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        const file = path.join(box.root, 'src', 'gone.ts');
+        await keep(coreFor(box, { mode: 'folder', folder: stable }), file, past(0), 'gone\n');
+        const before = treeOf(box.dir);
+        const result = run(box, [...zipParts({ root: box.root, file, mode: 'folder', folder: '' }), guidePart('deleted-restore')], { shell });
+        assert.ok(!fs.existsSync(file), 'the file was restored from a storage folder nobody confirmed');
+        assert.deepEqual(treeOf(box.dir), before, 'the block wrote something');
+        const printed = printedText(result, 'deleted-restore');
+        assert.match(printed, /not confirmed/, printed);
+        assert.ok(printed.includes(file), `the refusal does not name ${file}:\n${printed}`);
+      });
+
+      it('HK-55: cleanup deletes nothing in a storage folder locate found but nobody confirmed, and names the version', () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'agent copy\n');
+        const located = { root: box.root, file, mode: 'folder' as const, folder: '' };
+        const result = run(
+          box,
+          [...zipParts({ ...located, folder: stable }), guidePart('checkpoint'), show('vname'), ...setAndLocate(located), guidePart('cleanup')],
+          { shell },
+        );
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', `no checkpoint in Code's folder named by folder: ${output(result, 'checkpoint').stdout}`);
+        const written = path.join(codeLocation(box, file, { mode: 'folder', folder: stable }).versionDir, vname);
+        assert.ok(fs.existsSync(written), 'the checkpoint was deleted');
+        assert.ok(fs.existsSync(written + META_SUFFIX), 'its sidecar was deleted');
+        const printed = printedText(result, 'cleanup');
+        assert.match(printed, /not confirmed/, printed);
+        assert.ok(printed.includes(vname), `the refusal does not name ${vname}:\n${printed}`);
+      });
+
+      it('HK-55: checkpoint refuses in a found storage folder, then writes there once folder is set to it and locate runs again', async () => {
+        const box = makeBox();
+        const stable = hostFolder(box, 'Code');
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'agent copy\n');
+        const result = run(
+          box,
+          [
+            ...zipParts({ root: box.root, file, mode: 'folder', folder: '' }),
+            guidePart('checkpoint'),
+            showAs('refused', 'vname', 'sf_found'),
+            assign({ folder: stable }),
+            guidePart('locate'),
+            showAs('confirmed', 'sf_found'),
+            guidePart('checkpoint'),
+            show('vname'),
+          ],
+          { shell },
+        );
+        assert.equal(vars(result, 'refused')['vname'], '', 'the first checkpoint wrote into the found folder');
+        assert.equal(vars(result, 'refused')['sf_found'], stable, 'locate did not keep the found folder');
+        assert.equal(vars(result, 'confirmed')['sf_found'], '', 'locate with folder set kept sf_found');
+        const vname = vars(result)['vname'] ?? '';
+        assert.notEqual(vname, '', 'the checkpoint after folder was set wrote nothing');
+        const agent = (await coreFor(box, { mode: 'folder', folder: stable }).listVersions(file)).find((version) => version.source === 'agent');
+        assert.equal(agent?.versionPath, path.join(codeLocation(box, file, { mode: 'folder', folder: stable }).versionDir, vname));
+      });
 
       /** Under HOME: no storage folder of any VS Code build, or two of them. */
       const UNKNOWN: readonly (readonly [string, (box: Box) => void])[] = [
@@ -1887,7 +1981,7 @@ for (const shell of shells()) {
         const result = run(
           box,
           [
-            ...zipParts(located),
+            ...zipParts({ ...located, folder: stable }),
             guidePart('checkpoint'),
             show('vname'),
             rawPart('second build', `mkdir -p ${shQuote(insiders)}`),
@@ -1897,7 +1991,7 @@ for (const shell of shells()) {
           { shell },
         );
         const vname = vars(result)['vname'] ?? '';
-        assert.notEqual(vname, '', `no checkpoint while only Code's folder was there: ${output(result, 'checkpoint').stdout}`);
+        assert.notEqual(vname, '', `no checkpoint in Code's folder named by folder: ${output(result, 'checkpoint').stdout}`);
         const written = path.join(codeLocation(box, file, { mode: 'folder', folder: stable }).versionDir, vname);
         assert.ok(fs.existsSync(written), 'the checkpoint was deleted');
         assert.ok(fs.existsSync(written + META_SUFFIX), 'its sidecar was deleted');

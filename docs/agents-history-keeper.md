@@ -30,7 +30,7 @@ folder=                            # historyKeeper.storage.folder, empty when it
 
 Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and `store` and `store_vdir`, which keep the real storage root and version folder while `hist` and `vdir` point into a view. It also defines three helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the plain versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file.
 
-With `folder` empty, the storage folder is the extension's folder in the global storage of the VS Code that runs, and its path depends on the build and the user data folder (Rule 5). A file in the project in `project` mode doesn't need it. In `folder` mode, and for a file outside the project, the block looks for it in the app-data folder of the system (`*/User/globalStorage/...`, so Insiders builds are found) and in `~/.vscode-server/data`. When exactly one exists, the block uses it and prints `storage folder:` and its path. When none or several exist, it prints that the storage folder is unknown, lists the ones it found, and leaves `hist`, `vdir`, `store` and `store_vdir` empty. Then ask the user which folder is the active one, set `folder` to it and run `locate` again. The writing blocks (`checkpoint`, `deleted-restore` and `cleanup`) refuse and write nothing while `store` is empty.
+With `folder` empty, the storage folder is the extension's folder in the global storage of the VS Code that runs, and its path depends on the build and the user data folder (Rule 5). A file in the project in `project` mode doesn't need it. In `folder` mode, and for a file outside the project, the block looks for it in the app-data folder of the system (`*/User/globalStorage/...`, so Insiders builds are found) and in `~/.vscode-server/data`. When exactly one exists, the block uses it for reading and prints `storage folder:` and its path, then `not confirmed:`. It may be a build that no longer runs, while VS Code runs with a custom user data folder, so the block keeps it in `sf_found`, and the writing blocks refuse while `sf_found` is set. Ask the user whether VS Code keeps its history there, set `folder` to it and run `locate` again: that clears `sf_found`. The storage folder in use is `sf`, and `locate` never changes `folder`. When none or several exist, it prints that the storage folder is unknown, lists the ones it found, and leaves `hist`, `vdir`, `store` and `store_vdir` empty. Then ask the user which folder is the active one, set `folder` to it and run `locate` again. The writing blocks (`checkpoint`, `deleted-restore` and `cleanup`) refuse and write nothing while `store` is empty.
 
 <!-- sh: locate -->
 ```sh
@@ -59,8 +59,10 @@ case $file in
 esac
 
 # an empty folder is the global storage folder of the VS Code that runs. Its path depends on the build (Code, Code - Insiders)
-# and on the user data folder, so look for it and use it only when exactly one exists
-sf_unknown=
+# and on the user data folder, so look for it and use it only when exactly one exists. A folder found that way may be a
+# stale build's while VS Code runs with a custom user data folder: it is for reading, and sf_found keeps the writing blocks
+# from writing there until folder is set to it. sf is the storage folder in use; folder stays what you set
+sf=$folder; sf_unknown=; sf_found=
 if [ -z "$folder" ] && [ -n "$sf_need" ]; then
   case $(uname -s) in
     Darwin) appdata="$HOME/Library/Application Support" ;;
@@ -68,16 +70,17 @@ if [ -z "$folder" ] && [ -n "$sf_need" ]; then
   esac
   sf_nl='
 '
-  sf_count=0; sf_found=; sf_list=
+  sf_count=0; sf_one=; sf_list=
   for sf_dir in "$appdata"/*/User/globalStorage/virtualvfix.vscode-history-keeper/history \
                 "$HOME/.vscode-server/data/User/globalStorage/virtualvfix.vscode-history-keeper/history"; do
     if [ -d "$sf_dir" ]; then
-      sf_count=$((sf_count + 1)); sf_found=$sf_dir; sf_list="${sf_list}found: ${sf_dir}${sf_nl}"
+      sf_count=$((sf_count + 1)); sf_one=$sf_dir; sf_list="${sf_list}found: ${sf_dir}${sf_nl}"
     fi
   done
   if [ "$sf_count" -eq 1 ]; then
-    folder=$sf_found
-    printf 'storage folder: %s\n' "$folder"
+    sf=$sf_one; sf_found=$sf_one
+    printf 'storage folder: %s\n' "$sf"
+    printf 'not confirmed: ask the user whether the running VS Code keeps its history there, then set folder to it and run locate again before you write\n'
   else
     sf_unknown=yes
     printf 'the storage folder is unknown (%s found): ask the user which one is active, set folder to it and run locate again\n' "$sf_count"
@@ -96,13 +99,13 @@ case $file in
       pname=$(basename "$root" | LC_ALL=C sed 's/[^A-Za-z0-9._-][^A-Za-z0-9._-]*/-/g' | cut -c1-50)
       if [ "$root" = / ]; then pname=; fi
       hash=$(printf %s "$root" | { shasum -a 1 2>/dev/null || sha1sum; } | cut -c1-8)
-      hist="$folder/${pname:-project}-$hash"
+      hist="$sf/${pname:-project}-$hash"
     fi
     vdir="$hist$sub"
     ;;
   *)
     # a file outside the project: _external, in both modes
-    hist="$folder/_external"
+    hist="$sf/_external"
     vdir="$hist${file%/*}"
     ;;
 esac
@@ -616,6 +619,8 @@ if [ -n "$inview" ]; then
   echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
 elif [ -z "$store" ]; then
   echo "the storage folder is unknown, no checkpoint written: $file. Ask the user for it, set folder to it and run locate again."
+elif [ -n "$sf_found" ]; then
+  echo "the storage folder is not confirmed, no checkpoint written: $file. Ask the user whether VS Code keeps its history in $sf_found, set folder to it and run locate again."
 elif awk -v m="$limit_mb" -v s="$size" 'BEGIN { exit !(m > 0 && s > m * 1048576) }'; then
   echo "bigger than maxFileSizeMB, no checkpoint: $file"
 else
@@ -727,6 +732,8 @@ if [ -n "$inview" ]; then
   echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
 elif [ -z "$store" ]; then
   echo "the storage folder is unknown, nothing restored: $file. Ask the user for it, set folder to it and run locate again."
+elif [ -n "$sf_found" ]; then
+  echo "the storage folder is not confirmed, nothing restored: $file. Ask the user whether VS Code keeps its history in $sf_found, set folder to it and run locate again."
 elif [ -e "$file" ] || [ -L "$file" ]; then
   echo "the file exists, nothing restored: $file"
 else
@@ -806,7 +813,7 @@ fi
    | Linux | `~/.config/Code/User/globalStorage/virtualvfix.vscode-history-keeper/history`. `$XDG_CONFIG_HOME` takes the place of `~/.config` when it is set |
    | Windows | `%APPDATA%\Code\User\globalStorage\virtualvfix.vscode-history-keeper\history` |
 
-   The default path depends on the VS Code build and on its user data folder. A build with another name, like Insiders, uses its own name in place of `Code`. A custom user data folder or a remote server keeps the extension's storage elsewhere, for a server under `~/.vscode-server/data`. So confirm which one is active before you trust the table. The `locate` block looks for `*/User/globalStorage/virtualvfix.vscode-history-keeper/history` in the system's app-data folder and for the server's folder, and uses a storage folder only when exactly one exists. When none exists, or more than one does, the folder is unknown: `locate` says so and leaves `hist`, `vdir` and `store` empty, and the writing blocks write nothing. Ask the user which folder the running VS Code uses, set `folder` to it and run `locate` again. Don't pick one yourself.
+   The default path depends on the VS Code build and on its user data folder. A build with another name, like Insiders, uses its own name in place of `Code`. A custom user data folder or a remote server keeps the extension's storage elsewhere, for a server under `~/.vscode-server/data`. So confirm which one is active before you trust the table. The `locate` block looks for `*/User/globalStorage/virtualvfix.vscode-history-keeper/history` in the system's app-data folder and for the server's folder, and uses a storage folder only when exactly one exists, and then only for reading: it prints `not confirmed:`, and the writing blocks write nothing until `folder` is set to it. When none exists, or more than one does, the folder is unknown: `locate` says so and leaves `hist`, `vdir` and `store` empty, and the writing blocks write nothing. Ask the user which folder the running VS Code uses, set `folder` to it and run `locate` again. Don't pick one yourself. A `folder` counts as confirmed only when the user gave it, or when you read it from `historyKeeper.storage.folder` in their settings file; a path you guessed doesn't count.
 6. A file outside every workspace folder has its versions under `<storage folder>/_external/`, in a folder that mirrors the file's full path without its leading `/`: `/home/me/notes/todo.md` has its versions in `<storage folder>/_external/home/me/notes/`. This holds in both modes. On Windows, `C:\x\y` becomes `_external\C\x\y` and `\\server\share\p` becomes `_external\UNC\server\share\p`. Where a file's versions live:
 
    | The file | Folder of its versions |
@@ -883,6 +890,8 @@ fi
       echo 'hist or vdir points into the view: run view-drop first. Nothing written.'
     elif [ -z "$store" ]; then
       echo 'the storage folder is unknown, nothing deleted: ask the user for it, set folder to it and run locate again.'
+    elif [ -n "$sf_found" ]; then
+      echo "the storage folder is not confirmed, nothing deleted: $vdir/$vname. Ask the user whether VS Code keeps its history in $sf_found, set folder to it and run locate again."
     else
       s="$vdir/$vname.meta.json"; v="$vdir/$vname"
       # only the pair the checkpoint block linked in this shell: each name still the staged file it was linked from (-ef),
@@ -1053,7 +1062,7 @@ In `folder` mode, only the folders change. `vdir` is `<storage folder>/alpha-<ha
 ## Checklist
 **Before you finish**:
 
-- [ ] You found the settings (Rule 2), the mode and the storage folder (Rules 3 to 5), or asked the user.
+- [ ] You found the settings (Rule 2), the mode and the storage folder (Rules 3 to 5), or asked the user. You wrote into a storage folder only when the user gave it or their settings file names it, never into one that `locate` only found.
 - [ ] The version folder of each file is the one Rule 6 gives. You checked it with `ls`.
 - [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it, in the folder or in the month's archive.
 - [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note (far under 1,000 characters, where the extension cuts it) and `"source": "agent"`. The sidecar was linked into place before the version.
