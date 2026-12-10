@@ -214,6 +214,11 @@ export class FakeFileSystem implements HistoryFileSystem {
     return file === undefined ? undefined : new Uint8Array(file.data);
   }
 
+  /** The file's mtime, or undefined when there's no file at the path. */
+  mtimeOf(filePath: string): number | undefined {
+    return this.files.get(this.key(filePath))?.mtime;
+  }
+
   /** Whether a file is at the path. */
   isFile(filePath: string): boolean {
     return this.files.has(this.key(filePath));

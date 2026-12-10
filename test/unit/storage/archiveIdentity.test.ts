@@ -6,7 +6,8 @@ import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
 import { splitStoragePath } from '../../../src/core/storage/layout';
 import type { Version } from '../../../src/model';
-import { ALPHA, ALPHA_HASH, BETA, DATA, FALLBACK, harness, localTime, pathsOf, plain, sidecarText, type ArchiveHarness } from './helpers';
+import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
+import { ALPHA, ALPHA_HASH, BETA, DATA, FALLBACK, harness, isStagedCopyOf, localTime, pathsOf, plain, sidecarText, type ArchiveHarness } from './helpers';
 import { holdFirstLock, waitFor } from './intakeFakes';
 
 const SRC = '/w/alpha/src/main.ts';
@@ -390,6 +391,46 @@ describe('HistoryCore archives: two pairs of the same bytes whose long notes dif
       assert.equal(await h.archive.text(ARCHIVE, ENTRY + META), REPLACED_LABEL);
       assert.equal(h.fs.isFile(PLAIN), false);
     });
+  });
+});
+
+describe('HistoryCore archives: a plain copy of an archived version that grows after its stat (HK-37)', () => {
+  const SAME = 'same bytes';
+
+  it('HK-37: lists a plain copy that grew before the listing read it only up to the archived size and one byte more, as a row of its own', async () => {
+    const h = archived();
+    sideBySide(h, SAME, SAME);
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === PLAIN);
+    const versions = await h.core.listVersions(SRC);
+    assert.equal(growth.grownPath(), PLAIN, 'setup: the listing never read the plain copy');
+    assertReadStopsAt(h.fs, PLAIN, SAME.length + 1);
+    assert.deepEqual(pathsOf(versions).sort(), [ARCHIVED, PLAIN].sort());
+  });
+
+  it('HK-37: reads a plain copy that grew before the delete looked at it only up to the archived size and one byte more, and keeps it', async () => {
+    const h = archived();
+    sideBySide(h, SAME, SAME);
+    const row = listed(await h.core.listVersions(SRC), ARCHIVED);
+    h.fs.clearCalls();
+    const growth = growBeforeRead(h.fs, (filePath) => filePath === PLAIN);
+    await h.core.deleteVersions([row]);
+    assert.equal(growth.grownPath(), PLAIN, 'setup: the delete never read the plain copy');
+    assertReadStopsAt(h.fs, PLAIN, SAME.length + 1);
+    assert.equal(h.fs.text(PLAIN), GROWN);
+    assert.equal(await h.archive.names(ARCHIVE), undefined, 'the archived row was not deleted');
+  });
+
+  it('HK-37: reads a claimed plain copy that grew after its stat only up to its identity size and one byte more, and keeps it', async () => {
+    const h = archived();
+    sideBySide(h, SAME, SAME);
+    const row = listed(await h.core.listVersions(SRC), ARCHIVED);
+    const isStaged = isStagedCopyOf(PLAIN);
+    const growth = growBeforeRead(h.fs, (filePath) => isStaged({ op: 'readFile', path: filePath }));
+    await h.core.deleteVersions([row]);
+    const staged = growth.grownPath();
+    assert.ok(staged !== undefined, 'setup: the delete never read the claimed copy');
+    assertReadStopsAt(h.fs, staged, SAME.length + 1);
+    assert.equal(h.fs.text(PLAIN) ?? h.fs.text(staged), GROWN, 'the plain copy that grew was deleted or cut');
   });
 });
 
