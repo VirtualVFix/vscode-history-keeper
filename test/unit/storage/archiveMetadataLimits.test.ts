@@ -371,10 +371,94 @@ describe('HK-38: the sweep of agent checkpoints and the size of a plain sidecar'
     const h = seeded(SIDECAR_LIMIT);
     await h.core.sweep();
     assert.notDeepEqual(
-      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === PLAIN_SIDECAR),
       [],
       'setup: the sidecar was not read',
     );
     assert.deepEqual([h.fs.isFile(PLAIN), h.fs.isFile(PLAIN_SIDECAR), h.fs.isFile(ARCHIVE)], [false, false, true]);
+  });
+});
+
+describe('HK-38: a plain sidecar that grows past 64 KiB after its size was looked at', () => {
+  /** A label that fits, as the stat before the read sees it. */
+  const SMALL = sidecarText({ kind: 'checkpoint', note: 'small when looked at', source: 'agent' });
+  /** What the sidecar holds by the time it is read: a valid label, 1 KiB past the limit. */
+  const GROWN = paddedSidecar(SIDECAR_LIMIT + 1024, 'grew past the limit');
+
+  /** Makes the sidecar grow to `GROWN` right before its next read, whole or bounded. Returns whether that read came. */
+  function growBeforeRead(h: ArchiveHarness): { readonly ran: () => boolean } {
+    let ran = false;
+    h.fs.onNext(
+      ['readFile', 'readFileUpTo'],
+      (call) => call.path === PLAIN_SIDECAR,
+      () => {
+        ran = true;
+        h.fs.writeOutside(PLAIN_SIDECAR, GROWN);
+      },
+    );
+    return { ran: () => ran };
+  }
+
+  /** Fails unless the sidecar was never read whole, and every bounded read of it asked for and gave at most 64 KiB and one byte. */
+  function assertReadUpToLimit(h: ArchiveHarness): void {
+    assert.deepEqual(
+      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      [],
+      'the sidecar was read whole',
+    );
+    const reads = h.fs.boundedReadsOf(PLAIN_SIDECAR);
+    assert.ok(reads.length > 0, 'the sidecar was never read with a bound');
+    for (const read of reads) {
+      assert.ok(read.limit <= SIDECAR_LIMIT + 1, `a read asked for ${read.limit} bytes`);
+      assert.ok(read.returned <= SIDECAR_LIMIT + 1, `a read gave ${read.returned} bytes`);
+    }
+  }
+
+  it('HK-38: reads at most 64 KiB and one byte of it while listing the project, and gives the version the default label', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', SMALL);
+    const hook = growBeforeRead(h);
+    const listed = await listedInProject(h, PLAIN);
+    assert.equal(hook.ran(), true, 'setup: the sidecar was never read');
+    assertReadUpToLimit(h);
+    assertDefaultLabel(listed);
+  });
+
+  it('HK-38: reads at most 64 KiB and one byte of it in the Current File listing, and gives the version the default label', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main', SMALL);
+    const hook = growBeforeRead(h);
+    const listed = await listedForMain(h, PLAIN);
+    assert.equal(hook.ran(), true, 'setup: the sidecar was never read');
+    assertReadUpToLimit(h);
+    assertDefaultLabel(listed);
+  });
+
+  it('HK-38: reads at most 64 KiB and one byte of it while the sweep looks for agent labels, and leaves the pair plain', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main, agent', SMALL, NOW - 60_000);
+    const hook = growBeforeRead(h);
+    await h.core.sweep();
+    assert.equal(hook.ran(), true, 'setup: the sidecar was never read');
+    assertReadUpToLimit(h);
+    assert.deepEqual([h.fs.isFile(PLAIN), h.fs.text(PLAIN_SIDECAR), h.fs.isFile(ARCHIVE)], [true, GROWN, false]);
+  });
+
+  it('HK-38: reads at most 64 KiB and one byte of a plain twin\'s sidecar when its archived row is deleted, and keeps the twin', async () => {
+    const h = archived();
+    writePlain(h, PLAIN, 'main, archived', SMALL);
+    h.archive.plant(ARCHIVE, [
+      { name: ENTRY, data: 'main, archived' },
+      { name: ENTRY + META, data: SMALL },
+    ]);
+    const row = await listedForMain(h, ARCHIVED);
+    assert.ok(row !== undefined, 'setup: the archived row is not listed');
+    h.fs.clearCalls();
+    const hook = growBeforeRead(h);
+    await h.core.deleteVersions([row]);
+    assert.equal(hook.ran(), true, 'setup: the delete never read the twin\'s sidecar');
+    assertReadUpToLimit(h);
+    assert.equal(h.fs.text(PLAIN), 'main, archived');
+    assert.equal(h.fs.text(PLAIN_SIDECAR), GROWN);
   });
 });
