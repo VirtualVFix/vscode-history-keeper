@@ -249,3 +249,83 @@ describe('HistoryCore archives: a held save and another window checkpoint of the
     assert.deepEqual(JSON.parse(await h.archive.text(ARCHIVE, HELD_ENTRY + META)), { kind: 'save' });
   });
 });
+
+describe('HistoryCore archives: a checkpoint committed into an older part after the held save looked at it (HK-33)', () => {
+  const PART_1_META = JSON.stringify({ kind: 'checkpoint', note: 'in part 1', source: 'agent' }, null, 2) + '\n';
+
+  /**
+   * Arms `commit` to run once, when the first store releases the lock of `archivePath`: after its held write landed
+   * there, and so after it looked at the other parts of the month, and before it removes that second from them.
+   */
+  function commitBeforeRelease(h: ArchiveHarness, archivePath: string, commit: () => Promise<void>): CommitHook {
+    const hook: CommitHook = { ran: false };
+    const lockPath = lockPathOf(archivePath);
+    const previous = h.archive.files.before;
+    h.archive.files.before = async (call) => {
+      if (!hook.ran && call.op === 'rename' && call.path === lockPath) {
+        hook.ran = true;
+        await commit();
+      }
+      await previous?.(call);
+    };
+    return hook;
+  }
+
+  /** The other window's own write of `HELD_ENTRY` into part 1, with `sidecar` as its label, as a window whose look at the month predates part 2 makes it. */
+  async function commitIntoPart1(h: ArchiveHarness, data: string, sidecar: string): Promise<void> {
+    await h.archive.otherWindow().update(ARCHIVE, (w) =>
+      w.append(
+        [
+          { name: HELD_ENTRY, data: utf8(data), mtimeMs: NOW + 2 * SECOND },
+          { name: HELD_ENTRY + META, data: utf8(sidecar), mtimeMs: NOW + 2 * SECOND },
+        ],
+        'fail',
+      ),
+    );
+  }
+
+  /** Part 1 with another file's version, part 2 with an older version of main, and a plain save held for second 2. */
+  async function heldIntoPart2(): Promise<ArchiveHarness> {
+    const h = harness({ archive: true, settings: { mergeWindow: W } });
+    h.archive.plant(ARCHIVE, [{ name: 'src/util_20261201090000.ts', data: 'util' }]);
+    h.archive.plant(PART_2, [{ name: 'src/main_20261203090000.ts', data: 'older main' }]);
+    savedVersion(await requestAt(h, NOW, 'a'));
+    assert.deepEqual(plain(await requestAt(h, NOW + 2 * SECOND + 400, 'held text')), { saved: false, reason: 'deferred' });
+    return h;
+  }
+
+  it('HK-33: keeps the checkpoint, its note and its source when it lands in part 1 after the held save looked there', async () => {
+    const h = await heldIntoPart2();
+    const hook = commitBeforeRelease(h, PART_2, () => commitIntoPart1(h, 'checkpoint in part 1', PART_1_META));
+    await endWindow(h);
+    assert.ok(hook.ran, 'the other window committed its checkpoint after the held write looked at part 1');
+    assert.equal(await h.archive.text(PART_2, HELD_ENTRY), 'held text', 'the held save should have landed in part 2');
+    assert.ok(await holds(h, ARCHIVE, HELD_ENTRY), `part 1 lost the checkpoint: ${JSON.stringify(await h.archive.names(ARCHIVE))}`);
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'checkpoint in part 1');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY + META), PART_1_META);
+  });
+
+  it('HK-33: keeps the entry in part 1 when its label can not be read under the lock', async () => {
+    const h = await heldIntoPart2();
+    const hook = commitBeforeRelease(h, PART_2, async () => {
+      await commitIntoPart1(h, 'checkpoint in part 1', PART_1_META);
+      const sidecar = (await h.archive.directory(ARCHIVE))?.entries.find((entry) => entry.name === HELD_ENTRY + META);
+      assert.ok(sidecar !== undefined, 'setup: part 1 should hold the sidecar entry');
+      h.archive.files.failWhere('read', (call) => call.path === ARCHIVE && call.position === sidecar.offset);
+    });
+    await endWindow(h);
+    assert.ok(hook.ran, 'the other window committed its checkpoint after the held write looked at part 1');
+    assert.ok(await holds(h, ARCHIVE, HELD_ENTRY), `part 1 lost the entry: ${JSON.stringify(await h.archive.names(ARCHIVE))}`);
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY), 'checkpoint in part 1');
+    assert.equal(await h.archive.text(ARCHIVE, HELD_ENTRY + META), PART_1_META);
+  });
+
+  it('HK-33: still removes a plain save of that second that lands in part 1 after the held save looked there', async () => {
+    const h = await heldIntoPart2();
+    const hook = commitBeforeRelease(h, PART_2, () => commitIntoPart1(h, 'plain save in part 1', JSON.stringify({ kind: 'save' }, null, 2) + '\n'));
+    await endWindow(h);
+    assert.ok(hook.ran, 'the other window committed its save after the held write looked at part 1');
+    assert.equal(await holds(h, ARCHIVE, HELD_ENTRY), false, 'part 1 should no longer hold the replaced save');
+    assert.equal(await h.archive.text(PART_2, HELD_ENTRY), 'held text');
+  });
+});
