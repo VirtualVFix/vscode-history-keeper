@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { folderRootName } from '../../../src/core/storage/layout';
 import { MAX_SIDECAR_BYTES } from '../../../src/core/storage/sidecar';
 import { FakeFileSystem } from './fakeFileSystem';
-import { assertReadStopsAt, growBeforeRead, GROWN } from './growingFiles';
+import { assertReadStopsAt, growAllBeforeRead, growBeforeRead, GROWN } from './growingFiles';
 import { ALPHA, ALPHA_HASH, DATA, harness, isStagedCopyOf, sidecarText, utf8, type Harness } from './helpers';
 
 const HIST = '/w/alpha/.history';
@@ -256,6 +256,91 @@ describe('HistoryCore: a clash when two history folders merge (HK-06)', () => {
     assert.equal(h.fs.text(`${oldRoot}/src/main_${T1}.ts.meta.json`), OTHER_NOTE);
     assert.ok(warnedAbout(h, `${oldRoot}/src/main_${T1}.ts`, `${ALPHA_ROOT}/src/main_${T1}.ts`), JSON.stringify(h.log.warnings));
   });
+});
+
+describe('HistoryCore: two files compared with each other that both grow after the stat, with the same first bytes (HK-37)', () => {
+  const NOTES_FROM = `${HIST}/src/notes.txt`;
+  const NOTES_TO = `${HIST}/lib/notes.txt`;
+
+  /** Each site that compares a file at the old name with the one at the new name, and how to reach it. */
+  const SITES = [
+    {
+      site: 'the version of a pair at the new name (folderMove sameVersionPair, from moveVersionPair)',
+      from: MAIN_T1,
+      to: APP_T1,
+      text: 'same bytes',
+      seed: (h: Harness): void => seedSameSecondPairs(h),
+      move: (h: Harness): Promise<unknown> => h.core.moveHistory(MAIN, APP),
+      gone: (h: Harness): boolean => h.fs.text(MAIN_T1) === undefined && h.fs.text(`${MAIN_T1}.meta.json`) === undefined,
+      warned: [MAIN_T1, APP_T1],
+    },
+    {
+      site: 'the label of a pair at the new name (folderMove sameVersionPair, from moveVersionPair)',
+      from: `${MAIN_T1}.meta.json`,
+      to: `${APP_T1}.meta.json`,
+      text: CHECKPOINT,
+      seed: (h: Harness): void => seedSameSecondPairs(h),
+      move: (h: Harness): Promise<unknown> => h.core.moveHistory(MAIN, APP),
+      gone: (h: Harness): boolean => h.fs.text(MAIN_T1) === undefined && h.fs.text(`${MAIN_T1}.meta.json`) === undefined,
+      warned: [MAIN_T1, APP_T1],
+    },
+    {
+      site: 'a file that is no version, met by a folder merge (folderMove moveOntoFile)',
+      from: NOTES_FROM,
+      to: NOTES_TO,
+      text: 'same notes',
+      seed: (h: Harness): void => {
+        h.fs.writeOutside(NOTES_FROM, 'same notes');
+        h.fs.writeOutside(NOTES_TO, 'same notes');
+        h.fs.mkdirOutside('/w/alpha/lib');
+      },
+      move: (h: Harness): Promise<unknown> => h.core.moveHistory('/w/alpha/src', '/w/alpha/lib'),
+      gone: (h: Harness): boolean => h.fs.text(NOTES_FROM) === undefined,
+      warned: [NOTES_FROM, NOTES_TO],
+    },
+  ] as const;
+
+  /** main.ts is renamed to app.ts, whose deleted file left a pair with the same bytes and label in the same second. */
+  function seedSameSecondPairs(h: Harness): void {
+    h.fs.writeOutside(MAIN_T1, 'same bytes');
+    h.fs.writeOutside(`${MAIN_T1}.meta.json`, CHECKPOINT);
+    h.fs.writeOutside(APP_T1, 'same bytes');
+    h.fs.writeOutside(`${APP_T1}.meta.json`, CHECKPOINT);
+    h.fs.writeOutside(APP, 'renamed');
+  }
+
+  for (const { site, from, to, text, seed, move, gone, warned } of SITES) {
+    it(`keeps both exact files when both grow past the measured size and one byte with the same first bytes: ${site}`, async () => {
+      const h = harness();
+      seed(h);
+      // Far past the measured size and one byte, the same up to the last byte: a read capped there sees no difference.
+      const shared = `${text}${'x'.repeat(4096)}`;
+      const grownFrom = `${shared}A`;
+      const grownTo = `${shared}B`;
+      const grew = growAllBeforeRead(
+        h.fs,
+        new Map([
+          [from, grownFrom],
+          [to, grownTo],
+        ]),
+        // The compare's own read, after its stats: the measured size and one byte.
+        utf8(text).byteLength + 1,
+      );
+      await move(h);
+      assert.ok(grew(), `setup: the compare never read ${from} or ${to} up to the measured size and one byte`);
+      assert.equal(h.fs.text(from), grownFrom, `${from} went, or changed, although the file at the new name differs`);
+      assert.equal(h.fs.text(to), grownTo);
+      assert.ok(warnedAbout(h, ...warned), JSON.stringify(h.log.warnings));
+    });
+
+    it(`still drops the source of an equal pair that doesn't change: ${site}`, async () => {
+      const h = harness();
+      seed(h);
+      await move(h);
+      assert.ok(gone(h), `the equal source at ${from} stayed`);
+      assert.equal(h.fs.text(to), text);
+    });
+  }
 });
 
 describe('HistoryCore: a clash with a version whose name differs only in case, on a case-insensitive disk (HK-06)', () => {

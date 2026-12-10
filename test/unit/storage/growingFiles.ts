@@ -38,6 +38,27 @@ export function growBeforeRead(fs: FakeFileSystem, match: (filePath: string) => 
 }
 
 /**
+ * Replaces each file of `grown` with its new text, all at once and once, right before the first read (whole or bounded)
+ * of any of them: after the stats that measured them. With `limit`, only a bounded read that asks for that many bytes
+ * counts, so an earlier read with another purpose (a listing's) doesn't set it off. Keeps each file's mtime. For two
+ * files compared with each other that both grow. Gives whether the growth happened.
+ */
+export function growAllBeforeRead(fs: FakeFileSystem, grown: ReadonlyMap<string, string>, limit?: number): () => boolean {
+  let done = false;
+  fs.onNext(
+    ['readFile', 'readFileUpTo'],
+    (call) => grown.has(call.path) && (limit === undefined || call.limit === limit),
+    () => {
+      done = true;
+      for (const [filePath, text] of grown) {
+        fs.writeOutside(filePath, text, fs.mtimeOf(filePath));
+      }
+    },
+  );
+  return () => done;
+}
+
+/**
  * Fails unless every read of `filePath` stopped at `limit` bytes: none read the file whole, at least one ran, each asked
  * for at most `limit`, and none gave more.
  */
