@@ -1,6 +1,6 @@
 // Version sidecars: lenient reading, the exact text written, and when a version needs one.
 import * as assert from 'node:assert/strict';
-import { needsSidecar, parseSidecar, serializeSidecar, type SidecarResult } from '../../../src/core/storage/sidecar';
+import { needsSidecar, parseSidecar, sameMeta, serializeSidecar, type SidecarResult } from '../../../src/core/storage/sidecar';
 import { VERSION_KINDS, type VersionMeta } from '../../../src/model';
 import { plain } from './helpers';
 
@@ -166,4 +166,43 @@ describe('storage sidecar: needsSidecar', () => {
       assert.equal(needsSidecar(kind), true);
     });
   }
+});
+
+describe('storage sidecar: a note longer than the part that is shown (HK-35)', () => {
+  /** 1,000 code points, the most of a note that is kept and shown. */
+  const SHOWN = '𝒜'.repeat(500) + 'b'.repeat(500);
+
+  /** The meta of a checkpoint sidecar with `note`. */
+  function withNote(note: string): VersionMeta {
+    return parsedMeta(JSON.stringify({ kind: 'checkpoint', note }));
+  }
+
+  /** The digest of the whole note a parsed meta carries, if any. */
+  function digestOf(meta: VersionMeta): unknown {
+    return (meta as { readonly noteDigest?: unknown }).noteDigest;
+  }
+
+  it('HK-35: gives a cut note the SHA-256 of the whole trimmed note', () => {
+    assert.match(String(digestOf(withNote(`${SHOWN} and more`))), /^[0-9a-f]{64}$/);
+  });
+
+  it('HK-35: gives a note of exactly 1,000 code points no digest', () => {
+    assert.equal(digestOf(withNote(SHOWN)), undefined);
+  });
+
+  it('HK-35: gives a short note no digest', () => {
+    assert.equal(digestOf(withNote('before refactor')), undefined);
+  });
+
+  it('HK-35: calls two notes different when they differ only after 1,000 code points', () => {
+    assert.equal(sameMeta(withNote(`${SHOWN} one`), withNote(`${SHOWN} two`)), false);
+  });
+
+  it('HK-35: calls a note of exactly 1,000 code points different from a longer one that starts with it', () => {
+    assert.equal(sameMeta(withNote(SHOWN), withNote(`${SHOWN} more`)), false);
+  });
+
+  it('HK-35: calls two long notes the same when the whole notes are', () => {
+    assert.equal(sameMeta(withNote(`${SHOWN} same`), withNote(`  ${SHOWN} same \n`)), true);
+  });
 });
