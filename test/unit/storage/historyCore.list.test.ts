@@ -60,7 +60,7 @@ describe('HistoryCore.listVersions', () => {
     h.fs.writeOutside(mainAt(T1), 'a');
     h.fs.writeOutside(mainAt(T2), 'b');
     await h.core.listVersions(SRC);
-    assert.deepEqual(h.fs.callsOf('readFile'), []);
+    assert.deepEqual(h.fs.callsOf('readFile', 'readFileUpTo'), []);
   });
 
   it('ignores names that are not versions of this file', async () => {

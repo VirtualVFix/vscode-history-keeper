@@ -56,7 +56,7 @@ function writeCheckpoints(fs: FakeFileSystem, count: number, step: number, newes
 /** The sidecars read since the call log was last cleared. */
 function sidecarReads(h: Harness): string[] {
   return h.fs
-    .callsOf('readFile')
+    .callsOf('readFile', 'readFileUpTo')
     .map((call) => call.path)
     .filter((filePath) => filePath.endsWith('.meta.json'));
 }

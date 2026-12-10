@@ -108,7 +108,7 @@ describe('HK-38: plain sidecars larger than 64 KiB', () => {
     writePlain(h, PLAIN, 'main', paddedSidecar(SIDECAR_LIMIT + 1));
     await h.core.listFiles(ALPHA);
     assert.deepEqual(
-      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === PLAIN_SIDECAR),
       [],
     );
   });
@@ -356,7 +356,7 @@ describe('HK-38: the sweep of agent checkpoints and the size of a plain sidecar'
     const h = seeded(SIDECAR_LIMIT + 1);
     await h.core.sweep();
     assert.deepEqual(
-      h.fs.callsOf('readFile').filter((call) => call.path === PLAIN_SIDECAR),
+      h.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === PLAIN_SIDECAR),
       [],
     );
   });

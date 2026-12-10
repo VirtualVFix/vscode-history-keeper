@@ -468,8 +468,8 @@ export class ArchiveIntake {
       return false;
     }
     try {
-      const bytes = await this.deps.fs.readFile(sidecarPath);
-      // A file that grew between the stat and the read is still not parsed.
+      // A file that grew since the stat is read no further than one byte past the limit, and is not parsed.
+      const bytes = await this.deps.fs.readFileUpTo(sidecarPath, MAX_SIDECAR_BYTES + 1);
       return bytes.byteLength <= MAX_SIDECAR_BYTES && isAgentLabel(bytes);
     } catch {
       return false;

@@ -688,7 +688,8 @@ export class ArchiveStore {
     if (stat.type !== 'file' || stat.size > MAX_SIDECAR_BYTES) {
       return undefined;
     }
-    const bytes = await fs.readFile(sidecarPath);
+    // A file that grew since the stat is read no further than one byte past the limit.
+    const bytes = await fs.readFileUpTo(sidecarPath, MAX_SIDECAR_BYTES + 1);
     if (bytes.byteLength > MAX_SIDECAR_BYTES) {
       return undefined;
     }

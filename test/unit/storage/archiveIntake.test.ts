@@ -2273,7 +2273,7 @@ describe('HK-37: a migration batch is bounded by bytes', () => {
     const rig = seeded();
     await migrateRig(rig);
     assert.deepEqual(
-      rig.fs.callsOf('readFile').filter((call) => call.path === BIG),
+      rig.fs.callsOf('readFile', 'readFileUpTo').filter((call) => call.path === BIG),
       [],
     );
   });
@@ -2394,10 +2394,10 @@ function betweenSelectionAndLoad(h: ArchiveHarness, versionPath: string, action:
   let selected = false;
   let ran = false;
   h.fs.onNext(
-    ['stat', 'readFile'],
+    ['stat', 'readFile', 'readFileUpTo'],
     (call) => {
       if (!selected) {
-        selected = call.op === 'readFile' && call.path === versionPath + META;
+        selected = (call.op === 'readFile' || call.op === 'readFileUpTo') && call.path === versionPath + META;
         return false;
       }
       return call.path === versionPath || call.path === versionPath + META;

@@ -34,8 +34,8 @@ export async function readMeta(deps: FolderDeps, sidecarPath: string): Promise<V
       deps.log.debug(`Didn't read the sidecar ${sidecarPath}: it is larger than ${MAX_SIDECAR_BYTES} bytes.`);
       return { kind: 'save' };
     }
-    const bytes = await deps.fs.readFile(sidecarPath);
-    // A file that grew between the stat and the read is still not parsed.
+    // Bounded by the limit, not by the stat: a file that grew since is read no further than one byte past it, and not parsed.
+    const bytes = await deps.fs.readFileUpTo(sidecarPath, MAX_SIDECAR_BYTES + 1);
     if (bytes.byteLength > MAX_SIDECAR_BYTES) {
       deps.log.debug(`Didn't use the sidecar ${sidecarPath}: it is larger than ${MAX_SIDECAR_BYTES} bytes.`);
       return { kind: 'save' };
