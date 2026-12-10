@@ -81,9 +81,9 @@ import {
   type ParsedVersionName,
 } from './names';
 import { readProjectFile, writeProjectFile } from './projectFile';
-import { exceedsSizeLimit, newestFirst, selectPurge } from './rules';
+import { exceedsSizeLimit, newestFirst, selectPurge, sizeLimitBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
-import { needsSidecar, serializeSidecar } from './sidecar';
+import { MAX_SIDECAR_BYTES, needsSidecar, serializeSidecar } from './sidecar';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
 import { ArchiveUnpacker, emptyTally } from './unpack';
 import { foldFolder } from './volume';
@@ -2091,7 +2091,8 @@ export class HistoryCore {
 
   /**
    * The bytes to save: `request.content`, else the source file's. The size limit is checked against the stat before
-   * reading, so a file that is too large is never read.
+   * reading, so a file that is too large is never read, and one that grows past it after the stat is read no further than
+   * one byte past the limit.
    */
   private async contentToSave(sourcePath: string, request: SaveRequest, maxFileSizeMB: number): Promise<Uint8Array | 'missing' | 'tooLarge'> {
     const tooLarge = (size: number): boolean => exceedsSizeLimit(size, maxFileSizeMB);
@@ -2104,7 +2105,8 @@ export class HistoryCore {
       if (tooLarge(stat.size)) {
         return 'tooLarge';
       }
-      content = await this.fs.readFile(sourcePath);
+      const limit = sizeLimitBytes(maxFileSizeMB);
+      content = limit === undefined ? await this.fs.readFile(sourcePath) : await this.fs.readFileUpTo(sourcePath, limit + 1);
     }
     return tooLarge(content.byteLength) ? 'tooLarge' : content;
   }
@@ -2134,7 +2136,14 @@ export class HistoryCore {
       await deleteIfFile(this.folderDeps, sidecarPath);
       return;
     }
-    const previousSidecar = (await this.fs.stat(sidecarPath)) === undefined ? undefined : await this.fs.readFile(sidecarPath).catch(() => undefined);
+    // A sidecar over the limit is no label (it reads as `save`), so none is put back for it, and it is read no further.
+    const previousSidecar =
+      (await this.fs.stat(sidecarPath)) === undefined
+        ? undefined
+        : await this.fs
+            .readFileUpTo(sidecarPath, MAX_SIDECAR_BYTES + 1)
+            .then((bytes) => (bytes.byteLength > MAX_SIDECAR_BYTES ? undefined : bytes))
+            .catch(() => undefined);
     try {
       await this.fs.writeFile(sidecarPath, new TextEncoder().encode(serializeSidecar(meta)));
       await this.writeThenRename(dir, versionName, content);

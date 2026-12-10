@@ -6,6 +6,7 @@ import { fileHolds, sameFileBytes } from './fileBytes';
 import type { ListedEntryType } from './fileSystem';
 import { isInside } from './layout';
 import { parseVersionFileName, tempFileName } from './names';
+import { MAX_SIDECAR_BYTES } from './sidecar';
 import { deleteIfFile } from './safeDelete';
 import type { FolderDeps } from './versionFolder';
 
@@ -114,6 +115,7 @@ export async function moveFile(deps: FolderDeps, from: string, to: string): Prom
     }
     let data: Uint8Array;
     try {
+      // Read whole on purpose: a copy needs every byte, and no stat sets a size to stop at.
       data = await fs.readFile(from);
     } catch {
       // Nothing to copy either: the rename's error says why the move failed.
@@ -251,6 +253,7 @@ export async function existingAt(
  * - Any other version at `to`: the source pair stays where it is, with a warning that names both paths, and `from` is
  *   added to `ctx.left`.
  * - A folder or a link where the version or its sidecar would go: the pair stays, as above.
+ * - A sidecar larger than `MAX_SIDECAR_BYTES`: the pair stays, as above, and the sidecar is read no further than that.
  * - Something arrives at the version's new name after the destination was listed: the move finds it taken, takes its
  *   sidecar copy back (it would label what arrived), and the pair stays, as above. A different label already there when
  *   the rollback looks stays where it is; one that arrives after the look is parked under a temp name with a warning.
@@ -299,7 +302,11 @@ export async function moveVersionPair(deps: FolderDeps, from: string, to: string
     }
     return 'moved';
   }
-  const label = await fs.readFile(from + META_SUFFIX);
+  // A label over the limit is read no further: it is no label a listing reads, and copying it would mean loading it whole.
+  const label = await fs.readFileUpTo(from + META_SUFFIX, MAX_SIDECAR_BYTES + 1);
+  if (label.byteLength > MAX_SIDECAR_BYTES) {
+    return leave(deps, ctx, from, `its label is larger than ${MAX_SIDECAR_BYTES / 1024} KiB.`);
+  }
   if ((await placeNew(deps, to + META_SUFFIX, label)) === 'taken') {
     // Never replaced: it belongs to a version of another history, which arrived after the destination was listed.
     return leave(deps, ctx, from, `${to + META_SUFFIX} was taken meanwhile.`);
