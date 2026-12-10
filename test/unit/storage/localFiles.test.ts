@@ -4,7 +4,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createNewFile, NODE_CREATE_STEPS, readUpTo, type CreateSteps } from '../../../src/storage/localFiles';
+import { createNewFile, NODE_CREATE_STEPS, readUpTo, readUpToWith, type CreateSteps, type ReadSteps } from '../../../src/storage/localFiles';
 
 describe('localFiles: readUpTo', () => {
   let tempDir = '';
@@ -52,6 +52,115 @@ describe('localFiles: readUpTo', () => {
 
   it('HK-37: rejects for a missing file', async () => {
     await assert.rejects(readUpTo(path.join(tempDir, 'missing.bin'), 10), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+  });
+});
+
+describe('localFiles: readUpTo reads in bounded chunks, whatever the limit (HK-37)', () => {
+  /** The largest buffer a read may be given: one chunk. */
+  const CHUNK = 64 * 1024;
+
+  /** A file the fake steps read from, and where the last read stopped. */
+  interface FakeHandle {
+    readonly data: Uint8Array;
+    position: number;
+    closed: boolean;
+  }
+
+  /** What one read asked for. */
+  interface RecordedRead {
+    readonly buffer: Uint8Array;
+    readonly offset: number;
+    readonly length: number;
+    readonly returned: number;
+  }
+
+  /**
+   * Steps over `data` in memory that record each read. `perRead` caps the bytes one read gives, as a short read from a
+   * pipe or a network disk does.
+   */
+  function recordingSteps(data: Uint8Array, perRead = Number.POSITIVE_INFINITY): { steps: ReadSteps<FakeHandle>; reads: RecordedRead[]; handle: () => FakeHandle | undefined } {
+    const reads: RecordedRead[] = [];
+    let opened: FakeHandle | undefined;
+    const steps: ReadSteps<FakeHandle> = {
+      open: async () => {
+        opened = { data, position: 0, closed: false };
+        return opened;
+      },
+      read: async (handle, buffer, offset, length) => {
+        const piece = handle.data.subarray(handle.position, handle.position + Math.min(length, perRead));
+        buffer.set(piece, offset);
+        handle.position += piece.byteLength;
+        reads.push({ buffer, offset, length, returned: piece.byteLength });
+        return piece.byteLength;
+      },
+      close: async (handle) => {
+        handle.closed = true;
+      },
+    };
+    return { steps, reads, handle: () => opened };
+  }
+
+  /** `size` bytes counting up from 0, so a cut or a misplaced piece shows. */
+  function bytesOf(size: number): Uint8Array {
+    return Uint8Array.from({ length: size }, (_, i) => i % 251);
+  }
+
+  /**
+   * Fails unless every buffer a read was given is at most one chunk, and all the buffers together hold no more than what
+   * was read and one chunk.
+   */
+  function assertBoundedBuffers(reads: readonly RecordedRead[]): void {
+    const buffers = new Set(reads.map((read) => read.buffer));
+    for (const buffer of buffers) {
+      assert.ok(buffer.byteLength <= CHUNK, `a read was given a buffer of ${buffer.byteLength} bytes, over ${CHUNK}`);
+    }
+    const allocated = [...buffers].reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    const read = reads.reduce((sum, recorded) => sum + recorded.returned, 0);
+    assert.ok(allocated <= read + CHUNK, `buffers of ${allocated} bytes for ${read} bytes read`);
+  }
+
+  it('reads a tiny file with a 4 GiB limit through one chunk-sized buffer, and gives its bytes', async () => {
+    const data = bytesOf(10);
+    const { steps, reads, handle } = recordingSteps(data);
+    assert.deepEqual(await readUpToWith('/tiny.bin', 4 * 1024 * 1024 * 1024, steps), data);
+    assertBoundedBuffers(reads);
+    assert.equal(reads.at(-1)?.returned, 0, 'the read stopped before the end of the file');
+    assert.equal(handle()?.closed, true);
+  });
+
+  it('reads a file across chunk boundaries, in short reads too, and gives its bytes in order', async () => {
+    const data = bytesOf(3 * CHUNK + 1234);
+    for (const perRead of [Number.POSITIVE_INFINITY, 1000]) {
+      const { steps, reads } = recordingSteps(data, perRead);
+      assert.deepEqual(await readUpToWith('/across.bin', 1024 * 1024 * 1024, steps), data, `reads of at most ${perRead} bytes`);
+      assertBoundedBuffers(reads);
+    }
+  });
+
+  it('gives the whole of a file of exactly `limit` bytes, and asks for nothing past it', async () => {
+    const limit = CHUNK + 4464;
+    const data = bytesOf(limit);
+    const { steps, reads } = recordingSteps(data);
+    assert.deepEqual(await readUpToWith('/exact.bin', limit, steps), data);
+    assertBoundedBuffers(reads);
+    assert.equal(
+      reads.reduce((sum, read) => sum + read.length, 0),
+      limit,
+      'the reads asked for more or less than the limit',
+    );
+  });
+
+  it('gives the first `limit` bytes of a larger file, and asks for nothing past them', async () => {
+    const limit = CHUNK + 4464;
+    const data = bytesOf(3 * CHUNK);
+    const { steps, reads } = recordingSteps(data);
+    assert.deepEqual(await readUpToWith('/larger.bin', limit, steps), data.slice(0, limit));
+    assertBoundedBuffers(reads);
+    assert.equal(
+      reads.reduce((sum, read) => sum + read.length, 0),
+      limit,
+      'the reads asked for more or less than the limit',
+    );
   });
 });
 

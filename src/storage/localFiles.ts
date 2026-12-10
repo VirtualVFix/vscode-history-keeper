@@ -6,14 +6,34 @@ import type { FileHandle } from 'node:fs/promises';
 /** Creates a file only where nothing is, a link at the name included. Windows has no O_NOFOLLOW, and O_EXCL never follows a link there either. */
 const CREATE_NEW = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW);
 
+/** The `node:fs` calls of `readUpTo`, one per step, so a test can record what each read asks for. */
+export interface ReadSteps<Handle> {
+  open(path: string): Promise<Handle>;
+  /** Reads at most `length` bytes into `buffer` at `offset`, from where the last read stopped. 0 at the file's end. */
+  read(handle: Handle, buffer: Uint8Array, offset: number, length: number): Promise<number>;
+  close(handle: Handle): Promise<void>;
+}
+
+/** The steps on the disk. */
+export const NODE_READ_STEPS: ReadSteps<FileHandle> = {
+  open: (path) => nodeFs.open(path, 'r'),
+  read: async (handle, buffer, offset, length) => (await handle.read(buffer, offset, length, null)).bytesRead,
+  close: (handle) => handle.close(),
+};
+
 /** The first bytes of the file at `path`, never more than `limit`: reads until it has that many or the file ends. */
-export async function readUpTo(path: string, limit: number): Promise<Uint8Array> {
-  const handle = await nodeFs.open(path, 'r');
+export function readUpTo(path: string, limit: number): Promise<Uint8Array> {
+  return readUpToWith(path, limit, NODE_READ_STEPS);
+}
+
+/** `readUpTo` through the given steps. */
+export async function readUpToWith<Handle>(path: string, limit: number, steps: ReadSteps<Handle>): Promise<Uint8Array> {
+  const handle = await steps.open(path);
   try {
     const buffer = new Uint8Array(Math.max(0, Math.floor(limit)));
     let filled = 0;
     while (filled < buffer.byteLength) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.byteLength - filled, null);
+      const bytesRead = await steps.read(handle, buffer, filled, buffer.byteLength - filled);
       if (bytesRead === 0) {
         break;
       }
@@ -21,7 +41,7 @@ export async function readUpTo(path: string, limit: number): Promise<Uint8Array>
     }
     return filled === buffer.byteLength ? buffer : buffer.slice(0, filled);
   } finally {
-    await handle.close();
+    await steps.close(handle);
   }
 }
 
