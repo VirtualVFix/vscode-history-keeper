@@ -28,7 +28,7 @@ mode=project                       # historyKeeper.storage.mode: project or fold
 folder=                            # historyKeeper.storage.folder, empty when it is empty
 ```
 
-Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and `store` and `store_vdir`, which keep the real storage root and version folder while `hist` and `vdir` point into a view. It also defines three helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the plain versions of `$file`, newest first, and `source_of` gives the source file of a version of a project file.
+Then find where the file's versions live. It sets `hist` (the storage root of the project), `vdir` (the folder with this file's versions), `name` and `ext` (the file name split as the extension splits it), and `store` and `store_vdir`, which keep the real storage root and version folder while `hist` and `vdir` point into a view. It also defines five helpers: `only_versions` reads paths on stdin and prints the ones the extension reads as versions, in one pass, `versions` lists the plain versions of `$file`, newest first, `source_of` gives the source file of a version of a project file, and `own_aside` and `own_back` let the writing blocks remove a file of theirs without ever removing another file that took its name (Rule 10).
 
 With `folder` empty, the storage folder is the extension's folder in the global storage of the VS Code that runs, and its path depends on the build and the user data folder (Rule 5). A file in the project in `project` mode doesn't need it. In `folder` mode, and for a file outside the project, the block looks for it in the app-data folder of the system (`*/User/globalStorage/...`, so Insiders builds are found) and in `~/.vscode-server/data`. When exactly one exists, the block uses it for reading and prints `storage folder:` and its path, then `not confirmed:`. It may be a build that no longer runs, while VS Code runs with a custom user data folder, so the block keeps it in `sf_found`, and the writing blocks refuse while `sf_found` is set. Ask the user whether VS Code keeps its history there, set `folder` to it and run `locate` again: that clears `sf_found`. The storage folder in use is `sf`, and `locate` never changes `folder`. When none or several exist, it prints that the storage folder is unknown, lists the ones it found, and leaves `hist`, `vdir`, `store` and `store_vdir` empty. Then ask the user which folder is the active one, set `folder` to it and run `locate` again. The writing blocks (`checkpoint`, `deleted-restore` and `cleanup`) refuse and write nothing while `store` is empty.
 
@@ -145,6 +145,23 @@ versions() {   # the plain version files of $file, newest first
 source_of() {   # the source file of a version file of a project file, for a name only_versions lets through
   s=$(printf '%s\n' "$1" | sed 's/^\(.*\)_[0-9]\{14\}\(\.[^./]*\)\{0,1\}$/\1\2/')
   printf '%s\n' "${root%/}${s#"$store"}"
+}
+
+own_aside() {   # moves the name $1 to the private name do_aside in its folder; 0 when it moved the staged file $2 with the checksum $3, 1 another file, 2 nothing
+  # decide only after the move: a rename on one file system is atomic, so a file that takes the name later is never the
+  # one you remove
+  do_aside="$1.$$.aside.hk-tmp"
+  if [ -L "$1" ] || [ -e "$do_aside" ] || [ -L "$do_aside" ] || ! mv -- "$1" "$do_aside" 2>/dev/null; then return 2; fi
+  if [ ! -L "$do_aside" ] && [ "$do_aside" -ef "$2" ] && [ "$(cksum < "$do_aside")" = "$3" ]; then return 0; fi
+  return 1
+}
+
+own_back() {   # puts the file own_aside moved from $1 back with link, which fails when another file took the name meanwhile: then it stays aside, and the line says where
+  if link "$1.$$.aside.hk-tmp" "$1" 2>/dev/null; then
+    rm -f -- "$1.$$.aside.hk-tmp"
+  else
+    echo "kept $1.$$.aside.hk-tmp: it had the name $1, which another file took meanwhile"
+  fi
 }
 
 store=$hist          # the real storage root and version folder: a view changes hist and vdir, never these two
@@ -652,9 +669,12 @@ else
       if link "$vtmp" "$vdir/$vname" 2>/dev/null; then
         break   # keep stmp and vtmp: they are the same files as the pair, and cleanup or checkpoint-keep removes them
       fi
-      # the version name was taken in between: take your sidecar back, only while it is still your file with your text
-      if [ "$vdir/$vname.meta.json" -ef "$stmp" ] && printf '%s\n' "$meta" | cmp -s - "$vdir/$vname.meta.json"; then
-        rm -f -- "$vdir/$vname.meta.json"
+      # the version name was taken in between: take your sidecar back, only while it is still your file with your text;
+      # own_aside moves it aside before you decide, so a sidecar that took the name meanwhile is put back, never removed
+      if own_aside "$vdir/$vname.meta.json" "$stmp" "$(printf '%s\n' "$meta" | cksum)"; then
+        rm -f -- "$do_aside"
+      elif [ "$?" -eq 1 ]; then
+        own_back "$vdir/$vname.meta.json"
       fi
     fi
     rm -f -- "$stmp" "$vtmp"
@@ -865,19 +885,19 @@ fi
     1. Write the sidecar to a temp name: `<version file name>.meta.json.<unique>.hk-tmp`.
     2. Write the version's copy to a temp name: `<version file name>.<unique>.hk-tmp`.
     3. Link the sidecar into place, then the version, with `link` in its two-argument form, `link SRC DST`, with both paths absolute and no option. A link fails when anything has the name, a folder included, so it never replaces a file of the user, where a rename with `mv` would, and it never writes into a folder, where a link made into a directory name would. Do it only when both temp files were written in full, no version has the name yet, and the month's archive doesn't have it either (Rule 8).
-    4. Delete the temp names. The linked files stay.
-    5. When the version's link fails, the extension saved a version at that name in the meantime. Delete your sidecar at that name if it still holds your text, since the extension may have written its own there, and start again at the next second. On any other failure, delete your temp files and leave the folder as it was.
+    4. Keep the temp names while you may still delete the checkpoint: they are the same files as the pair, and `cleanup` checks the pair against them (Rule 13). Delete them when you keep the checkpoint (`checkpoint-keep`), or let `cleanup` delete them. The linked files stay.
+    5. When the version's link fails, the extension saved a version at that name in the meantime, and may have written its own sidecar there too. Take your sidecar back only while the name still holds your file with your text, and never remove a public name after you checked it, since another file can take the name between the check and the removal. Move the name aside first, to a private name of yours in the same folder (`<name>.<unique>.aside.hk-tmp`), with `mv`: a rename on one disk is atomic. Then check the private name: still your temp file (`[ A -ef B ]`), not a link, with your text. If it is yours, delete the private name. If it isn't, put it back with `link`, which fails when another file took the name meanwhile: then leave it under the private name and tell the user both paths. Start again at the next second. On any other failure, delete your temp files and leave the folder as it was. `own_aside` and `own_back` in `locate` do this, and the checkpoint block, the example and `cleanup` use them.
 
     A checkpoint stays a plain file: you never write into an archive (Rule 20). The extension finds a plain version whose sidecar has `"source": "agent"` and moves the pair into the month's archive once both files have been quiet for 2 seconds. It checks the pair again right before it moves it, and leaves a pair that was changed or replaced after it was chosen, for example by a version of the user at that name, until a later pass finds it quiet and still yours. It does this when it sees the files change, at start and on Refresh, so a checkpoint can sit in the folder for a while, and the same version can be in the folder and in the archive for a moment (Rule 19). A checkpoint stays plain while `historyKeeper.storage.archive` is `off`, and in a project's own `.history` while the user hasn't trusted the workspace.
 
-    The extension ignores names that end in `.hk-tmp`, and a temp name never looks like a version name. Don't end a temp name in `.tmp` or `.json`: `Makefile_20261205103000.tmp` is the name of a version of a file called `Makefile.tmp`. The checkpoint block in scenario 3 does all of this. When it prints "no checkpoint written" and no version with that name appeared, the folder may not support hard links, as on some FAT, exFAT or network drives: tell the user, or ask them to run History: Save Checkpoint... in VS Code. If your run stops halfway, delete the `.hk-tmp` files of yours that are left.
+    The extension ignores names that end in `.hk-tmp`, and a temp name never looks like a version name. Don't end a temp name in `.tmp` or `.json`: `Makefile_20261205103000.tmp` is the name of a version of a file called `Makefile.tmp`. The checkpoint block in scenario 3 does all of this. When it prints "no checkpoint written" and no version with that name appeared, the folder may not support hard links, as on some FAT, exFAT or network drives: tell the user, or ask them to run History: Save Checkpoint... in VS Code. If your run stops halfway, delete the `.hk-tmp` files of yours that are left, except an `.aside.hk-tmp` file: it may be another file a block moved aside and couldn't put back. Show it to the user and leave it.
 11. A VS Code window with the project open watches the storage roots it uses, so a version or a sidecar you write shows in the History view within a moment, with its kind and note, with no refresh. One limit: on VS Code builds where that watcher follows `files.watcherExclude`, such as 1.81, a version you write into a project's `.history` shows only after the user runs Refresh, once the question about ignoring `.history` has added `**/.history/**` there. Folder mode and `_external` are not affected. Another limit on 1.81: after VS Code's own file watcher process restarts, a storage root outside the workspace folders (folder mode, `_external`) is no longer watched until the window reloads, so what you write there shows after Refresh, and the extension moves your checkpoint into its archive then. A version you write is always kept: `mergeWindow` holds back neither a checkpoint nor an agent version, and a version held for the end of a window never replaces yours, it is skipped. Only another version written at once in the same second replaces it (Rule 8). It is a version like any other when the purge runs: `daysLimit` drops it when it gets old (30 days by default), and `maxVersionsPerFile` drops the oldest first.
 12. Respect the settings the user made:
     - `historyKeeper.enabled` `never`: write nothing.
     - A file bigger than `historyKeeper.maxFileSizeMB` (5 by default, `0` means no limit): write no checkpoint.
     - Never write a checkpoint of a file that is itself inside a storage root, a `.history` folder included.
     - `historyKeeper.exclude` doesn't stop Save Checkpoint, so it doesn't stop yours. But it says the user wants no history of those files, so skip a file the globs match unless the user asks. A copy of a secret is still a copy: leave `.env` and key files out unless the user asks.
-13. Clean up only what you made. A version is yours only when you wrote it in this session. A version with `"source": "agent"` that you didn't write is another session's or another agent's: leave it. Delete a checkpoint of yours when you made it in this session and don't need it, or when the user asks. Delete its version and its sidecar together, and only while the checkpoint is still a plain file. The block below deletes only the pair the checkpoint block wrote in the same shell. Each name must still be the very file the block linked, the same file as its staged copy (`[ A -ef B ]`), the sidecar must still be the exact text of `meta`, byte for byte, and the version must still have the checksum in `vsum`, which the block took from the staged bytes. It looks at both names again right before it removes them. A pair that was rewritten, replaced, copied over or made by someone else is kept, and the block names it. It removes the staged files in every case. It lists no other sidecars. Once the extension has moved the pair into the month's archive, the block refuses and says so: ask the user to delete it in the History view, and never open the archive to remove it (Rule 20). Leave `disk` versions alone, since they carry no `source`, and leave everything else that Rule 1 calls the user's data.
+13. Clean up only what you made. A version is yours only when you wrote it in this session. A version with `"source": "agent"` that you didn't write is another session's or another agent's: leave it. Delete a checkpoint of yours when you made it in this session and don't need it, or when the user asks. Delete its version and its sidecar together, and only while the checkpoint is still a plain file. The block below deletes only the pair the checkpoint block wrote in the same shell. Each name must still be the very file the block linked, the same file as its staged copy (`[ A -ef B ]`), the sidecar must still be the exact text of `meta`, byte for byte, and the version must still have the checksum in `vsum`, which the block took from the staged bytes. It never removes a name it only looked at: it moves both names aside to private names first (`own_aside`, Rule 10), checks them there, and removes them only when both are still your files with your bytes. A file that took a name after the checks is put back with `link` (`own_back`), or, when yet another file took the name meanwhile, left under its private name, and the block prints both paths. A pair that was rewritten, replaced, copied over or made by someone else is kept, and the block names it. While a name is aside it is missing for a moment, which deletes nothing. It removes the staged files in every case. It lists no other sidecars. Once the extension has moved the pair into the month's archive, the block refuses and says so: ask the user to delete it in the History view, and never open the archive to remove it (Rule 20). Leave `disk` versions alone, since they carry no `source`, and leave everything else that Rule 1 calls the user's data.
 
     <!-- sh: cleanup -->
     ```sh
@@ -898,11 +918,19 @@ fi
       # the sidecar still the exact text of meta, and the version still the bytes of the staged checksum
       if [ -n "$vname" ] && [ -n "$vsum" ] && [ "$s" -ef "$stmp" ] && [ "$v" -ef "$vtmp" ] &&
          printf '%s\n' "$meta" | cmp -s - "$s" && [ "$(cksum < "$v")" = "$vsum" ]; then
-        # look again right before each removal: a file that took a name since the checks is not yours, so keep the pair
-        if [ "$v" -ef "$vtmp" ] && [ "$s" -ef "$stmp" ]; then
-          rm -f -- "$v"
-          if [ "$s" -ef "$stmp" ]; then rm -f -- "$s"; else echo "kept $s: another file took its name"; fi
+        # move both names aside before you decide: a file that took a name since the checks is put back, never removed, and
+        # the pair goes only when both names held your files
+        so=2
+        if own_aside "$v" "$vtmp" "$vsum"; then vo=0; else vo=$?; fi
+        if [ "$vo" -eq 0 ]; then
+          if own_aside "$s" "$stmp" "$(printf '%s\n' "$meta" | cksum)"; then so=0; else so=$?; fi
+        fi
+        if [ "$vo" -eq 0 ] && [ "$so" -eq 0 ]; then
+          rm -f -- "$v.$$.aside.hk-tmp"
+          rm -f -- "$s.$$.aside.hk-tmp"
         else
+          if [ "$vo" -ne 2 ]; then own_back "$v"; fi
+          if [ "$so" -ne 2 ]; then own_back "$s"; fi
           echo "kept $vname and its sidecar: another file took one of their names"
         fi
       else
@@ -915,7 +943,7 @@ fi
 
 14. Changes you make on disk get a `disk` version only while a VS Code window has the project open, and about 3 seconds after the last change to that file. While a file keeps changing, `mergeWindow` keeps its first state and then its state at the end of each window, not every step (scenario 4, step 3). The wait can run longer on a slow or busy machine: it counts from the arrival of the event, and grows while related events keep arriving. A burst of more than 20 files within 3 seconds in one workspace folder is skipped, with that folder's files that changed in the 3 seconds before it. The other workspace folders keep their changes; a folder nested in another counts with the outer one. A burst is judged by the files' change times as well as by arrival, so a burst that reaches the extension late or bunched is still skipped, and writes spread out by arrival don't avoid it. Files with back-dated change times, as an archive gives them, count by arrival too. A file outside the workspace folders is watched only while it is open in a tab, or got a version in that window (it was saved there, or a change on disk was kept), and only when `historyKeeper.watchOutsideFiles` is on and `captureExternalChanges` is not `off`. Ask the user to open such a file in VS Code before you edit it. A checkpoint (scenario 3) keeps its content, but doesn't make it watched.
 15. In `project` mode, `.history` sits inside the project. Don't commit it. When the project's `.gitignore` doesn't list it, offer to add `.history/`, and don't stage it with a blanket `git add`. A command that deletes ignored files, like `git clean -x` or `git clean -X`, deletes the history too. Don't run it without telling the user.
-16. The shell blocks work on macOS and Linux. They use `[ A -ef B ]` (the same file), which POSIX leaves out of `test` but every `sh` on those systems has: bash as macOS `sh`, dash, ksh, zsh and BusyBox. On Windows, apply the same rules by hand: the names, the layout, the sidecar and the order of the writes are the same, and the hash input is the root path as VS Code writes it, with a lower case drive letter. Read an archive with `tar.exe` (`tar -tf` lists the names and `tar -xf $zip -C $tmp $entry` extracts one, on Windows 10 1803 and later), search the extracted folder with `Select-String`, link a checkpoint or a restored file into place with `New-Item -ItemType HardLink`, which fails when the name exists, and compare with `git diff --no-index`. Don't pipe `tar -xOf` in PowerShell 5.1: it re-encodes the bytes. `tar` reads entry names as patterns too, as `unzip` does, so for a name with `[`, `*` or `?`, extract the whole month into a temp folder and pick the file there.
+16. The shell blocks work on macOS and Linux. They use `[ A -ef B ]` (the same file), which POSIX leaves out of `test` but every `sh` on those systems has: bash as macOS `sh`, dash, ksh, zsh and BusyBox. `own_aside` relies on `mv` within one folder being a rename, which is atomic on one disk. On Windows, apply the same rules by hand: the names, the layout, the sidecar and the order of the writes are the same, and the hash input is the root path as VS Code writes it, with a lower case drive letter. Read an archive with `tar.exe` (`tar -tf` lists the names and `tar -xf $zip -C $tmp $entry` extracts one, on Windows 10 1803 and later), search the extracted folder with `Select-String`, link a checkpoint or a restored file into place with `New-Item -ItemType HardLink`, which fails when the name exists, and compare with `git diff --no-index`. Don't pipe `tar -xOf` in PowerShell 5.1: it re-encodes the bytes. `tar` reads entry names as patterns too, as `unzip` does, so for a name with `[`, `*` or `?`, extract the whole month into a temp folder and pick the file there.
 17. Tell the user what you wrote: the files, the version names or their times, and the note. Tell them that History: Restore Version... brings a checkpoint back.
 18. The archive layout. With `historyKeeper.storage.archive` on `monthly`, the extension writes new versions into one zip per storage root and month, directly in the storage root: `history-YYYY-MM.zip`, like `history-2026-12.zip`. `_external` has its own archives. The month comes from the version's own timestamp, in local time, not from the day the extension writes it. A month that passes 30,000 entries or 2 GB continues in `history-YYYY-MM.N.zip`, like `history-2026-12.2.zip`, so read every part of a month.
     - Each entry is named like the plain layout names the file, with `/` as separator: `src/app/main_20261205103000.ts`. Extracting an archive into a folder gives back the plain layout.
@@ -972,6 +1000,19 @@ note='Before splitting parse()'
 vdir="$root/.history/src"            # project mode: <root>/.history/<folder of the file>
 name=parse; ext=.ts                  # parse.ts splits at its last dot
 loc=$(locale -a 2>/dev/null | grep -iE '\.utf-?8$' | head -n 1)   # in the C locale unzip prints a name outside ASCII as ??
+own_aside() {   # as in locate: moves the name $1 aside; 0 when it moved the staged file $2 with the checksum $3, 1 another file, 2 nothing
+  do_aside="$1.$$.aside.hk-tmp"
+  if [ -L "$1" ] || [ -e "$do_aside" ] || [ -L "$do_aside" ] || ! mv -- "$1" "$do_aside" 2>/dev/null; then return 2; fi
+  if [ ! -L "$do_aside" ] && [ "$do_aside" -ef "$2" ] && [ "$(cksum < "$do_aside")" = "$3" ]; then return 0; fi
+  return 1
+}
+own_back() {   # as in locate: puts the file back at $1 with link, or keeps it aside and says where
+  if link "$1.$$.aside.hk-tmp" "$1" 2>/dev/null; then
+    rm -f -- "$1.$$.aside.hk-tmp"
+  else
+    echo "kept $1.$$.aside.hk-tmp: it had the name $1, which another file took meanwhile"
+  fi
+}
 inview=
 if [ -n "$view" ]; then
   for h in "$hist" "$vdir"; do case "$h/" in "$view"/*) inview=yes ;; esac; done
@@ -1019,8 +1060,11 @@ else
     if printf '%s\n' "$meta" > "$stmp" && cp -- "$file" "$vtmp" && vsum=$(cksum < "$vtmp") && [ ! -e "$vdir/$vname" ] &&
        link "$stmp" "$vdir/$vname.meta.json" 2>/dev/null; then
       if link "$vtmp" "$vdir/$vname" 2>/dev/null; then break; fi
-      if [ "$vdir/$vname.meta.json" -ef "$stmp" ] && printf '%s\n' "$meta" | cmp -s - "$vdir/$vname.meta.json"; then
-        rm -f -- "$vdir/$vname.meta.json"
+      # take your sidecar back, never another file: it moves aside first, and a file that isn't yours goes back
+      if own_aside "$vdir/$vname.meta.json" "$stmp" "$(printf '%s\n' "$meta" | cksum)"; then
+        rm -f -- "$do_aside"
+      elif [ "$?" -eq 1 ]; then
+        own_back "$vdir/$vname.meta.json"
       fi
     fi
     rm -f -- "$stmp" "$vtmp"
@@ -1066,7 +1110,7 @@ In `folder` mode, only the folders change. `vdir` is `<storage folder>/alpha-<ha
 - [ ] The version folder of each file is the one Rule 6 gives. You checked it with `ls`.
 - [ ] Each version is named `<name>_<14 digits><ext>`, in local time, with the name split as Rule 7 says. No name existed before you wrote it, in the folder or in the month's archive.
 - [ ] Each checkpoint has a sidecar with `"kind": "checkpoint"`, a one-line note (far under 1,000 characters, where the extension cuts it) and `"source": "agent"`. The sidecar was linked into place before the version.
-- [ ] You wrote temp files that end in `.hk-tmp`, put them into place with `link`, and ran `cleanup` or `checkpoint-keep` for each checkpoint, which deletes the temp names. No `.hk-tmp` file of yours is left in the folder.
+- [ ] You wrote temp files that end in `.hk-tmp`, put them into place with `link`, and ran `cleanup` or `checkpoint-keep` for each checkpoint, which deletes the temp names. No `.hk-tmp` file of yours is left in the folder. You removed a public name only through `own_aside`, never with `rm` right after a check, and you showed the user any `.aside.hk-tmp` file a block said it kept.
 - [ ] Before each `link`, you looked for the name in the month's archive and its later parts (Rule 8).
 - [ ] The storage folder was known: `locate` found exactly one, or the user named it. You wrote nothing while `store` was empty (Rule 5).
 - [ ] You read archives only through a view or the helpers (`zip_versions`, `zip_get`), never with `zipgrep`, and you ran `view-drop` before you wrote anything.

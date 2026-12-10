@@ -103,10 +103,38 @@ function printedText(result: RunResult, part: string): string {
 /** Fails unless the block publishes files with the two-argument `link` utility and never runs `ln` or `mv` (HK-01). */
 function assertPublishesWithLink(body: string): void {
   const commands = commandText(body);
-  assert.doesNotMatch(commands, /(^|[\s;&|(!])mv\s/m, 'the block runs mv');
+  // The one mv allowed is own_aside's (HK-45): it moves a public name aside onto the session's own .hk-tmp name, never
+  // onto a public name, so it publishes nothing.
+  const others = commands.replace(/(^|[\s;&|(!])mv -- "\$1" "\$do_aside"/gm, '$1');
+  assert.doesNotMatch(others, /(^|[\s;&|(!])mv\s/m, 'the block runs mv onto a name other than its private aside name');
+  if (others !== commands) {
+    assert.match(commands, /(^|\s)do_aside="\$1\.\$\$\.aside\.hk-tmp"/m, 'the aside name of own_aside is not a private .hk-tmp name');
+  }
   assert.doesNotMatch(commands, /(^|[\s;&|(!])ln\s/m, 'the block runs ln');
   assert.match(commands, /(^|[\s;&|(!])link\s/m, 'the block never runs link');
   assert.doesNotMatch(commands, /(^|[\s;&|(!])link\s+-/m, 'the block gives link an option, which the two-argument form has none of');
+}
+
+/**
+ * A shell function that stands in for `rm`: right before the `nth` removal of anything but the staged files `$stmp` and
+ * `$vtmp`, it gives `target` a new file with `content`, as an independent writer would (`mv -f`). That is after the block's
+ * last look at the name and before it removes what it found there. A large `nth` swaps nothing.
+ */
+function swapBeforeRemoval(nth: number, target: string, content: string): string {
+  return [
+    'hk_removals=0',
+    'rm() {',
+    '  for hk_last in "$@"; do :; done',
+    '  case $hk_last in',
+    '    "$stmp"|"$vtmp") ;;',
+    '    *) hk_removals=$((hk_removals + 1))',
+    `       if [ "$hk_removals" -eq ${nth} ]; then`,
+    `         printf '%s' ${shQuote(content)} > "${target}.swap" && command mv -f -- "${target}.swap" "${target}"`,
+    '       fi ;;',
+    '  esac',
+    '  command rm "$@"',
+    '}',
+  ].join('\n');
 }
 
 /** The first two fields of a `cksum` line, the CRC and the size, which the guide's `vsum` starts with. */
@@ -918,6 +946,39 @@ for (const shell of shells()) {
         await assertRaceOutcome(box, file, taken, 'save');
       });
 
+      for (const swapped of [true, false]) {
+        it(
+          swapped
+            ? "HK-45: keeps, with its exact bytes, a sidecar that takes the name after the rollback's last look and before its removal"
+            : 'HK-45: control: the rollback still removes its own sidecar when nothing takes the name',
+          () => {
+            const box = makeBox();
+            const file = path.join(box.root, 'src', 'a.ts');
+            writeFile(file, 'agent copy\n');
+            const fake = fakeLink(box, { on: 'sidecar', content: 'user save\n' });
+            const theirs = serializeSidecar({ kind: 'disk' });
+            const result = run(
+              box,
+              [
+                ...zipParts({ root: box.root, file }),
+                rawPart('swap', swapBeforeRemoval(swapped ? 1 : 99, '$vdir/$vname.meta.json', theirs)),
+                guidePart('checkpoint'),
+                guidePart('checkpoint-keep'),
+              ],
+              { shell, fakeBin: true },
+            );
+            const taken = racedFor(fake);
+            assert.equal(fs.readFileSync(taken, 'utf8'), 'user save\n', "the user's version changed");
+            if (swapped) {
+              assert.equal(fs.readFileSync(taken + META_SUFFIX, 'utf8'), theirs, 'the sidecar that took the name is gone or changed');
+            } else {
+              assert.ok(!fs.existsSync(taken + META_SUFFIX), `the rollback left its own sidecar: ${output(result, 'checkpoint').stdout}`);
+            }
+            assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+          },
+        );
+      }
+
       it('HK-01: places the files with the two-argument link, never ln or mv', () => {
         assertPublishesWithLink(block('checkpoint'));
       });
@@ -1117,6 +1178,35 @@ for (const shell of shells()) {
         assert.notEqual(vars(result)['vname'], posix.basename(taken));
         await assertRaceOutcome(box, file, taken, 'disk');
       });
+
+      for (const swapped of [true, false]) {
+        it(
+          swapped
+            ? "HK-45: keeps, with its exact bytes, a sidecar that takes the name after the rollback's last look and before its removal"
+            : 'HK-45: control: the rollback still removes its own sidecar when nothing takes the name',
+          () => {
+            const box = makeBox('alpha');
+            const file = path.join(box.root, 'src', 'parse.ts');
+            writeFile(file, 'export function parse() {}\n');
+            const fake = fakeLink(box, { on: 'sidecar', content: 'user save\n' });
+            const theirs = serializeSidecar({ kind: 'disk' });
+            const script = block('example').split(EXAMPLE_ROOT).join(box.root);
+            const result = run(
+              box,
+              [rawPart('swap', swapBeforeRemoval(swapped ? 1 : 99, '$vdir/$vname.meta.json', theirs)), rawPart('example', script), guidePart('checkpoint-keep')],
+              { shell, fakeBin: true },
+            );
+            const taken = racedFor(fake);
+            assert.equal(fs.readFileSync(taken, 'utf8'), 'user save\n', "the user's version changed");
+            if (swapped) {
+              assert.equal(fs.readFileSync(taken + META_SUFFIX, 'utf8'), theirs, 'the sidecar that took the name is gone or changed');
+            } else {
+              assert.ok(!fs.existsSync(taken + META_SUFFIX), `the rollback left its own sidecar: ${output(result, 'example').stdout}`);
+            }
+            assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+          },
+        );
+      }
     });
 
     describe('disk-check', () => {
@@ -1583,6 +1673,59 @@ for (const shell of shells()) {
         const { written } = checkpointThenCleanup(box, file, 'cp -- "$vdir/$vname" "$vdir/$vname.copy" && mv -f -- "$vdir/$vname.copy" "$vdir/$vname"');
         assert.equal(fs.readFileSync(written, 'utf8'), 'current\n', 'the copy is gone or changed');
         assert.ok(fs.existsSync(written + META_SUFFIX), 'the sidecar of a disputed pair is gone');
+      });
+
+      it("HK-45: keeps, with its exact bytes, a version that takes the name after cleanup's last look and before its removal", () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const { written } = checkpointThenCleanup(box, file, swapBeforeRemoval(1, '$vdir/$vname', 'taken after the last look\n'));
+        assert.equal(fs.readFileSync(written, 'utf8'), 'taken after the last look\n', 'the version that took the name is gone or changed');
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+      });
+
+      it("HK-45: keeps, with its exact bytes, a sidecar that takes the name after cleanup's last look and before its removal", () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const theirs = serializeSidecar({ kind: 'checkpoint', note: 'another agent', source: 'agent' });
+        const { written } = checkpointThenCleanup(box, file, swapBeforeRemoval(2, '$vdir/$vname.meta.json', theirs));
+        assert.equal(fs.readFileSync(written + META_SUFFIX, 'utf8'), theirs, 'the sidecar that took the name is gone or changed');
+        assert.ok(!fs.existsSync(written), 'the checkpoint version is still there');
+        assert.deepEqual(tempFilesUnder(box.dir), [], 'temp files left');
+      });
+
+      it('HK-45: control: cleanup still removes its own pair through the same removals when nothing takes a name', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const { result, written } = checkpointThenCleanup(box, file, swapBeforeRemoval(99, '$vdir/$vname', 'never\n'));
+        assert.ok(!fs.existsSync(written), `the checkpoint is still there: ${output(result, 'cleanup').stdout}`);
+        assert.ok(!fs.existsSync(written + META_SUFFIX), 'its sidecar is still there');
+        assert.deepEqual(fs.readdirSync(path.dirname(written)), [], 'files left in the version folder');
+      });
+
+      it('HK-45: keeps a foreign sidecar it moved aside under its private name, and names both paths, when a third file takes the name before it can put it back', () => {
+        const box = makeBox();
+        const file = path.join(box.root, 'src', 'a.ts');
+        writeFile(file, 'current\n');
+        const theirs = serializeSidecar({ kind: 'checkpoint', note: 'another agent', source: 'agent' });
+        const third = serializeSidecar({ kind: 'checkpoint', note: 'a third writer', source: 'agent' });
+        const takeBeforeLink = [
+          'link() {',
+          `  case $2 in *${META_SUFFIX}) if [ ! -e "$2" ]; then printf '%s' ${shQuote(third)} > "$2"; fi ;; esac`,
+          '  command link "$@"',
+          '}',
+        ].join('\n');
+        const { result, written } = checkpointThenCleanup(box, file, `${swapAfter('cmp', '$vdir/$vname.meta.json', theirs)}\n${takeBeforeLink}`);
+        const sidecar = written + META_SUFFIX;
+        assert.equal(fs.readFileSync(sidecar, 'utf8'), third, 'the third file is gone or changed');
+        const aside = fs.readdirSync(path.dirname(written)).filter((name) => name.startsWith(posix.basename(sidecar) + '.') && name.endsWith(TEMP_SUFFIX));
+        assert.equal(aside.length, 1, `no single private name kept: ${JSON.stringify(fs.readdirSync(path.dirname(written)))}`);
+        const asidePath = path.join(path.dirname(written), aside[0] ?? '');
+        assert.equal(fs.readFileSync(asidePath, 'utf8'), theirs, 'the foreign sidecar is gone or changed');
+        const said = output(result, 'cleanup').stdout;
+        assert.ok(said.includes(asidePath) && said.includes(sidecar), `the block does not name both paths: ${said}`);
       });
 
       it('HK-45: checkpoint-keep removes the two staged temp files and leaves the pair', () => {
