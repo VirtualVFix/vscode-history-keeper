@@ -20,14 +20,19 @@ export async function fileMatchesIdentity(fs: CompareFs, filePath: string, ident
   return stat?.type === 'file' && stat.size === identity.size && matchesIdentity(await fs.readFileUpTo(filePath, identity.size + 1), identity);
 }
 
-/** Whether the files at `a` and `b` have the same bytes. Sizes first, so files of different sizes are not read. */
+/**
+ * Whether the files at `a` and `b` have the same bytes. Sizes first, so files of different sizes are not read. Each is
+ * then read while it still has its measured size: two capped reads of files that both grew past the cap could share
+ * their first bytes and hide different tails, so a file that changed size since its stat is never the same.
+ */
 export async function sameFileBytes(fs: CompareFs, a: string, b: string): Promise<boolean> {
   const [statA, statB] = await Promise.all([fs.stat(a), fs.stat(b)]);
   if (statA === undefined || statB === undefined || statA.size !== statB.size) {
     return false;
   }
-  const limit = statA.size + 1;
-  return sameBytes(await fs.readFileUpTo(a, limit), await fs.readFileUpTo(b, limit));
+  const bytesA = await readMeasured(fs, a, statA.size);
+  const bytesB = bytesA === undefined ? undefined : await readMeasured(fs, b, statB.size);
+  return bytesA !== undefined && bytesB !== undefined && sameBytes(bytesA, bytesB);
 }
 
 /**
