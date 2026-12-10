@@ -830,8 +830,8 @@ export class ArchiveStore {
 
   /**
    * Throws `ProtectedVersionFound` when this archive, held by `writer`, or another part of the month holds a version at the
-   * save's entry name whose sidecar says it is not plain. The other parts are read without a lock: a checkpoint that is
-   * committed there from now on is not refused, and `dropFromOtherParts` leaves it where it is.
+   * save's entry name whose sidecar says it is not plain, or can't be read. The other parts are read without a lock: a
+   * checkpoint that is committed there from now on is not refused, and `dropFromOtherParts` leaves it where it is.
    */
   private async refuseProtectedSecond(writer: ArchiveWriter, request: ArchiveSaveRequest, archivePath: string, ofMonth: readonly ArchiveRef[]): Promise<void> {
     const { entryName } = request;
@@ -857,7 +857,11 @@ export class ArchiveStore {
     }
   }
 
-  /** The path of the version at `entryName` in `entries` when it has a sidecar entry that says it is not plain, else undefined. */
+  /**
+   * The path of the version at `entryName` in `entries` when it has a sidecar entry that says it is not plain, or whose
+   * label the archive layer couldn't read: whether that version may be replaced is then not known, so it is kept as if it
+   * were protected (HK-33). Undefined for a version with no sidecar entry or a plain one.
+   */
   private async protectedIn(
     archivePath: string,
     entries: readonly ArchiveEntry[],
@@ -869,17 +873,19 @@ export class ArchiveStore {
     if (sidecar === undefined || !entries.some((entry) => entry.name === entryName)) {
       return undefined;
     }
-    const meta = await this.metaOfSidecarEntry(sidecar, read);
-    return isPlainRequest(meta) ? undefined : versionPathOfEntry(archivePath, entryName, this.deps.path);
-  }
-
-  /** The label a sidecar entry gives: `save` for one that is too large, can't be read or doesn't parse, as in a listing. */
-  private async metaOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta> {
     const label = await this.labelOfSidecarEntry(sidecar, read);
-    return label === 'unreadable' ? { kind: 'save' } : label;
+    const versionPath = versionPathOfEntry(archivePath, entryName, this.deps.path);
+    if (label === 'unreadable') {
+      this.deps.log.debug(`Kept ${versionPath}: its label couldn't be read, so a held save of that second may not replace it.`);
+      return versionPath;
+    }
+    return isPlainRequest(label) ? undefined : versionPath;
   }
 
-  /** `metaOfSidecarEntry`, but `unreadable` for an entry the archive layer couldn't read, for a caller to whom that is no answer. */
+  /**
+   * The label a sidecar entry gives: `save` for one that is too large or doesn't parse, as in a listing, and `unreadable`
+   * for one the archive layer couldn't read, which is no answer to whether the version may be replaced.
+   */
   private async labelOfSidecarEntry(sidecar: ArchiveEntry, read: (name: string) => Promise<Uint8Array>): Promise<VersionMeta | 'unreadable'> {
     if (sidecarEntryTooLarge(sidecar)) {
       return { kind: 'save' };

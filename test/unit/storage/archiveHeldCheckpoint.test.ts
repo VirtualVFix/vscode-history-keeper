@@ -338,6 +338,8 @@ describe('HistoryCore archives: a held save whose part holds a version of that s
     sidecar: string;
     /** The offset of the sidecar entry whose read was made to fail, once. */
     offset: number | undefined;
+    /** The bytes of part 1 right after the other window's commit. */
+    archiveBytes: Uint8Array | undefined;
   }
 
   /**
@@ -357,6 +359,7 @@ describe('HistoryCore archives: a held save whose part holds a version of that s
       data: '',
       sidecar: '',
       offset: undefined,
+      archiveBytes: undefined,
       hook: commitBeforeLock(h, heldPart, async () => {
         await h.archive.otherWindow().update(ARCHIVE, (w) =>
           w.append(
@@ -372,6 +375,8 @@ describe('HistoryCore archives: a held save whose part holds a version of that s
         const entry = (await h.archive.directory(ARCHIVE))?.entries.find((candidate) => candidate.name === HELD_ENTRY + META);
         assert.ok(entry !== undefined, 'setup: part 1 should hold the sidecar entry');
         met.offset = entry.offset;
+        met.archiveBytes = h.fs.bytes(ARCHIVE);
+        assert.ok(met.archiveBytes !== undefined, 'setup: part 1 should be a file on the disk');
         h.archive.files.clearCalls();
         h.archive.files.failWhere('read', (call) => call.path === ARCHIVE && call.position === entry.offset);
       }),
@@ -416,7 +421,13 @@ describe('HistoryCore archives: a held save whose part holds a version of that s
     const { h, met } = await heldMeetingUnreadableLabel(CHECKPOINT_LABEL);
     await endWindow(h);
     assertLabelReadFailed(h, met);
-    assert.deepEqual(h.archive.files.writesTo(ARCHIVE), [], 'the held write changed the archive');
+    // Taking the lock opens the archive for writing; nothing may be written through that handle.
+    assert.deepEqual(
+      h.archive.files.writesTo(ARCHIVE).filter((call) => call.op !== 'openWrite'),
+      [],
+      'the held write changed the archive',
+    );
+    assert.deepEqual(h.fs.bytes(ARCHIVE), met.archiveBytes, 'the archive file is not byte for byte what the other window left');
     assert.deepEqual(h.fs.filePaths(DIR), []);
   });
 
