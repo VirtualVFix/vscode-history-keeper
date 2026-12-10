@@ -124,6 +124,27 @@ describe('ArchiveLock: acquire', () => {
     await holder.release();
   });
 
+  it('tells onLockBusy the archive each time it pauses on the lock another process holds', async () => {
+    const w = world();
+    const first = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const busy: string[] = [];
+    const second = track(ArchiveLock.acquire({ ...deps(w, hostB(w)), onLockBusy: (archivePath) => busy.push(archivePath) }, ARCHIVE));
+    await until(() => busy.length >= 2, 'two lock waits of the second process');
+    assert.equal(second.done(), false, 'the second process is still waiting');
+    assert.ok(busy.every((archivePath) => archivePath === ARCHIVE), `waits on ${JSON.stringify(busy)}`);
+    await first.release();
+    const lock = await second.promise;
+    await lock.release();
+  });
+
+  it('never calls onLockBusy when the lock is free', async () => {
+    const w = world();
+    const busy: string[] = [];
+    const lock = await ArchiveLock.acquire({ ...deps(w, hostA(w)), onLockBusy: (archivePath) => busy.push(archivePath) }, ARCHIVE);
+    assert.deepEqual(busy, []);
+    await lock.release();
+  });
+
   it('leaves no timer behind when it times out', async () => {
     const w = world();
     const holder = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);

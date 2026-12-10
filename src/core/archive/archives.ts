@@ -28,6 +28,8 @@ export interface ArchivesDeps {
   readonly tunables?: Partial<ArchiveTunables>;
   /** Called once for each archive an `update` or `recover` rebuilt. */
   readonly onRecovered?: (report: RecoveryReport) => void;
+  /** Called with the archive each time a lock another live process holds makes an update wait. The extension sets it only in test mode. */
+  readonly onLockBusy?: (archivePath: string) => void;
 }
 
 /**
@@ -66,6 +68,7 @@ export class Archives {
       cache: this.cache,
       lockLimit: new LockWaitLimit(deps.host),
       announce: (report) => this.announce(report),
+      ...(deps.onLockBusy === undefined ? {} : { onLockBusy: deps.onLockBusy }),
     };
     this.leftovers = new LeftoverCleaner(this.env);
   }

@@ -20,12 +20,12 @@ import {
   archiveReader,
   assertArchived,
   entryNamesIn,
+  lockWaits,
   monthOf,
   type ArchivedAt,
 } from './archiveHelpers';
 import {
   cleanupStorage,
-  delay,
   folderRoot,
   savedVersion,
   setSetting,
@@ -53,8 +53,8 @@ const HOLD_CHILD = join(__dirname, 'holdChild.js');
 /** The writer number the hold child stamps into its entry names. */
 const HOLD_WRITER = 8;
 const HOLD_APPENDS = 20;
-/** How long the window's save waits on the held lock before the test lets the child go. */
-const HOLD_MS = 300;
+/** How long the test waits for the window's save to meet the held lock before it gives up on seeing that. */
+const LOCK_WAIT_SEEN_MS = 10000;
 /** How long the test waits for the hold child to say it holds the lock. */
 const HELD_WAIT_MS = 10000;
 
@@ -442,7 +442,11 @@ describe('storage: a second process writing to the same archive', function () {
     return { held, done };
   }
 
-  it("HK-46: keeps a save of the window that waited for the lock another process held in that archive, next to the other process's entries", async () => {
+  /**
+   * Sets an explicit storage folder, saves a first outside version into its month's archive, and starts the hold child on
+   * that archive. Resolves once the child holds the lock.
+   */
+  async function heldArchive(): Promise<{ readonly first: Version; readonly archivePath: string; readonly releaseFile: string; readonly holder: ReturnType<typeof startHoldChild> }> {
     assert.ok(existsSync(HOLD_CHILD), `setup: no compiled hold child at ${HOLD_CHILD}`);
     const folder = tempDir('archive-hold');
     await setSetting('storage.folder', folder);
@@ -454,8 +458,36 @@ describe('storage: a second process writing to the same archive', function () {
     const releaseFile = join(tempDir('archive-hold-release'), 'release');
     const holder = startHoldChild(archivePath, releaseFile);
     await holder.held;
+    return { first, archivePath, releaseFile, holder };
+  }
+
+  /** The hold child's report, failing unless it ended well after appending all its entries. */
+  function holdReport(result: { code: number | null; stdout: string; stderr: string }): HoldChildReport {
+    assert.equal(result.code, 0, `the hold child ended with ${String(result.code)}: ${result.stderr}`);
+    const line = result.stdout.trim().split('\n').pop() ?? '';
+    assert.ok(line.startsWith('{'), `the hold child printed no report; stdout: ${result.stdout} stderr: ${result.stderr}`);
+    const report = JSON.parse(line) as HoldChildReport;
+    assert.equal(report.appended, HOLD_APPENDS);
+    return report;
+  }
+
+  /**
+   * The contention check: fails unless the window met the other process's lock on `archivePath` before the test let it
+   * go. `waitsAtRelease` are the window's lock waits, from `lockWaits`, that came after the child took the lock and before
+   * the test let it go.
+   */
+  function assertContended(waitsAtRelease: readonly string[], archivePath: string): void {
+    assert.ok(
+      waitsAtRelease.includes(archivePath),
+      `the window never found ${archivePath} locked by the other process before the test let it go; its lock waits: ${JSON.stringify(waitsAtRelease)}`,
+    );
+  }
+
+  it("HK-46: keeps a save of the window that waited for the lock another process held in that archive, next to the other process's entries", async () => {
+    const { first, archivePath, releaseFile, holder } = await heldArchive();
     const text = `contended ${id} ✓\n`;
     const source = writeSource(join(env.outside, `hk-hold-${id}-1.txt`), text);
+    const mark = lockWaits(env.api).length;
 
     const started = Date.now();
     let finished: number | undefined;
@@ -463,17 +495,16 @@ describe('storage: a second process writing to the same archive', function () {
       finished = Date.now();
       return outcome;
     });
-    await delay(HOLD_MS);
+    // Let the child go only once the window was seen waiting on its lock: a fixed pause can't tell a save that waited from
+    // one that hadn't reached the lock yet.
+    await waitFor(() => finished !== undefined || lockWaits(env.api).slice(mark).includes(archivePath), LOCK_WAIT_SEEN_MS, `a lock wait on ${archivePath}`).catch(() => undefined);
+    const waitsAtRelease = lockWaits(env.api).slice(mark);
     const pendingAtRelease = finished === undefined;
     writeFileSync(releaseFile, '');
     const version = savedVersion(await saving);
-    const result = await holder.done;
+    const report = holdReport(await holder.done);
 
-    assert.equal(result.code, 0, `the hold child ended with ${String(result.code)}: ${result.stderr}`);
-    const line = result.stdout.trim().split('\n').pop() ?? '';
-    assert.ok(line.startsWith('{'), `the hold child printed no report; stdout: ${result.stdout} stderr: ${result.stderr}`);
-    const report = JSON.parse(line) as HoldChildReport;
-    assert.equal(report.appended, HOLD_APPENDS);
+    assertContended(waitsAtRelease, archivePath);
     assert.ok(pendingAtRelease, 'the save of the window finished while the other process held the lock, so it never waited for it');
     assert.ok(started < report.released, `the save started at ${started}, after the other process let the lock go at ${report.released}`);
     assert.ok(finished !== undefined && finished > report.released, `the save finished at ${String(finished)}, not after the other process let the lock go at ${report.released}`);
@@ -489,5 +520,18 @@ describe('storage: a second process writing to the same archive', function () {
     }
     const firstAt = assertArchived(first, 'the first outside version after the hold');
     assert.equal(firstAt.archivePath, archivePath, 'the first outside version left the archive');
+  });
+
+  it('HK-46 control: a save the window starts only after the other process let the lock go fails the contention check', async () => {
+    const { archivePath, releaseFile, holder } = await heldArchive();
+    const mark = lockWaits(env.api).length;
+    writeFileSync(releaseFile, '');
+    const report = holdReport(await holder.done);
+    const started = Date.now();
+    const version = savedVersion(await env.store.saveVersion(writeSource(join(env.outside, `hk-hold-${id}-1.txt`), `late ${id}\n`), { kind: 'save', time: wholeSecond(10), force: true }));
+
+    assert.ok(started > report.released, `setup: the save started at ${started}, before the other process let the lock go at ${report.released}`);
+    assert.throws(() => assertContended(lockWaits(env.api).slice(mark), archivePath), /never found .* locked by the other process/);
+    assert.equal(assertArchived(version, 'the save made after the hold').archivePath, archivePath, 'the save went to another archive');
   });
 });

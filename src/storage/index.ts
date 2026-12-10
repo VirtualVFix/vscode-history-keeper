@@ -6,6 +6,8 @@ import { VscodeHistoryStore } from './store';
 /** What the integration tests read of the storage section: every line the store logged. */
 export interface StorageTestHooks {
   readonly logged: readonly string[];
+  /** The archive of each wait on a lock another live process held: one entry each time the store paused to try again. */
+  readonly lockWaits: readonly string[];
   /**
    * Starts the armed sweep checks now, then resolves when the store has no migration, intake, sweep or unpack running or
    * waiting: true when it found any to wait for, false when the store was idle already.
@@ -30,10 +32,16 @@ export const activateStorage: ActivateStorage = (context, log) => {
       record(message);
     };
   const recordingLog: Log = { debug: forward('debug'), info: forward('info'), warn: forward('warn'), error: forward('error') };
-  const store = new VscodeHistoryStore(context, recordingLog);
+  const lockWaits: string[] = [];
+  // Only test mode listens for lock waits: outside it the archive layer gets no listener at all.
+  const heardLockWait = (archivePath: string): void => {
+    lockWaits.push(archivePath);
+  };
+  const store = new VscodeHistoryStore(context, recordingLog, inTest ? heardLockWait : undefined);
   context.subscriptions.push(store);
   const testHooks: StorageTestHooks = {
     logged,
+    lockWaits,
     idle: () => {
       // Start the armed sweep checks now: they only look, and waiting out their 2 s quiet time is what made setup slow.
       store.runSweepChecksForTests();

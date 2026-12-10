@@ -19,6 +19,8 @@ export interface LockDeps {
   readonly host: ArchiveHost;
   readonly tunables: ArchiveTunables;
   readonly log: Log;
+  /** Told the archive each time a lock another live owner holds makes `acquire` pause before it tries again. */
+  readonly onLockBusy?: (archivePath: string) => void;
 }
 
 /** A lock file is a few dozen bytes; anything past this is not ours and is judged by its mtime alone. */
@@ -323,6 +325,7 @@ export class ArchiveLock {
         throw new ArchiveError('lockTimeout', archivePath, `Could not lock ${archivePath} within ${tunables.lockWaitMs} ms.`);
       }
       if (outcome === 'wait') {
+        deps.onLockBusy?.(archivePath);
         await limit.pause(tunables.lockPollMs + Math.random() * tunables.lockPollMs);
       }
     }

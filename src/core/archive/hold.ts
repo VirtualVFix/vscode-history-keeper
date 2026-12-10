@@ -170,6 +170,8 @@ export interface HoldEnv {
   readonly lockLimit: LockWaitLimit;
   /** Logs a recovery and tells `onRecovered`. */
   announce(report: RecoveryReport): void;
+  /** Told the archive each time a lock another live owner holds makes a hold wait. */
+  readonly onLockBusy?: (archivePath: string) => void;
 }
 
 /** One lock hold on one archive: the writer a task gets, and the checks around it. */
@@ -194,8 +196,8 @@ export class Hold implements ArchiveWriter {
 
   /** Takes the lock. Throws `lockTimeout` when it can't, by `lockWaitMs` or where the env's `lockLimit` ends. */
   static async begin(env: HoldEnv, archivePath: string): Promise<Hold> {
-    const { files, host, tunables, log, lockLimit } = env;
-    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log }, archivePath, lockLimit));
+    const { files, host, tunables, log, lockLimit, onLockBusy } = env;
+    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, lockLimit));
     return new Hold(env, archivePath, lock);
   }
 

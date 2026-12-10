@@ -48,7 +48,12 @@ export class VscodeHistoryStore implements HistoryStore {
 
   readonly onDidChange: Event<HistoryChange> = this.emitter.event;
 
-  constructor(context: ExtensionContext, private readonly log: Log) {
+  /** `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. */
+  constructor(
+    context: ExtensionContext,
+    private readonly log: Log,
+    onLockBusy?: (archivePath: string) => void,
+  ) {
     this.core = new HistoryCore({
       fs: this.fs,
       projects: currentProjects,
@@ -62,6 +67,7 @@ export class VscodeHistoryStore implements HistoryStore {
         // A project's own `.history` is a folder the repository can fill: until the workspace is trusted its archives are
         // read, never repaired or written.
         mayWriteArchives: (root) => workspace.isTrusted || !currentProjects().some((project) => root === path.join(project.root, PROJECT_HISTORY_FOLDER)),
+        ...(onLockBusy === undefined ? {} : { onLockBusy }),
       },
       notify: (change) => this.emitter.fire(change),
       // A storage move that stops part way survives a reload in the workspace state.

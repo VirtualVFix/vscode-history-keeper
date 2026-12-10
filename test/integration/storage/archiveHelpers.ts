@@ -186,6 +186,17 @@ function logLists(api: HistoryKeeperApi): { readonly storage: string[]; readonly
   return { storage: lines(storage.logged), hooks: lines(hooks?.logged) };
 }
 
+/**
+ * The archive of each lock wait since activation, from `api.test.storage.lockWaits`: one entry each time the store found
+ * an archive's lock held by another live process and paused before it tried again. Fails when the storage section gives
+ * the tests no `lockWaits` list.
+ */
+export function lockWaits(api: HistoryKeeperApi): string[] {
+  const storage = api.test?.storage as { readonly lockWaits?: unknown } | undefined;
+  assert.ok(storage !== undefined && Array.isArray(storage.lockWaits), "api.test.storage.lockWaits is missing: the store's lock waits can't be seen by the tests");
+  return storage.lockWaits.filter((path): path is string => typeof path === 'string');
+}
+
 /** How long `untilStoreIdle` gives the file watcher to report changes that already happened. */
 const WATCHER_EVENT_MS = 300;
 

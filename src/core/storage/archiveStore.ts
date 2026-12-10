@@ -29,6 +29,8 @@ export interface StoreArchiveDeps {
   readonly host: ArchiveHost;
   /** Overrides of the archive layer's limits and timings, for tests. */
   readonly tunables?: Partial<ArchiveTunables>;
+  /** Called with the archive each time another live process's lock makes a write wait. Set only in test mode. */
+  readonly onLockBusy?: (archivePath: string) => void;
   /**
    * Whether the store may write archives in `storageRoot`: append to them, repair a damaged one, rewrite one. False for
    * an open project's `.history` while the workspace isn't trusted: new versions there stay plain files, and archives are
@@ -266,7 +268,13 @@ export class ArchiveStore {
     const { config } = deps;
     this.tunables = { ...ARCHIVE_TUNABLES, ...config.tunables };
     this.guard = new GuardedArchiveFiles({ files: config.files, fs: deps.rawFs, path: deps.path, log: deps.log, roots: deps.roots });
-    this.archives = new Archives({ files: this.guard, host: config.host, log: deps.log, ...(config.tunables === undefined ? {} : { tunables: config.tunables }) });
+    this.archives = new Archives({
+      files: this.guard,
+      host: config.host,
+      log: deps.log,
+      ...(config.tunables === undefined ? {} : { tunables: config.tunables }),
+      ...(config.onLockBusy === undefined ? {} : { onLockBusy: config.onLockBusy }),
+    });
     this.volumes = new VolumeCache({ fs: deps.rawFs, path: deps.path, ...(config.volumeOf === undefined ? {} : { volumeOf: config.volumeOf }) });
   }
 
