@@ -26,23 +26,62 @@ export function readUpTo(path: string, limit: number): Promise<Uint8Array> {
   return readUpToWith(path, limit, NODE_READ_STEPS);
 }
 
-/** `readUpTo` through the given steps. */
+/**
+ * `readUpTo` through the given steps. Reads in chunks of at most `READ_CHUNK_BYTES` and takes the next chunk only once
+ * the last one is full, so a small file costs one chunk, not `limit`: the limit can be a size setting of gigabytes.
+ */
 export async function readUpToWith<Handle>(path: string, limit: number, steps: ReadSteps<Handle>): Promise<Uint8Array> {
   const handle = await steps.open(path);
   try {
-    const buffer = new Uint8Array(Math.max(0, Math.floor(limit)));
-    let filled = 0;
-    while (filled < buffer.byteLength) {
-      const bytesRead = await steps.read(handle, buffer, filled, buffer.byteLength - filled);
-      if (bytesRead === 0) {
+    const wanted = Math.max(0, Math.floor(limit));
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (total < wanted) {
+      const size = Math.min(READ_CHUNK_BYTES, wanted - total);
+      const chunk = await fill(handle, new Uint8Array(size), steps);
+      if (chunk.byteLength > 0) {
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      }
+      if (chunk.byteLength < size) {
         break;
       }
-      filled += bytesRead;
     }
-    return filled === buffer.byteLength ? buffer : buffer.slice(0, filled);
+    return joined(chunks, total);
   } finally {
     await steps.close(handle);
   }
+}
+
+/** The most `readUpTo` asks for in one chunk. */
+const READ_CHUNK_BYTES = 64 * 1024;
+
+/** `buffer` filled from where the last read stopped, or the part of it the file had left. */
+async function fill<Handle>(handle: Handle, buffer: Uint8Array, steps: ReadSteps<Handle>): Promise<Uint8Array> {
+  let filled = 0;
+  while (filled < buffer.byteLength) {
+    const bytesRead = await steps.read(handle, buffer, filled, buffer.byteLength - filled);
+    if (bytesRead === 0) {
+      break;
+    }
+    filled += bytesRead;
+  }
+  return filled === buffer.byteLength ? buffer : buffer.subarray(0, filled);
+}
+
+/** The chunks as one array of `total` bytes. One full chunk is given as it is; anything else is copied to its size. */
+function joined(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const only = chunks.length === 1 ? chunks[0] : undefined;
+  if (only !== undefined && only.byteLength === only.buffer.byteLength) {
+    return only;
+  }
+  const result = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return result;
 }
 
 /** Which file a name or a handle leads to: its device and inode, as `stat` with `bigint` gives them. */
