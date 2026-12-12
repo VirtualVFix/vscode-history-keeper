@@ -310,7 +310,9 @@ History Keeper can show a page of numbers about its own work: what the history h
 - The page updates at most once a second while it is visible.
 - Turning the setting off closes the page and drops the numbers. Turning it on again starts from zero.
 
-<!-- screenshot: docs/images/metrics.png, added after the user approves it -->
+The metrics page for a window with two projects, after a few saves:
+
+![The metrics page with its Storage, Activity and Write speed groups](docs/images/metrics.png)
 
 The page has three groups:
 
