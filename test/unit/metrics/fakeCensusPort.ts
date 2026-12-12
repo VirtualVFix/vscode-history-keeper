@@ -4,6 +4,11 @@ import * as path from 'node:path';
 import type { CensusArchive, CensusOwner, CensusPort } from '../../../src/contracts';
 import type { EntryStat, ListedEntryType } from '../../../src/core/storage/fileSystem';
 
+/** An error as Node gives it for a failed file system call: the errno code in the message and in `code`. */
+function errnoError(code: string, syscall: string, entryPath: string): Error {
+  return Object.assign(new Error(`${code}: injected ${syscall} failure, '${entryPath}'`), { code });
+}
+
 /** One call the census made on the port. */
 export interface PortCall {
   readonly op: 'owners' | 'readDirectory' | 'stat' | 'archiveIndexes' | 'archive';
@@ -25,6 +30,12 @@ export class FakeCensusTree {
   private readonly folders = new Set<string>();
   private readonly links = new Map<string, 'symlink' | 'fileLink'>();
   private readonly gone = new Set<string>();
+  /** Folders whose listing rejects, with the errno code of the error. */
+  private readonly unlistable = new Map<string, string>();
+  /** Files whose stat rejects, with the errno code of the error. */
+  private readonly unstatable = new Map<string, string>();
+  /** Roots whose archive listing throws part way, after the archives it yielded. */
+  private readonly failingArchiveRoots = new Set<string>();
   private readonly archives = new Map<string, CensusArchive[]>();
   private readonly ownerList: CensusOwner[] = [];
 
@@ -63,6 +74,29 @@ export class FakeCensusTree {
     return this;
   }
 
+  /**
+   * A folder that exists, and is listed by its parent, but whose own listing rejects with an error carrying `code`, as a
+   * folder without read permission does (EACCES). What `file` put under it stays out of reach.
+   */
+  unreadableFolder(folderPath: string, code = 'EACCES'): this {
+    this.folder(folderPath);
+    this.unlistable.set(folderPath, code);
+    return this;
+  }
+
+  /** A file of `size` bytes that its folder lists, but whose stat rejects with an error carrying `code`. */
+  unstatableFile(filePath: string, size = 10, code = 'EACCES'): this {
+    this.file(filePath, size);
+    this.unstatable.set(filePath, code);
+    return this;
+  }
+
+  /** Makes the archive listing of `root` throw once it has yielded the archives added for it. */
+  failingArchives(root: string): this {
+    this.failingArchiveRoots.add(root);
+    return this;
+  }
+
   /** A month's archive directly in `root`: a file of `size` bytes, and its entry names as the port yields them. */
   archive(root: string, name: string, entryNames: readonly string[], size = 1000): this {
     const archivePath = path.posix.join(root, name);
@@ -88,6 +122,10 @@ export class FakeCensusTree {
       },
       readDirectory: (folderPath: string) => {
         this.record({ op: 'readDirectory', path: folderPath });
+        const code = this.unlistable.get(folderPath);
+        if (code !== undefined) {
+          return Promise.reject(errnoError(code, 'scandir', folderPath));
+        }
         return Promise.resolve(this.list(folderPath));
       },
       stat: async (entryPath: string) => {
@@ -97,6 +135,10 @@ export class FakeCensusTree {
         try {
           if (this.slowStats) {
             await new Promise((resolve) => setImmediate(resolve));
+          }
+          const code = this.unstatable.get(entryPath);
+          if (code !== undefined) {
+            throw errnoError(code, 'stat', entryPath);
           }
           return this.statOf(entryPath);
         } finally {
@@ -117,6 +159,9 @@ export class FakeCensusTree {
     for (const archive of this.archives.get(root) ?? []) {
       this.record({ op: 'archive', path: archive.archivePath });
       yield archive;
+    }
+    if (this.failingArchiveRoots.has(root)) {
+      throw new Error(`EIO: injected failure listing the archives of ${root}`);
     }
   }
 

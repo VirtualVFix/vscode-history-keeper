@@ -11,11 +11,12 @@ function emptyCounts(): CensusCounts {
   return { files: 0, versions: 0, plainVersions: 0, zippedVersions: 0, bytes: 0, oldest: undefined, newest: undefined };
 }
 
-function census(total: Partial<CensusCounts> = {}, zipsNeedingRepair = 0, ownerNames: readonly string[] = ['app', '_external']): CensusResult {
+function census(total: Partial<CensusCounts> = {}, zipsNeedingRepair = 0, ownerNames: readonly string[] = ['app', '_external'], foldersUnreadable = 0): CensusResult {
   return {
     owners: ownerNames.map((name) => ({ name, ...emptyCounts() })),
     total: { ...emptyCounts(), ...total },
     zipsNeedingRepair,
+    foldersUnreadable,
   };
 }
 
@@ -163,5 +164,66 @@ describe('buildView', () => {
     const recorder = aggregate();
     recorder.versionWritten({ kind: 'save', held: false, archived: false, ms: 0, bytes: 4096, purged: 0 });
     assert.doesNotMatch(row(doneView(recorder), 'speed.rate').value, /NaN|undefined|Infinity/);
+  });
+});
+
+describe('buildView: a count that could not read everything', () => {
+  /** The ids of the Storage rows. */
+  function storageIds(view: MetricsView): string[] {
+    return group(view, 'Storage').rows.map((r) => r.id);
+  }
+
+  function failedView(activity = aggregate()): MetricsView {
+    return buildView({ activity: activity.snapshot(), census: { state: 'failed' } });
+  }
+
+  it("shows Folders that couldn't be read with their number when the count skipped any", () => {
+    const unreadable = row(doneView(aggregate(), census({ files: 2, versions: 5 }, 0, ['app'], 3)), 'storage.foldersUnreadable');
+    assert.equal(unreadable.label, "Folders that couldn't be read");
+    assert.equal(numberIn(unreadable.value), 3);
+  });
+
+  it("has no Folders that couldn't be read row when every folder was read", () => {
+    assert.ok(!storageIds(doneView()).includes('storage.foldersUnreadable'), storageIds(doneView()).join(', '));
+  });
+
+  it('shows the unreadable folders of the running totals while counting', () => {
+    const view = buildView({ activity: aggregate().snapshot(), census: { state: 'counting', running: census({}, 0, ['app'], 1) } });
+    assert.equal(numberIn(row(view, 'storage.foldersUnreadable').value), 1);
+  });
+
+  it('shows one Storage row, storage.failed, when the count failed', () => {
+    assert.deepEqual(storageIds(failedView()), ['storage.failed']);
+  });
+
+  it('says the count failed and that the output channel says why', () => {
+    assert.equal(row(failedView(), 'storage.failed').label, "Couldn't count the storage. The output channel says why.");
+  });
+
+  it('shows no storage number when the count failed', () => {
+    for (const candidate of group(failedView(), 'Storage').rows) {
+      assert.deepEqual(numbersIn(`${candidate.label} ${candidate.value}`), [], `${candidate.label} ${candidate.value}`);
+    }
+  });
+
+  it('is not counting when the count failed', () => {
+    const view = failedView();
+    assert.equal(view.counting, false);
+    assert.doesNotMatch(JSON.stringify(view), /Counting/);
+  });
+
+  it('still shows the Activity and Write speed groups when the count failed', () => {
+    const recorder = aggregate();
+    recorder.versionWritten({ kind: 'save', held: false, archived: false, ms: 3, bytes: 50, purged: 0 });
+    const view = failedView(recorder);
+    assert.deepEqual(
+      view.groups.map((candidate) => candidate.title),
+      ['Storage', 'Activity', 'Write speed'],
+    );
+    assert.equal(numberIn(row(view, 'activity.written').value), 1);
+  });
+
+  it('shows no NaN, undefined or Infinity when the count failed', () => {
+    assert.doesNotMatch(JSON.stringify(failedView()), /NaN|undefined|Infinity/);
   });
 });

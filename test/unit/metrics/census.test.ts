@@ -340,3 +340,115 @@ describe('countHistory', () => {
     }
   });
 });
+
+// A count that meets a folder or a file it can't read goes on and says so in `foldersUnreadable`; only what still
+// throws (the archive listing, the owners) fails the whole count, which the page then shows as failed.
+describe('countHistory: what it can not read', () => {
+  it('reports no unreadable folder when every folder was read', async () => {
+    const result = await counted(new FakeCensusTree().owner('app', APP).file(`${APP}/src/a_${T1}.ts`));
+    assert.equal(result.foldersUnreadable, 0);
+  });
+
+  it("skips a folder it can't list, counts it under foldersUnreadable and counts the rest", async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .file(`${APP}/a/x_${T1}.ts`, 10)
+      .unreadableFolder(`${APP}/locked`)
+      .file(`${APP}/locked/hidden_${T1}.ts`, 1000)
+      .file(`${APP}/z/y_${T2}.ts`, 10);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 1);
+    assert.equal(result.total.versions, 2);
+    assert.equal(result.total.files, 2);
+    assert.equal(result.total.bytes, 20);
+  });
+
+  it("goes on with the other owners after a storage root it can't list", async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .owner('_external', EXTERNAL)
+      .unreadableFolder(APP)
+      .file(`${APP}/src/a_${T1}.ts`)
+      .file(`${EXTERNAL}/home/x_${T3}.md`, 7);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 1);
+    assert.equal(ownerOf(result, 'app').versions, 0);
+    assert.equal(ownerOf(result, '_external').versions, 1);
+    assert.equal(ownerOf(result, '_external').bytes, 7);
+  });
+
+  it("counts every folder it can't list once, across owners", async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .owner('_external', EXTERNAL)
+      .unreadableFolder(`${APP}/one`)
+      .unreadableFolder(`${APP}/two/deeper`)
+      .file(`${APP}/two/b_${T1}.ts`)
+      .unreadableFolder(`${EXTERNAL}/home`);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 3);
+    assert.equal(result.total.versions, 1);
+  });
+
+  it('counts a folder whose listing fails with any error, not only a denied one', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).unreadableFolder(`${APP}/io`, 'EIO').unreadableFolder(`${APP}/busy`, 'EBUSY').file(`${APP}/a_${T1}.ts`);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 2);
+    assert.equal(result.total.versions, 1);
+  });
+
+  it('reads the zips of a root after a folder in it could not be listed', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .unreadableFolder(`${APP}/locked`)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T1}.ts`, `src/b_${T1}.ts`]);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 1);
+    assert.equal(result.total.zippedVersions, 2);
+  });
+
+  it('shows the unreadable folders in the running totals too', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .unreadableFolder(`${APP}/locked`)
+      .file(`${APP}/a/x_${T1}.ts`)
+      .file(`${APP}/z/y_${T1}.ts`)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T0}.ts`]);
+    const progress: CensusResult[] = [];
+    const result = await countHistory(tree.port(), { cancel: { cancelled: false }, progressMs: 0, onProgress: (running) => progress.push(running) });
+    assert.equal(result?.foldersUnreadable, 1);
+    assert.ok(
+      progress.some((running) => running.foldersUnreadable === 1),
+      `no progress report had the unreadable folder: ${progress.map((running) => running.foldersUnreadable).join(', ')}`,
+    );
+  });
+
+  it('counts a version whose stat fails, without its size, and goes on', async () => {
+    // The file is there (its folder listed it), so it is a version; only its size is unknown. It is no folder, so the
+    // unreadable folders stay at 0.
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .file(`${APP}/src/a_${T1}.ts`, 40)
+      .unstatableFile(`${APP}/src/b_${T2}.ts`, 50)
+      .file(`${APP}/src/c_${T3}.ts`, 2);
+    const result = await counted(tree);
+    assert.equal(result.total.versions, 3);
+    assert.equal(result.total.plainVersions, 3);
+    assert.equal(result.total.files, 3);
+    assert.equal(result.total.bytes, 42);
+    assert.equal(result.total.newest, timeOf(T3));
+    assert.equal(result.foldersUnreadable, 0);
+  });
+
+  it('adds no size and no version for another file whose stat fails', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).file(`${APP}/src/a_${T1}.ts`, 40).unstatableFile(`${APP}/src/a_${T1}.ts.meta.json`, 30, 'EIO');
+    const result = await counted(tree);
+    assert.equal(result.total.versions, 1);
+    assert.equal(result.total.bytes, 40);
+  });
+
+  it('rejects when the zips of a root can not be listed, so the page can show the count failed', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).file(`${APP}/src/a_${T1}.ts`).archive(APP, 'history-2026-10.zip', [`src/a_${T0}.ts`]).failingArchives(APP);
+    await assert.rejects(countHistory(tree.port(), { cancel: { cancelled: false } }), /EIO/);
+  });
+});

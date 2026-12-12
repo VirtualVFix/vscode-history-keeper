@@ -4,7 +4,7 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { commands, Range, TabInputWebview, Uri, window, workspace } from 'vscode';
+import { commands, ConfigurationTarget, Range, TabInputWebview, Uri, window, workspace } from 'vscode';
 import { formatTimestamp } from '../../../src/core/storage/names';
 import { Cleanup, closeAllEditors, editAndSave, sleep, versionsOf } from '../hooks/helpers';
 import { hooksFile } from '../hooks/scenario';
@@ -220,7 +220,8 @@ describe('metrics page', () => {
 
     await waitUntil(() => metrics.panel() === undefined, 'the page to close');
     assert.equal(panel.visible, false);
-    assert.equal(webviewTabs(), 0);
+    // VS Code removes a disposed panel's tab a little later.
+    await waitUntil(() => webviewTabs() === 0, "the page's tab to close");
   });
 
   it('ends the storage count when metrics are turned off', async () => {
@@ -233,6 +234,92 @@ describe('metrics page', () => {
 
     await within(panel.whenCounted(), 5000, 'the count after metrics went off');
     await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+  });
+
+  it('cancels the storage count when metrics are turned off: no census call once the page closed', async () => {
+    const { metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const hold = metrics.holdCensus();
+    cleanup.defer(() => hold.release());
+    const panel = await openPanel(metrics);
+    await waitUntil(() => hold.waiting() > 0, 'the count to reach the held census port');
+    const atClose = metrics.censusCalls();
+
+    await setMetrics(cleanup, false);
+    await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+    hold.release();
+
+    await within(panel.whenCounted(), 5000, 'the cancelled count');
+    await sleep(300);
+    assert.equal(metrics.censusCalls(), atClose, 'census port calls after the page closed');
+  });
+
+  it('cancels the storage count when the page is closed: no census call once the tab is gone', async () => {
+    const { metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const hold = metrics.holdCensus();
+    cleanup.defer(() => hold.release());
+    const panel = await openPanel(metrics);
+    await waitUntil(() => hold.waiting() > 0, 'the count to reach the held census port');
+    const atClose = metrics.censusCalls();
+
+    await closeAllEditors();
+    await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+    hold.release();
+
+    await within(panel.whenCounted(), 5000, 'the cancelled count');
+    await sleep(300);
+    assert.equal(metrics.censusCalls(), atClose, 'census port calls after the page closed');
+  });
+
+  it('counts the census port calls of a count that runs to its end', async () => {
+    const { metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const before = metrics.censusCalls();
+    await firstCount(await openPanel(metrics));
+    assert.ok(metrics.censusCalls() > before, `census port calls stayed at ${before}`);
+  });
+
+  it('counts two saves inside mergeWindow as one held for the window and one written at its end', async function () {
+    this.timeout(40000);
+    const { store, hooks, metrics } = fixture;
+    const windowSeconds = 8;
+    await withoutDiskCapture();
+    // User settings: a workspace write would save the workspace file, a save the hooks would count too.
+    await cleanup.setting('mergeWindow', windowSeconds, ConfigurationTarget.Global);
+    await waitUntil(() => workspace.getConfiguration('historyKeeper').get<unknown>('mergeWindow') === windowSeconds, `mergeWindow to read ${windowSeconds}`);
+    // A save the settings writes caused ends its window here, before metrics start counting.
+    await hooks.idle();
+    await setMetrics(cleanup, true);
+    const start = (await openPanel(metrics)).snapshot();
+    const before = {
+      deferred: countIn(start, 'activity.skipped.deferred') ?? 0,
+      held: countIn(start, 'activity.held') ?? 0,
+      written: countIn(start, 'activity.written') ?? 0,
+    };
+    const file = newFile('metrics-window', 'on disk\n');
+    const document = await workspace.openTextDocument(Uri.file(file));
+    const editor = await window.showTextDocument(document);
+    const whole = (): Range => new Range(document.positionAt(0), document.positionAt(document.getText().length));
+
+    // The first save is kept at once and opens the window. Wait for its version: idle() would wait the window out.
+    assert.ok(await editor.edit((builder) => builder.replace(whole(), 'first\n')), 'first edit failed');
+    const firstSavedAt = Date.now();
+    assert.ok(await document.save(), 'first save failed');
+    await waitUntil(async () => (await versionsOf(store, file)).some((version) => version.kind === 'save'), "the first save's version");
+    assert.ok(await editor.edit((builder) => builder.replace(whole(), 'second\n')), 'second edit failed');
+    assert.ok(await document.save(), 'second save failed');
+    const gap = Date.now() - firstSavedAt;
+    // The window ends `mergeWindow` seconds after the whole second of the first version, so a second must be left.
+    assert.ok(gap < (windowSeconds - 2) * 1000, `setup: the second save came ${gap} ms after the first, too late for the window`);
+    // Waits out the window: the held save is written at its end.
+    await hooks.idle();
+
+    const versions = await versionsOf(store, file);
+    assert.equal(versions.filter((version) => version.kind === 'save').length, 2, `setup: ${JSON.stringify(versions.map((version) => version.kind))}`);
+    const view = await waitForView(await openPanel(metrics), (candidate) => (countIn(candidate, 'activity.held') ?? 0) === before.held + 1, 'one version written at the end of a window');
+    assert.equal((countIn(view, 'activity.skipped.deferred') ?? 0) - before.deferred, 1, 'saves held for the merge window');
+    assert.equal((countIn(view, 'activity.written') ?? 0) - before.written, versions.length, 'versions written');
   });
 
   it('starts the activity from zero when metrics are turned on again', async () => {
@@ -256,8 +343,6 @@ describe('metrics page', () => {
     const { hooks, metrics } = fixture;
     await withoutDiskCapture();
     await setMetrics(cleanup, false);
-    // The switch learns of the setting from a change event: give it a moment after a test that left metrics on.
-    await sleep(500);
     const before = metrics.recorderCalls();
 
     await editAndSave(hooks, newFile('metrics-off', 'on disk\n'), 'saved\n');
