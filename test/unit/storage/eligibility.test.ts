@@ -44,6 +44,8 @@ describe('The eligibility the store checks and the block Restore asks by (HK-11)
         path: input.path,
         enabled: input.enabled,
         exclude: input.exclude,
+        excludeDotFiles: false,
+        includeDotFiles: [],
         projectRoot: input.project?.root,
         isHistoryPath: input.isHistoryPath,
       });

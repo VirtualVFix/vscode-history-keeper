@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import { historyVerdict, matchesExclude, type HistoryRuleInput } from '../../../src/core/rules/historyRules';
 
 function input(overrides: Partial<HistoryRuleInput> = {}): HistoryRuleInput {
-  return { path: '/p/src/main.ts', enabled: 'always', exclude: [], projectRoot: '/p', isHistoryPath: false, ...overrides };
+  return { path: '/p/src/main.ts', enabled: 'always', exclude: [], excludeDotFiles: false, includeDotFiles: [], projectRoot: '/p', isHistoryPath: false, ...overrides };
 }
 
 describe('historyVerdict', () => {

@@ -54,10 +54,10 @@ export interface SaveRequest {
 }
 
 /**
- * Whether a file gets history: `allowed`, or the setting that keeps it from getting any (`exclude`, `enabled`), or
- * `storage` for a path inside a storage root.
+ * Whether a file gets history: `allowed`, or the setting that keeps it from getting any (`exclude`, `excludeDotFiles`,
+ * `enabled`), or `storage` for a path inside a storage root.
  */
-export type HistoryEligibility = 'allowed' | 'exclude' | 'enabled' | 'storage';
+export type HistoryEligibility = 'allowed' | 'exclude' | 'excludeDotFiles' | 'enabled' | 'storage';
 
 /** Why `saveVersion` kept nothing. */
 export type SkipReason =

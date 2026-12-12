@@ -12,6 +12,8 @@ export function eligibilityOfVerdict(verdict: HistoryVerdict): HistoryEligibilit
       return 'allowed';
     case 'excluded':
       return 'exclude';
+    case 'dotFile':
+      return 'excludeDotFiles';
     case 'disabled':
     case 'outsideWorkspace':
       return 'enabled';

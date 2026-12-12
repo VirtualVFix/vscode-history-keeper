@@ -102,6 +102,8 @@ export type StoreSettings = Pick<
   | 'skipUnchanged'
   | 'enabled'
   | 'exclude'
+  | 'excludeDotFiles'
+  | 'includeDotFiles'
 >;
 
 export type { StoreArchiveDeps } from './archiveStore';
@@ -1779,6 +1781,8 @@ export class HistoryCore {
         path: sourcePath,
         enabled: settings.enabled,
         exclude: settings.exclude,
+        excludeDotFiles: settings.excludeDotFiles,
+        includeDotFiles: settings.includeDotFiles,
         projectRoot: this.projectFor(sourcePath)?.root,
         isHistoryPath: this.isHistoryPath(sourcePath),
       }),

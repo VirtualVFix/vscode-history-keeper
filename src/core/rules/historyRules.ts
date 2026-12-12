@@ -9,6 +9,10 @@ export interface HistoryRuleInput {
   readonly path: string;
   readonly enabled: EnabledMode;
   readonly exclude: readonly string[];
+  /** Whether a dot in a folder or file name of the path keeps the file out (`historyKeeper.excludeDotFiles`). */
+  readonly excludeDotFiles: boolean;
+  /** Globs that lift the dot rule, matched like `exclude` (`historyKeeper.includeDotFiles`). */
+  readonly includeDotFiles: readonly string[];
   /** Root of the workspace folder that holds the file (`store.projectFor(path)?.root`), undefined for an outside file. */
   readonly projectRoot: string | undefined;
   /** True when the path is inside a storage root (`store.isHistoryPath`). */
@@ -16,7 +20,7 @@ export interface HistoryRuleInput {
 }
 
 /** Why a file gets no history, or `keep`. */
-export type HistoryVerdict = 'keep' | 'disabled' | 'outsideWorkspace' | 'excluded' | 'historyPath';
+export type HistoryVerdict = 'keep' | 'disabled' | 'outsideWorkspace' | 'excluded' | 'dotFile' | 'historyPath';
 
 /** The verdict for one file. History paths lose first, then `enabled`, then `exclude`. */
 export function historyVerdict(input: HistoryRuleInput): HistoryVerdict {
