@@ -14,6 +14,8 @@ All notable changes to History Keeper are listed here, newest first.
 - Added `historyKeeper.excludeDotFiles`, on by default: a file gets no history when a folder name or the file name in its path starts with a dot. A file in a workspace folder is checked by its path inside that folder, so a project under `~/.dotfiles` still gets history. A file outside the workspace folders is checked by its full path, so `~/.zshrc` gets none. It applies wherever `historyKeeper.exclude` does. Save Checkpoint still keeps a version on purpose.
 - Added `historyKeeper.includeDotFiles`, the exceptions to the dot rule. By default it lists `.github/`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.env.example`, `.prettierrc*` and `.eslintrc*`. `historyKeeper.exclude` is checked first and wins, so `.vscode/settings.json` stays out, and `.env` stays out too.
 - Changed `historyKeeper.watchOutsideFiles` and the question Restore asks about an excluded file: they follow `historyKeeper.excludeDotFiles` as well as `historyKeeper.exclude`.
+- Fixed patterns in `historyKeeper.exclude` that start with `~` or a drive letter never matching on Windows when the drive letter's case differed. VS Code writes `c:`, while the home folder and typed patterns use `C:`. The drive letter now matches in either case.
+- Fixed an empty pattern in `historyKeeper.exclude` breaking the check of every file. An empty pattern now matches nothing.
 - Changed the agents guide: an agent skips the files `historyKeeper.exclude` and `historyKeeper.excludeDotFiles` keep out, its own edits to dot files get no history unless `historyKeeper.includeDotFiles` lists them, and the Settings table lists both new settings.
 
 ## 0.2.1

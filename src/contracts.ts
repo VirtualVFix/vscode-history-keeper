@@ -46,10 +46,10 @@ export interface SaveRequest {
   /**
    * Whether the file got history when the user was asked, or when an automatic request (an original, a save, a disk
    * capture) was allowed, by `enabled`, `exclude`, the dot rule (`excludeDotFiles`, `includeDotFiles`) and the storage
-   * roots. When the file's eligibility is another one at
-   * write time (a setting changed while the save waited in a queue), nothing is kept and the reason is
-   * `eligibilityChanged`. Checked with `versionDir`, before the source is read, before a request is held for its merge
-   * window, and again when a held request is written. Checkpoints pass none.
+   * roots. When the file's eligibility is another one at write time (a setting changed while the save waited in a
+   * queue), nothing is kept and the reason is `eligibilityChanged`. Checked with `versionDir`, before the source is
+   * read, before a request is held for its merge window, and again when a held request is written. Checkpoints pass
+   * none.
    */
   readonly eligibility?: HistoryEligibility;
 }

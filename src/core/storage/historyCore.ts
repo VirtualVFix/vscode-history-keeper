@@ -1892,8 +1892,9 @@ export class HistoryCore {
 
   /**
    * Writes a held request through the normal save, under its own time and with the eligibility it had when it was held,
-   * so a change of `enabled`, `exclude` or the dot rule (`excludeDotFiles`, `includeDotFiles`) since keeps it out. Never throws: the failure is logged, as it was nobody's
-   * call that asked for this write. Returns whether a version was written.
+   * so a change of `enabled`, `exclude` or the dot rule (`excludeDotFiles`, `includeDotFiles`) since keeps it out. Never
+   * throws: the failure is logged, as it was nobody's call that asked for this write. Returns whether a version was
+   * written.
    */
   private async writeHeld(held: HeldRequest): Promise<boolean> {
     // The spelling of the request that is held, not the one that opened the window.
@@ -1961,11 +1962,11 @@ export class HistoryCore {
    * writes. A project's root is a folder, so it reports `missing` like any folder: it has no versions, and `locate`
    * would put them into the project itself or straight into the storage folder. A storage move that ran first took the
    * folder away: keep nothing (`moved`). A change of `enabled`, `exclude` or the dot rule (`excludeDotFiles`,
-   * `includeDotFiles`) gave the file another eligibility: keep
-   * nothing (`eligibilityChanged`). In both cases the caller asks again about the new state. They run before the source
-   * is read, so they win over `missing` and `tooLarge` and cost no read, and `moved` wins over `eligibilityChanged`.
-   * `enabled`, `exclude` and the dot-rule settings are live settings: this check is the last point before the save starts reading the source,
-   * and a setting changed after it applies to the next save.
+   * `includeDotFiles`) gave the file another eligibility: keep nothing (`eligibilityChanged`). In both cases the caller
+   * asks again about the new state. They run before the source is read, so they win over `missing` and `tooLarge` and
+   * cost no read, and `moved` wins over `eligibilityChanged`. `enabled`, `exclude` and the dot-rule settings are live
+   * settings: this check is the last point before the save starts reading the source, and a setting changed after it
+   * applies to the next save.
    */
   private rejection(sourcePath: string, request: SaveRequest, settings: StoreSettings): SkipReason | undefined {
     if (this.isHistoryPath(sourcePath)) {
