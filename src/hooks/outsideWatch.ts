@@ -41,7 +41,7 @@ export interface OutsideWatchDeps {
 }
 
 /** The settings whose change can move a file in or out of the watched set. */
-const WATCH_SETTINGS = ['watchOutsideFiles', 'captureExternalChanges', 'enabled', 'exclude'] as const;
+const WATCH_SETTINGS = ['watchOutsideFiles', 'captureExternalChanges', 'enabled', 'exclude', 'excludeDotFiles', 'includeDotFiles'] as const;
 
 /** The watched set of outside files, the recent list behind it and the watchers on its folders. */
 export class OutsideWatch implements Disposable {
