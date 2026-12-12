@@ -1,18 +1,16 @@
-// End to end in a window without folders: a file opened by its absolute path (from the `empty` fixture copy) keeps its
-// versions in the extension's global storage under `history/_external/<absolute path>`, the History view shows them
-// under Current File, and a click compares a version with the file.
+// End to end in a window without folders: a file opened by its absolute path (in the window's folder for outside files,
+// under the OS temp folder) keeps its versions in the extension's global storage under
+// `history/_external/<absolute path>`, the History view shows them under Current File, and a click compares a version
+// with the file.
 import * as assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { commands, workspace } from 'vscode';
 import { COMMANDS, EXTENSION_ID } from '../../../src/constants';
 import { DEFAULT_STORAGE_SUBFOLDER, EXTERNAL_FOLDER } from '../../../src/model';
-import { Cleanup, closeAllEditors, editAndSave } from '../hooks/helpers';
+import { Cleanup, closeAllEditors, editAndSave, outsidePath } from '../hooks/helpers';
 import { showFile, versionRows, waitForRows } from '../tree/helpers';
 import { clickRow, expectDiffWithCurrent, setUserSetting, versionFilesIn, windowEnv, type WindowEnv } from '../e2e/steps';
-
-/** The `empty` fixture copy that `.vscode-test.mjs` makes for this window, next to the compiled tests' repository root. */
-const EMPTY_FIXTURE = resolve(__dirname, '..', '..', '..', '..', '.vscode-test', 'fixtures', 'empty');
 
 /** The folder under `_external` that mirrors the absolute folder `dir`: without the leading separator, a drive letter as a folder. */
 function externalMirror(storageFolder: string, dir: string): string {
@@ -28,8 +26,8 @@ describe('e2e without folders', function () {
   beforeEach(async () => {
     env = await windowEnv();
     assert.equal(workspace.workspaceFolders, undefined, 'the empty window should have no folder');
-    const outside = join(EMPTY_FIXTURE, 'outside');
-    assert.ok(existsSync(outside), `setup: no fixture copy at ${outside}`);
+    // Not the `empty` fixture copy: it sits under `.vscode-test/`, which keeps an outside file out of the history.
+    const outside = outsidePath('empty-e2e');
     await closeAllEditors();
     await setUserSetting(cleanup, 'enabled', 'always');
     await commands.executeCommand(COMMANDS.filterCurrentFile);

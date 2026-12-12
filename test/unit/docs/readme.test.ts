@@ -33,6 +33,7 @@ import {
   unreadableArchiveNames,
 } from './archiveDocText';
 import { scanLogMessages, type LogLevel } from './logMessages';
+import { DEFAULT_SETTINGS } from '../../../src/model';
 
 const GUIDE_PATH = 'docs/agents-history-keeper.md';
 
@@ -995,5 +996,97 @@ describe('README (README.md)', () => {
         assert.ok(limits().includes(`- ${line}`), 'the bullet is gone or reworded');
       });
     }
+  });
+
+  // The dot rule and the new default excludes: both settings in the table, every default pattern written out where a
+  // user can copy it, and a part that explains the dot rule.
+  describe('dot files and the default excludes', () => {
+    const COLUMNS = ['Setting', 'Values', 'Default', 'What it does'];
+
+    function settingsSection(): string {
+      return sectionText(readme(), 'Settings');
+    }
+
+    /** The Settings table row of `id`. Fails the test when there is none. */
+    function settingRow(id: string): string[] {
+      const row = requireTable(settingsSection(), COLUMNS, '## Settings').rows.find((cells) => idOf(cells[0]) === id);
+      assert.ok(row, `the Settings table has no row for ${id}`);
+      return row;
+    }
+
+    /**
+     * The patterns of `patterns` that the Settings section doesn't write out: neither as a code span in its prose nor as
+     * a JSON string on a line of a code block, like `"**\/.git/**",`.
+     */
+    function unlisted(patterns: readonly string[]): string[] {
+      const section = settingsSection();
+      const spans = codeSpans(withoutCodeBlocks(section));
+      const blockValues = docCodeBlocks(section)
+        .flatMap((block) => block.body.split('\n'))
+        .map((line) => line.trim().replace(/,$/, ''));
+      return patterns.filter((pattern) => !spans.includes(pattern) && !blockValues.includes(JSON.stringify(pattern)));
+    }
+
+    /** The heading of the part on dot files, any level, or undefined. */
+    function dotFilesHeading(): { level: number; text: string } | undefined {
+      return docHeadings(readme()).find((h) => /\bDot files\b/.test(h.text));
+    }
+
+    /** The text of the part on dot files. Fails the test when there is none. */
+    function dotFilesPart(): string {
+      const heading = dotFilesHeading();
+      assert.ok(heading, 'no heading names Dot files');
+      return sectionText(readme(), heading.text);
+    }
+
+    it('has a Settings row for historyKeeper.excludeDotFiles with the values true and false and the default true', () => {
+      const row = settingRow('historyKeeper.excludeDotFiles');
+      assert.deepEqual(codeSpans(row[1] ?? '').sort(), ['false', 'true']);
+      assert.equal(unquoteCell(row[2] ?? ''), 'true');
+    });
+
+    it('has a Settings row for historyKeeper.includeDotFiles, an array of globs', () => {
+      const row = settingRow('historyKeeper.includeDotFiles');
+      assert.match(row[1] ?? '', /\bglobs?\b/i);
+    });
+
+    it('writes out every default pattern of historyKeeper.exclude in the Settings section', () => {
+      assert.deepEqual(unlisted(DEFAULT_SETTINGS.exclude), []);
+    });
+
+    it('writes out every default exception of historyKeeper.includeDotFiles in the Settings section', () => {
+      assert.deepEqual(unlisted(DEFAULT_SETTINGS.includeDotFiles), []);
+    });
+
+    it('has a part headed Dot files, an H3 so the H2 outline stays as it is', () => {
+      const heading = dotFilesHeading();
+      assert.ok(heading, 'no heading names Dot files');
+      assert.equal(heading.level, 3, `the Dot files heading is level ${heading.level}`);
+    });
+
+    it('names both settings and .env in the Dot files part', () => {
+      const part = dotFilesPart();
+      const spans = codeSpans(part);
+      for (const wanted of ['historyKeeper.excludeDotFiles', 'historyKeeper.includeDotFiles', '.env']) {
+        assert.ok(spans.includes(wanted), `the Dot files part has no \`${wanted}\``);
+      }
+    });
+
+    it('says in the Dot files part that a file in a workspace folder is checked by its path inside that folder', () => {
+      assert.match(withoutCodeBlocks(dotFilesPart()), /\binside (that|the|its) (workspace )?folder\b/i);
+    });
+
+    it('says that a user who set historyKeeper.exclude keeps that list and gets none of the new defaults', () => {
+      const blocks = proseBlocks(readme()).filter(
+        (block) => block.includes('`historyKeeper.exclude`') && /\b(your own|you set|set your)\b/i.test(block) && /\bdefaults?\b/i.test(block),
+      );
+      assert.ok(blocks.length > 0, 'no paragraph says a user-set historyKeeper.exclude keeps its value and misses the new defaults');
+    });
+
+    it('names excludeDotFiles in the Settings row of historyKeeper.watchOutsideFiles, next to exclude', () => {
+      const cell = settingRow('historyKeeper.watchOutsideFiles')[3] ?? '';
+      assert.ok(cell.includes('`exclude`'), cell);
+      assert.ok(cell.includes('`excludeDotFiles`'), cell);
+    });
   });
 });

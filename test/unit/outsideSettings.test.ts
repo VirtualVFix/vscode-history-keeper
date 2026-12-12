@@ -20,7 +20,7 @@ const properties = (JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'ut
 /** The text the setting shows in the Settings editor. */
 const DESCRIPTION =
   'Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. ' +
-  'Follows `captureExternalChanges` and `exclude`.';
+  'Follows `captureExternalChanges`, `exclude` and `excludeDotFiles`.';
 
 function parse(values: Record<string, unknown>) {
   return parseSettings((key) => values[key]);

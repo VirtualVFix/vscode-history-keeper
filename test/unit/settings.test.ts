@@ -58,6 +58,68 @@ describe('parseSettings', () => {
   });
 });
 
+describe('parseSettings: excludeDotFiles', () => {
+  it('defaults to true', () => {
+    assert.equal(DEFAULT_SETTINGS.excludeDotFiles, true);
+  });
+
+  it('reads true when excludeDotFiles is not set', () => {
+    assert.equal(parse({}).excludeDotFiles, true);
+  });
+
+  it('keeps false', () => {
+    assert.equal(parse({ excludeDotFiles: false }).excludeDotFiles, false);
+  });
+
+  it('keeps true', () => {
+    assert.equal(parse({ excludeDotFiles: true }).excludeDotFiles, true);
+  });
+
+  it('falls back to true for a value that is not a boolean', () => {
+    for (const value of ['false', 'true', 0, 1, null, [false], { off: true }]) {
+      assert.equal(parse({ excludeDotFiles: value }).excludeDotFiles, true, JSON.stringify(value));
+    }
+  });
+});
+
+describe('parseSettings: includeDotFiles', () => {
+  it('defaults to the common config files', () => {
+    assert.deepEqual(DEFAULT_SETTINGS.includeDotFiles, [
+      '**/.github/**',
+      '**/.gitignore',
+      '**/.gitattributes',
+      '**/.editorconfig',
+      '**/.env.example',
+      '**/.prettierrc*',
+      '**/.eslintrc*',
+    ]);
+  });
+
+  it('reads the default list when includeDotFiles is not set', () => {
+    assert.deepEqual(parse({}).includeDotFiles, DEFAULT_SETTINGS.includeDotFiles);
+  });
+
+  it("keeps the user's own list, in order", () => {
+    assert.deepEqual(parse({ includeDotFiles: ['**/.env', '~/.config/app/**', '**/.конфиг/**'] }).includeDotFiles, ['**/.env', '~/.config/app/**', '**/.конфиг/**']);
+  });
+
+  it('keeps an empty list, which lifts the dot rule for no file', () => {
+    assert.deepEqual(parse({ includeDotFiles: [] }).includeDotFiles, []);
+  });
+
+  it('falls back to the default list for a value that is not a list of strings', () => {
+    for (const value of ['**/.env', [1], ['**/.env', 2], [null], null, true, 0, { pattern: '**/.env' }]) {
+      assert.deepEqual(parse({ includeDotFiles: value }).includeDotFiles, DEFAULT_SETTINGS.includeDotFiles, JSON.stringify(value));
+    }
+  });
+
+  it('reads includeDotFiles apart from exclude', () => {
+    const settings = parse({ exclude: ['**/*.log'], includeDotFiles: ['**/.env'] });
+    assert.deepEqual(settings.exclude, ['**/*.log']);
+    assert.deepEqual(settings.includeDotFiles, ['**/.env']);
+  });
+});
+
 describe('parseSettings: storage.archive', () => {
   it('defaults to monthly', () => {
     assert.equal(DEFAULT_SETTINGS.storageArchive, 'monthly');

@@ -272,6 +272,113 @@ describe('package.json', () => {
     });
   });
 
+  describe('dot files and the default excludes', () => {
+    /** The schema fields these tests read. */
+    interface SettingSchema {
+      type?: unknown;
+      items?: { type?: unknown };
+      default?: unknown;
+      markdownDescription?: unknown;
+      description?: unknown;
+    }
+
+    /** The schema of `historyKeeper.<key>`, or undefined. */
+    function schema(key: string): SettingSchema | undefined {
+      return contributes.configuration.properties[`historyKeeper.${key}`] as SettingSchema | undefined;
+    }
+
+    /** The description of `historyKeeper.<key>`, Markdown or plain. */
+    function descriptionOf(key: string): string {
+      const property = schema(key);
+      const text = property?.markdownDescription ?? property?.description;
+      return typeof text === 'string' ? text : '';
+    }
+
+    /** The patterns `historyKeeper.exclude` had before the new defaults, in order. */
+    const FIRST_SEVEN = ['**/.history/**', '**/.vscode/**', '**/node_modules/**', '**/typings/**', '**/out/**', '**/Code/User/**', '**/.git/**'];
+
+    /** The typical generated files added to the default, in order. */
+    const ADDED = [
+      '**/.playwright-mcp/**',
+      '**/__pycache__/**',
+      '**/*.pyc',
+      '**/*.pyo',
+      '**/.venv/**',
+      '**/venv/**',
+      '**/.pytest_cache/**',
+      '**/.mypy_cache/**',
+      '**/.ruff_cache/**',
+      '**/dist/**',
+      '**/target/**',
+      '**/coverage/**',
+      '**/.next/**',
+      '**/.cache/**',
+      '**/.gradle/**',
+      '**/.idea/**',
+      '**/.vscode-test/**',
+      '**/*.log',
+      '**/*.class',
+      '**/*.o',
+      '**/.DS_Store',
+    ];
+
+    /** The exceptions to the dot rule, in order. */
+    const DOT_EXCEPTIONS = ['**/.github/**', '**/.gitignore', '**/.gitattributes', '**/.editorconfig', '**/.env.example', '**/.prettierrc*', '**/.eslintrc*'];
+
+    it('gives exclude the seven earlier patterns and then the 21 generated-file patterns, in order, 28 in all', () => {
+      assert.deepEqual(schema('exclude')?.default, [...FIRST_SEVEN, ...ADDED]);
+    });
+
+    it('gives DEFAULT_SETTINGS.exclude the same 28 patterns, in the same order', () => {
+      assert.deepEqual(DEFAULT_SETTINGS.exclude, [...FIRST_SEVEN, ...ADDED]);
+      assert.deepEqual(DEFAULT_SETTINGS.exclude, schema('exclude')?.default);
+    });
+
+    it('lists each default exclude pattern once', () => {
+      const patterns = DEFAULT_SETTINGS.exclude;
+      assert.deepEqual(
+        patterns.filter((pattern, index) => patterns.indexOf(pattern) !== index),
+        [],
+      );
+    });
+
+    it('contributes excludeDotFiles as a boolean, true by default, as DEFAULT_SETTINGS has it', () => {
+      assert.equal(schema('excludeDotFiles')?.type, 'boolean');
+      assert.equal(schema('excludeDotFiles')?.default, true);
+      assert.equal(DEFAULT_SETTINGS.excludeDotFiles, true);
+    });
+
+    it('contributes includeDotFiles as an array of strings with the common config files by default, as DEFAULT_SETTINGS has it', () => {
+      const property = schema('includeDotFiles');
+      assert.equal(property?.type, 'array');
+      assert.equal(property?.items?.type, 'string');
+      assert.deepEqual(property?.default, DOT_EXCEPTIONS);
+      assert.deepEqual(DEFAULT_SETTINGS.includeDotFiles, DOT_EXCEPTIONS);
+    });
+
+    it('describes excludeDotFiles and includeDotFiles', () => {
+      assert.notEqual(descriptionOf('excludeDotFiles'), '', 'excludeDotFiles has no description');
+      assert.notEqual(descriptionOf('includeDotFiles'), '', 'includeDotFiles has no description');
+    });
+
+    it('puts excludeDotFiles and then includeDotFiles right after exclude', () => {
+      const keys = Object.keys(contributes.configuration.properties);
+      const at = keys.indexOf('historyKeeper.exclude');
+      assert.ok(at >= 0, 'no historyKeeper.exclude');
+      assert.deepEqual(keys.slice(at, at + 3), ['historyKeeper.exclude', 'historyKeeper.excludeDotFiles', 'historyKeeper.includeDotFiles']);
+    });
+
+    it('names excludeDotFiles next to exclude in the description of watchOutsideFiles', () => {
+      const text = descriptionOf('watchOutsideFiles');
+      assert.match(text, /`exclude`/);
+      assert.match(text, /`excludeDotFiles`/);
+    });
+
+    it('points from the description of exclude to excludeDotFiles', () => {
+      assert.match(descriptionOf('exclude'), /`excludeDotFiles`/);
+    });
+  });
+
   it('pins @types/vscode to the engines floor', () => {
     assert.equal(manifest.engines.vscode, '^1.81.0');
     assert.equal(manifest.devDependencies['@types/vscode'], '~1.81.0');

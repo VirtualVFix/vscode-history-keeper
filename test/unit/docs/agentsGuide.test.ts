@@ -301,6 +301,42 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
     });
   });
 
+  // Dot files get no history unless an exception lists them: the guide's rule on excluded files covers them, scenario 4
+  // says an agent's own edits to them get none, and the Settings table has both settings.
+  describe('dot files', () => {
+    /** The guide's Settings row of `id`. Fails the test when there is none. */
+    function settingRow(id: string): string[] {
+      const table = docTables(sectionText(guide(), 'Settings')).find((t) => (t.header[0] ?? '').toLowerCase() === 'setting');
+      assert.ok(table, '## Settings has no table that starts with a Setting column');
+      const row = table.rows.find((cells) => codeSpans(cells[0] ?? '')[0] === id);
+      assert.ok(row, `the Settings table has no row for ${id}`);
+      return row;
+    }
+
+    it('lists historyKeeper.excludeDotFiles in the Settings table with the default package.json gives', () => {
+      const row = settingRow('historyKeeper.excludeDotFiles');
+      assert.equal(unquoteCell(row[2] ?? ''), String(settingSchema('historyKeeper.excludeDotFiles').default));
+    });
+
+    it('lists historyKeeper.includeDotFiles in the Settings table', () => {
+      settingRow('historyKeeper.includeDotFiles');
+    });
+
+    it('names historyKeeper.excludeDotFiles in the rule that tells an agent to skip the files historyKeeper.exclude matches', () => {
+      const rule = [...rules().values()].find((text) => text.includes('`historyKeeper.exclude`') && /\bskip\b/i.test(text));
+      assert.ok(rule, 'no rule names `historyKeeper.exclude` and says to skip');
+      assert.ok(rule.includes('`historyKeeper.excludeDotFiles`'), 'the rule on excluded files does not name `historyKeeper.excludeDotFiles`');
+    });
+
+    it('says in scenario 4 that edits to dot files get no history unless historyKeeper.includeDotFiles lists them', () => {
+      const own = scenarios().find((s) => /^4\. /.test(s.heading));
+      assert.ok(own, 'no scenario 4');
+      const text = own.body.join('\n');
+      assert.ok(/\bdot (files?|folders?)\b/i.test(text), 'scenario 4 does not name dot files');
+      assert.ok(text.includes('includeDotFiles'), 'scenario 4 does not name includeDotFiles');
+    });
+  });
+
   // Round A3: versions live in monthly zip archives as well as in plain files. Agents read them through a view
   // extracted outside the project, keep writing checkpoints as plain files, and never change an archive.
   describe('monthly archives', () => {

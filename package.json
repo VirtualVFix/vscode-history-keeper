@@ -518,9 +518,51 @@
             "**/typings/**",
             "**/out/**",
             "**/Code/User/**",
-            "**/.git/**"
+            "**/.git/**",
+            "**/.playwright-mcp/**",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/*.pyo",
+            "**/.venv/**",
+            "**/venv/**",
+            "**/.pytest_cache/**",
+            "**/.mypy_cache/**",
+            "**/.ruff_cache/**",
+            "**/dist/**",
+            "**/target/**",
+            "**/coverage/**",
+            "**/.next/**",
+            "**/.cache/**",
+            "**/.gradle/**",
+            "**/.idea/**",
+            "**/.vscode-test/**",
+            "**/*.log",
+            "**/*.class",
+            "**/*.o",
+            "**/.DS_Store"
           ],
-          "markdownDescription": "Glob patterns for files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy."
+          "markdownDescription": "Glob patterns for files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `excludeDotFiles`."
+        },
+        "historyKeeper.excludeDotFiles": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Keep a file out of the history when a folder or file name in its path starts with a dot. A file in a workspace folder is checked by its path inside that folder, a file outside the workspace by its full path. `includeDotFiles` lists the exceptions, and `exclude` is checked first."
+        },
+        "historyKeeper.includeDotFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/.github/**",
+            "**/.gitignore",
+            "**/.gitattributes",
+            "**/.editorconfig",
+            "**/.env.example",
+            "**/.prettierrc*",
+            "**/.eslintrc*"
+          ],
+          "markdownDescription": "Glob patterns for dot files and dot folders that still get history while `excludeDotFiles` is on. They are matched like `exclude`. A file that `exclude` matches stays out."
         },
         "historyKeeper.daysLimit": {
           "type": "integer",
@@ -579,7 +621,7 @@
         "historyKeeper.watchOutsideFiles": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges` and `exclude`."
+          "markdownDescription": "Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges`, `exclude` and `excludeDotFiles`."
         },
         "historyKeeper.suggestIgnore": {
           "type": "boolean",

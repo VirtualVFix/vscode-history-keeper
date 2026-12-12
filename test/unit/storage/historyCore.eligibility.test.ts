@@ -80,17 +80,25 @@ function window(settings: Partial<Harness['settings']> = {}): { readonly h: Harn
 }
 
 /**
- * Starts a save of HOLDER and holds it at its first stat, queues `request` for FILE behind it, applies `change` to the
- * harness while the safety save waits, then lets the queue go on. Returns the safety save's outcome once both are done.
+ * Starts a save of HOLDER and holds it at its first stat, queues `request` for `file` (FILE unless given, its versions
+ * in `histDir`) behind it, applies `change` to the harness while the safety save waits, then lets the queue go on.
+ * Returns the safety save's outcome once both are done.
  */
-async function saveWhileSettingsChange(h: Harness, fs: GatedFileSystem, request: SaveRequest, change: (h: Harness) => void): Promise<SaveOutcome> {
+async function saveWhileSettingsChange(
+  h: Harness,
+  fs: GatedFileSystem,
+  request: SaveRequest,
+  change: (h: Harness) => void,
+  file = FILE,
+  histDir = HIST_DIR,
+): Promise<SaveOutcome> {
   const hold = fs.holdNextStat(HOLDER);
   const holder = h.core.saveVersion(HOLDER, { kind: 'save' });
   await hold.reached;
-  const safety = h.core.saveVersion(FILE, request);
+  const safety = h.core.saveVersion(file, request);
   // Lets any work that isn't held run, so a safety save that slipped past the queue would show in the call log.
   await new Promise((resolve) => setImmediate(resolve));
-  const early = h.fs.calls.filter((call) => call.path === FILE || call.path.startsWith(`${HIST_DIR}/`) || call.path === HIST_DIR);
+  const early = h.fs.calls.filter((call) => call.path === file || call.path.startsWith(`${histDir}/`) || call.path === histDir);
   assert.deepEqual(early, [], 'setup: the safety save ran before the save holding the queue finished');
   change(h);
   hold.release();
@@ -440,5 +448,150 @@ describe('HistoryCore.saveVersion: automatic requests and the version window (HK
     await h.timers.advanceTo(WINDOW_END);
 
     assert.equal(h.fs.text(mainAt(2)), 'second ✓\n');
+  });
+});
+
+// The dot rule is part of a file's eligibility too: `excludeDotFiles` and `includeDotFiles` changing while a request
+// waits in the queue, or is held for the end of its window, give the file another eligibility, as `exclude` does.
+describe('HistoryCore.saveVersion: a dot file whose dot rule settings change while its request waits', () => {
+  /** A file in a dot folder of alpha. */
+  const DOT_FILE = '/w/alpha/.claude/notes.md';
+  /** Where the versions of DOT_FILE go in project mode. */
+  const DOT_HIST_DIR = '/w/alpha/.history/.claude';
+  /** An exception of `includeDotFiles` that lifts the dot rule for DOT_FILE. */
+  const DOT_EXCEPTION = '**/.claude/**';
+  /** The window of the held-request tests, in seconds. */
+  const WINDOW_S = 5;
+  /** When the window that the first save opens ends. */
+  const WINDOW_END = NOW + WINDOW_S * SECOND;
+  /** What DOT_FILE holds on disk. */
+  const DOT_TEXT = 'dot notes ✓\n';
+
+  /** A window with DOT_FILE on disk, HOLDER to hold the queue, and `settings` over the defaults. */
+  function dotWindow(settings: Partial<Harness['settings']>): { readonly h: Harness; readonly fs: GatedFileSystem } {
+    const fs = new GatedFileSystem();
+    const h = harness({ fs, settings });
+    h.fs.writeOutside(DOT_FILE, DOT_TEXT);
+    h.fs.writeOutside(HOLDER, 'other');
+    return { h, fs };
+  }
+
+  /** A Restore safety save of DOT_FILE, naming `eligibility`. */
+  function dotSafetyRequest(eligibility: HistoryEligibility): SaveRequest {
+    return { kind: 'beforeRestore', force: true, content: utf8(DOT_TEXT), eligibility };
+  }
+
+  /** Queues `request` for DOT_FILE behind a held save of HOLDER and applies `change` while it waits. */
+  function saveDotWhileSettingsChange(h: Harness, fs: GatedFileSystem, request: SaveRequest, change: (h: Harness) => void): Promise<SaveOutcome> {
+    return saveWhileSettingsChange(h, fs, request, change, DOT_FILE, DOT_HIST_DIR);
+  }
+
+  /** Moves the clock to NOW plus `seconds` and asks for `request` of DOT_FILE. */
+  function dotArrive(h: Harness, seconds: number, request: SaveRequest): Promise<SaveOutcome> {
+    h.now = NOW + seconds * SECOND;
+    return h.core.saveVersion(DOT_FILE, request);
+  }
+
+  /** Writes the first save of DOT_FILE at NOW, which opens its window, then holds a second save at NOW plus 2 seconds. */
+  async function holdSecondSave(h: Harness, text: string): Promise<void> {
+    savedVersion(await dotArrive(h, 0, automatic('save', 'first\n', 'allowed')));
+    const outcome = await dotArrive(h, 2, automatic('save', text, 'allowed', 2));
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'deferred' }, 'setup: the second save was not held');
+    assert.equal(h.core.isHolding(), true, 'setup: nothing is held');
+  }
+
+  /** The version files of DOT_FILE. */
+  function dotVersions(h: Harness): string[] {
+    return h.fs.relativeFiles(DOT_HIST_DIR);
+  }
+
+  it('a save of a dot file asked as allowed keeps nothing and says eligibilityChanged when excludeDotFiles turns on while it waits', async () => {
+    const { h, fs } = dotWindow({ excludeDotFiles: false });
+
+    const outcome = await saveDotWhileSettingsChange(h, fs, dotSafetyRequest('allowed'), (now) => {
+      now.settings = { ...now.settings, excludeDotFiles: true };
+    });
+
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
+    assert.deepEqual(dotVersions(h), [], 'a version of the dot file was kept');
+    assert.deepEqual(tempFiles(h), [], 'a temp file was left');
+  });
+
+  it('a save of a dot file asked as allowed keeps nothing and says eligibilityChanged when its includeDotFiles exception is removed while it waits', async () => {
+    const { h, fs } = dotWindow({ excludeDotFiles: true, includeDotFiles: [DOT_EXCEPTION] });
+
+    const outcome = await saveDotWhileSettingsChange(h, fs, dotSafetyRequest('allowed'), (now) => {
+      now.settings = { ...now.settings, includeDotFiles: [] };
+    });
+
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
+    assert.deepEqual(dotVersions(h), [], 'a version of the dot file was kept');
+  });
+
+  it('a save of a dot file asked as excludeDotFiles keeps its deliberate copy when the file is still a dot file at write time', async () => {
+    const { h, fs } = dotWindow({ excludeDotFiles: true, includeDotFiles: [] });
+
+    const saved = savedVersion(
+      await saveDotWhileSettingsChange(h, fs, dotSafetyRequest('excludeDotFiles'), (now) => {
+        // Another exception comes; DOT_FILE stays out.
+        now.settings = { ...now.settings, includeDotFiles: ['**/.github/**'] };
+      }),
+    );
+
+    assert.equal(saved.version.versionPath, `${DOT_HIST_DIR}/notes_${NOW_STAMP}.md`);
+    assert.equal(saved.version.kind, 'beforeRestore');
+    assert.equal(h.fs.text(saved.version.versionPath), DOT_TEXT);
+  });
+
+  it('a save of a dot file asked as excludeDotFiles keeps nothing and says eligibilityChanged when includeDotFiles gains an exception for it while it waits', async () => {
+    const { h, fs } = dotWindow({ excludeDotFiles: true, includeDotFiles: [] });
+
+    const outcome = await saveDotWhileSettingsChange(h, fs, dotSafetyRequest('excludeDotFiles'), (now) => {
+      now.settings = { ...now.settings, includeDotFiles: [DOT_EXCEPTION] };
+    });
+
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
+    assert.deepEqual(dotVersions(h), [], 'a version of the dot file was kept');
+  });
+
+  it('a save of a dot file asked as excludeDotFiles keeps nothing and says eligibilityChanged when excludeDotFiles turns off while it waits', async () => {
+    const { h, fs } = dotWindow({ excludeDotFiles: true, includeDotFiles: [] });
+
+    const outcome = await saveDotWhileSettingsChange(h, fs, dotSafetyRequest('excludeDotFiles'), (now) => {
+      now.settings = { ...now.settings, excludeDotFiles: false };
+    });
+
+    assert.deepEqual(plain(outcome), { saved: false, reason: 'eligibilityChanged' });
+  });
+
+  it("a save of a dot file held as allowed writes nothing at the window's end when excludeDotFiles turned on meanwhile", async () => {
+    const { h } = dotWindow({ mergeWindow: WINDOW_S, excludeDotFiles: false });
+    await holdSecondSave(h, 'second\n');
+    h.settings = { ...h.settings, excludeDotFiles: true };
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.deepEqual(dotVersions(h), [`notes_${NOW_STAMP}.md`]);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it("a save of a dot file held as allowed writes nothing at the window's end when its includeDotFiles exception was removed meanwhile", async () => {
+    const { h } = dotWindow({ mergeWindow: WINDOW_S, excludeDotFiles: true, includeDotFiles: [DOT_EXCEPTION] });
+    await holdSecondSave(h, 'second\n');
+    h.settings = { ...h.settings, includeDotFiles: [] };
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.deepEqual(dotVersions(h), [`notes_${NOW_STAMP}.md`]);
+    assert.equal(h.core.isHolding(), false);
+  });
+
+  it("a save of a dot file held as allowed is written at the window's end when the dot rule stays off", async () => {
+    const { h } = dotWindow({ mergeWindow: WINDOW_S, excludeDotFiles: false });
+    await holdSecondSave(h, 'second ✓\n');
+
+    await h.timers.advanceTo(WINDOW_END);
+
+    assert.equal(h.fs.text(`${DOT_HIST_DIR}/notes_${stamp(2026, 12, 4, 12, 0, 2)}.md`), 'second ✓\n');
   });
 });

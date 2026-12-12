@@ -70,8 +70,9 @@ export function version(versionPath: string, time: number, kind: VersionKind = '
 
 /** The settings `HistoryCore` reads, from the defaults. */
 export function defaultStoreSettings(): StoreSettings {
-  const { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude } = DEFAULT_SETTINGS;
-  return { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude };
+  const { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude, excludeDotFiles, includeDotFiles } =
+    DEFAULT_SETTINGS;
+  return { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude, excludeDotFiles, includeDotFiles };
 }
 
 /** A `HistoryCore` over the fake disk, with everything it reads kept in fields a test can change between calls. */

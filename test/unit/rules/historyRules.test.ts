@@ -2,9 +2,11 @@
 import * as assert from 'node:assert/strict';
 import * as os from 'node:os';
 import { historyVerdict, matchesExclude, type HistoryRuleInput } from '../../../src/core/rules/historyRules';
+import { DEFAULT_SETTINGS } from '../../../src/model';
 
+/** The rule inputs with the dot rule off, so the tests written before it keep their meaning. */
 function input(overrides: Partial<HistoryRuleInput> = {}): HistoryRuleInput {
-  return { path: '/p/src/main.ts', enabled: 'always', exclude: [], projectRoot: '/p', isHistoryPath: false, ...overrides };
+  return { path: '/p/src/main.ts', enabled: 'always', exclude: [], excludeDotFiles: false, includeDotFiles: [], projectRoot: '/p', isHistoryPath: false, ...overrides };
 }
 
 describe('historyVerdict', () => {
@@ -180,5 +182,407 @@ describe('historyVerdict with a project root', () => {
 
   it('matches an outside file by its absolute path', () => {
     assert.equal(historyVerdict(input({ path: '/tmp/out/a.txt', projectRoot: undefined, exclude: ['**/out/**'] })), 'excluded');
+  });
+});
+
+/**
+ * The rule inputs with the dot rule on and the default exceptions, for a file of the project at `/w/app` unless the
+ * overrides say otherwise. `exclude` stays empty, so a verdict here comes from the dot rule alone.
+ */
+function dotInput(overrides: Partial<HistoryRuleInput> = {}): HistoryRuleInput {
+  return input({ projectRoot: '/w/app', excludeDotFiles: true, includeDotFiles: DEFAULT_SETTINGS.includeDotFiles, ...overrides });
+}
+
+/** The verdict of a file of the project at `/w/app`, by its path inside the project, with the dot rule on. */
+function projectVerdict(inside: string, overrides: Partial<HistoryRuleInput> = {}): string {
+  return historyVerdict(dotInput({ path: `/w/app/${inside}`, ...overrides }));
+}
+
+/** The verdict of a file outside every project, by its full path, with the dot rule on. */
+function outsideVerdict(path: string, overrides: Partial<HistoryRuleInput> = {}): string {
+  return historyVerdict(dotInput({ path, projectRoot: undefined, ...overrides }));
+}
+
+describe('historyVerdict: the dot rule (excludeDotFiles)', () => {
+  it('gives dotFile for a dot file in a project, .env', () => {
+    assert.equal(projectVerdict('.env'), 'dotFile');
+  });
+
+  it('gives dotFile for a dot file in a subfolder of a project, src/.env.local', () => {
+    assert.equal(projectVerdict('src/.env.local'), 'dotFile');
+  });
+
+  it('gives dotFile for a file in a dot folder of a project, .claude/x.md', () => {
+    assert.equal(projectVerdict('.claude/x.md'), 'dotFile');
+  });
+
+  it('gives dotFile for a file deep under a dot folder of a project, tools/.cache-x/a/b/c.ts', () => {
+    assert.equal(projectVerdict('tools/.cache-x/a/b/c.ts'), 'dotFile');
+  });
+
+  it('keeps a project file with no dot at the start of any name', () => {
+    assert.equal(projectVerdict('src/app/main.ts'), 'keep');
+  });
+
+  it('keeps a project file whose names hold dots only after their first character', () => {
+    assert.equal(projectVerdict('src/v1.2/file.name.test.ts'), 'keep');
+    assert.equal(projectVerdict('notes./a.md'), 'keep');
+  });
+
+  it('keeps a file of a project that sits under a dot folder, checked by its path inside the project', () => {
+    const verdict = historyVerdict(dotInput({ path: '/home/u/.dotfiles/app/src/a.ts', projectRoot: '/home/u/.dotfiles/app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('keeps a file of a project root given with a trailing slash that sits under a dot folder', () => {
+    const verdict = historyVerdict(dotInput({ path: '/home/u/.dotfiles/app/src/a.ts', projectRoot: '/home/u/.dotfiles/app/' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('gives dotFile for a dot file of a project that sits under a dot folder', () => {
+    const verdict = historyVerdict(dotInput({ path: '/home/u/.dotfiles/app/.env', projectRoot: '/home/u/.dotfiles/app' }));
+    assert.equal(verdict, 'dotFile');
+  });
+
+  it('gives dotFile for an outside dot file, /home/u/.zshrc', () => {
+    assert.equal(outsideVerdict('/home/u/.zshrc'), 'dotFile');
+  });
+
+  it('gives dotFile for a file in an outside dot folder, /home/u/.claude/notes.md', () => {
+    assert.equal(outsideVerdict('/home/u/.claude/notes.md'), 'dotFile');
+  });
+
+  it('gives dotFile for an outside file whose dot folder is high up its full path', () => {
+    assert.equal(outsideVerdict('/srv/.hidden/projects/app/src/main.ts'), 'dotFile');
+  });
+
+  it('keeps an outside file with no dot at the start of any name', () => {
+    assert.equal(outsideVerdict('/tmp/notes/today.txt'), 'keep');
+  });
+
+  it('gives dotFile for a dot folder with a non-ASCII name, and keeps a non-ASCII path without one', () => {
+    assert.equal(projectVerdict('.конфиг/настройки.md'), 'dotFile');
+    assert.equal(projectVerdict('документы/заметки.md'), 'keep');
+  });
+
+  it('keeps .env when the dot rule is off', () => {
+    assert.equal(projectVerdict('.env', { excludeDotFiles: false }), 'keep');
+  });
+
+  it('keeps an outside dot file when the dot rule is off', () => {
+    assert.equal(outsideVerdict('/home/u/.zshrc', { excludeDotFiles: false }), 'keep');
+  });
+
+  it('keeps every dot file when the dot rule is off, even with no exceptions', () => {
+    assert.equal(projectVerdict('.claude/x.md', { excludeDotFiles: false, includeDotFiles: [] }), 'keep');
+  });
+});
+
+describe('historyVerdict: exceptions to the dot rule (includeDotFiles)', () => {
+  it('keeps .github/workflows/ci.yml with the default exceptions', () => {
+    assert.equal(projectVerdict('.github/workflows/ci.yml'), 'keep');
+  });
+
+  it('gives dotFile for .github/workflows/ci.yml with no exceptions', () => {
+    assert.equal(projectVerdict('.github/workflows/ci.yml', { includeDotFiles: [] }), 'dotFile');
+  });
+
+  it('keeps .gitignore with the default exceptions', () => {
+    assert.equal(projectVerdict('.gitignore'), 'keep');
+  });
+
+  it('gives dotFile for .gitignore with no exceptions', () => {
+    assert.equal(projectVerdict('.gitignore', { includeDotFiles: [] }), 'dotFile');
+  });
+
+  it('keeps .prettierrc.json with the default exceptions', () => {
+    assert.equal(projectVerdict('.prettierrc.json'), 'keep');
+  });
+
+  it('keeps .env.example with the default exceptions', () => {
+    assert.equal(projectVerdict('.env.example'), 'keep');
+  });
+
+  it('keeps .gitattributes, .editorconfig and .eslintrc.js with the default exceptions', () => {
+    for (const name of ['.gitattributes', '.editorconfig', '.eslintrc.js']) {
+      assert.equal(projectVerdict(name), 'keep', name);
+    }
+  });
+
+  it('keeps an excepted dot file in a subfolder, packages/web/.gitignore', () => {
+    assert.equal(projectVerdict('packages/web/.gitignore'), 'keep');
+  });
+
+  it('gives dotFile for .env with the default exceptions', () => {
+    assert.equal(projectVerdict('.env'), 'dotFile');
+  });
+
+  it('gives dotFile for .env.local and .claude/settings.json with the default exceptions', () => {
+    assert.equal(projectVerdict('.env.local'), 'dotFile');
+    assert.equal(projectVerdict('.claude/settings.json'), 'dotFile');
+  });
+
+  it('keeps a dot file inside an excepted dot folder, .github/.secret, since exceptions match dot names too', () => {
+    assert.equal(projectVerdict('.github/.secret'), 'keep');
+  });
+
+  it('gives dotFile for a file of a dot folder that the exception does not match, .github/.secret with **/.github/*.yml', () => {
+    assert.equal(projectVerdict('.github/.secret', { includeDotFiles: ['**/.github/*.yml'] }), 'dotFile');
+  });
+
+  it('matches an exception against the path inside the project, not the full path', () => {
+    // The project sits under `.github`, so the full path matches `**/.github/**`; its own `.env` must not.
+    const verdict = historyVerdict(dotInput({ path: '/w/.github/app/.env', projectRoot: '/w/.github/app' }));
+    assert.equal(verdict, 'dotFile');
+  });
+
+  it('matches an exception without a globstar against the path inside the project', () => {
+    assert.equal(projectVerdict('.tool-versions', { includeDotFiles: ['.tool-versions'] }), 'keep');
+  });
+
+  it('matches an exception against the full path of an outside file', () => {
+    assert.equal(outsideVerdict('/home/u/.config/tool/a.json', { includeDotFiles: ['**/.config/tool/**'] }), 'keep');
+  });
+
+  it('lifts the dot rule for a workspace file with an absolute exception', () => {
+    assert.equal(projectVerdict('.claude/x.md', { includeDotFiles: ['/w/app/.claude/**'] }), 'keep');
+  });
+
+  it('does not match an absolute exception against the path inside the project', () => {
+    assert.equal(projectVerdict('.claude/x.md', { includeDotFiles: ['/.claude/**'] }), 'dotFile');
+  });
+
+  it('lifts the dot rule for an outside file under home with an exception that starts with ~', () => {
+    const home = os.homedir().replace(/\\/g, '/');
+    assert.equal(outsideVerdict(`${home}/.config/app/settings.json`, { includeDotFiles: ['~/.config/app/**'] }), 'keep');
+  });
+
+  it('gives dotFile for that outside file under home without the ~ exception', () => {
+    const home = os.homedir().replace(/\\/g, '/');
+    assert.equal(outsideVerdict(`${home}/.config/app/settings.json`), 'dotFile');
+  });
+
+  it('gives dotFile for another file under home that the ~ exception does not cover', () => {
+    const home = os.homedir().replace(/\\/g, '/');
+    assert.equal(outsideVerdict(`${home}/.config/other/settings.json`, { includeDotFiles: ['~/.config/app/**'] }), 'dotFile');
+  });
+
+  it('lifts the dot rule only: exclude still keeps out a file an exception matches, .vscode/settings.json', () => {
+    const verdict = projectVerdict('.vscode/settings.json', { exclude: ['**/.vscode/**'], includeDotFiles: ['**/.vscode/**'] });
+    assert.equal(verdict, 'excluded');
+  });
+
+  it('keeps .vscode/settings.json out with the default exclude and the default exceptions', () => {
+    assert.equal(projectVerdict('.vscode/settings.json', { exclude: DEFAULT_SETTINGS.exclude }), 'excluded');
+  });
+});
+
+describe('historyVerdict: the dot rule with Windows paths', () => {
+  it('gives dotFile for .env in a project with a drive letter root', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\w\\app\\.env', projectRoot: 'C:\\w\\app' })), 'dotFile');
+  });
+
+  it('keeps a file of a Windows project with no dot at the start of any name', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\w\\app\\src\\a.ts', projectRoot: 'C:\\w\\app' })), 'keep');
+  });
+
+  it('gives dotFile for an outside Windows file in a dot folder, C:\\Users\\me\\.ssh\\config', () => {
+    assert.equal(outsideVerdict('C:\\Users\\me\\.ssh\\config'), 'dotFile');
+  });
+
+  it('keeps a file of a Windows project under a dot folder, spelled with the same drive letter case', () => {
+    const verdict = historyVerdict(dotInput({ path: 'C:\\Users\\me\\.dotfiles\\app\\src\\a.ts', projectRoot: 'C:\\Users\\me\\.dotfiles\\app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('keeps a file of a Windows project under a dot folder when the file spells the drive letter in another case than the root', () => {
+    // `projectFor` folds case on Windows, so this file is in the project; the dot rule must check its inside path too.
+    const verdict = historyVerdict(dotInput({ path: 'C:\\Users\\me\\.dotfiles\\app\\src\\a.ts', projectRoot: 'c:\\Users\\me\\.dotfiles\\app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('keeps a file of a Windows project under a dot folder when folder names differ in case from the root', () => {
+    const verdict = historyVerdict(dotInput({ path: 'c:\\users\\ME\\.Dotfiles\\App\\src\\a.ts', projectRoot: 'C:\\Users\\me\\.dotfiles\\app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('gives dotFile for a dot file of a Windows project whose root differs in case from the file', () => {
+    const verdict = historyVerdict(dotInput({ path: 'C:\\Users\\me\\.dotfiles\\app\\.env', projectRoot: 'c:\\Users\\me\\.dotfiles\\app' }));
+    assert.equal(verdict, 'dotFile');
+  });
+
+  it('lifts the dot rule for an outside Windows file with a drive letter exception', () => {
+    assert.equal(outsideVerdict('C:\\Users\\me\\.config\\tool\\a.json', { includeDotFiles: ['C:/Users/me/.config/**'] }), 'keep');
+  });
+
+  it('gives dotFile for that outside Windows file without the drive letter exception', () => {
+    assert.equal(outsideVerdict('C:\\Users\\me\\.config\\tool\\a.json'), 'dotFile');
+  });
+
+  it('keeps an excepted dot file of a Windows project, .github\\workflows\\ci.yml', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\w\\app\\.github\\workflows\\ci.yml', projectRoot: 'C:\\w\\app' })), 'keep');
+  });
+
+  it('keeps a file of a UNC project', () => {
+    assert.equal(historyVerdict(dotInput({ path: '\\\\server\\share\\proj\\src\\a.ts', projectRoot: '\\\\server\\share\\proj' })), 'keep');
+  });
+
+  it('keeps a file of a UNC project whose server name differs in case from the root', () => {
+    assert.equal(historyVerdict(dotInput({ path: '\\\\SERVER\\share\\proj\\src\\a.ts', projectRoot: '\\\\server\\share\\proj' })), 'keep');
+  });
+
+  it('keeps a file of a UNC project under a dot folder whose server name differs in case from the root', () => {
+    const verdict = historyVerdict(dotInput({ path: '\\\\SERVER\\share\\.dotfiles\\proj\\src\\a.ts', projectRoot: '\\\\server\\share\\.dotfiles\\proj' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('gives dotFile for a dot file of a UNC project', () => {
+    assert.equal(historyVerdict(dotInput({ path: '\\\\server\\share\\proj\\.env', projectRoot: '\\\\server\\share\\proj' })), 'dotFile');
+  });
+});
+
+describe('historyVerdict: where the dot rule comes in the order', () => {
+  it('puts historyPath before dotFile', () => {
+    assert.equal(projectVerdict('.history/.env_20261201090000', { isHistoryPath: true }), 'historyPath');
+  });
+
+  it('puts disabled before dotFile', () => {
+    assert.equal(projectVerdict('.env', { enabled: 'never' }), 'disabled');
+  });
+
+  it('puts outsideWorkspace before dotFile', () => {
+    assert.equal(outsideVerdict('/home/u/.zshrc', { enabled: 'workspace' }), 'outsideWorkspace');
+  });
+
+  it('puts excluded before dotFile', () => {
+    assert.equal(projectVerdict('.env', { exclude: ['**/.env'] }), 'excluded');
+  });
+
+  it('gives dotFile, not excluded, for a dot file exclude does not match', () => {
+    assert.equal(projectVerdict('.env', { exclude: ['**/node_modules/**'] }), 'dotFile');
+  });
+});
+
+/** The verdict, or a failed assertion that names what `historyVerdict` threw. */
+function verdictWithoutThrow(rule: HistoryRuleInput): string {
+  try {
+    return historyVerdict(rule);
+  } catch (error) {
+    assert.fail(`historyVerdict threw: ${String(error)}`);
+  }
+}
+
+// `Uri.fsPath` writes the drive letter in lower case, while `os.homedir()` and the patterns users type keep `C:`. Windows
+// paths ignore case, so a drive letter pattern matches a path with the drive letter in either case. (`~` on Windows
+// isn't pinned here: the home folder comes from `os.homedir()`, which a unit test can't set without stubbing `os`.)
+describe('historyVerdict: the case of the drive letter in absolute patterns', () => {
+  it('lifts the dot rule for an outside file spelled c: with an exception spelled C:', () => {
+    assert.equal(outsideVerdict('c:\\Users\\me\\.config\\tool\\a.json', { includeDotFiles: ['C:/Users/me/.config/**'] }), 'keep');
+  });
+
+  it('lifts the dot rule for an outside file spelled C: with an exception spelled c:', () => {
+    assert.equal(outsideVerdict('C:\\Users\\me\\.config\\tool\\a.json', { includeDotFiles: ['c:/Users/me/.config/**'] }), 'keep');
+  });
+
+  it('excludes a project file spelled c: with an exclude pattern spelled C:', () => {
+    const verdict = historyVerdict(input({ path: 'c:\\w\\app\\build\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['C:/w/app/build/**'] }));
+    assert.equal(verdict, 'excluded');
+  });
+
+  it('excludes an outside file spelled c: with an exclude pattern spelled C:', () => {
+    const verdict = historyVerdict(input({ path: 'c:\\tmp\\gen\\x.txt', projectRoot: undefined, exclude: ['C:/tmp/gen/**'] }));
+    assert.equal(verdict, 'excluded');
+  });
+
+  it('matchesExclude matches a path spelled c: against a pattern spelled C:', () => {
+    assert.equal(matchesExclude('c:\\w\\app\\build\\x.txt', ['C:/w/app/build/**'], 'c:\\w\\app'), true);
+  });
+
+  it('keeps matching a drive letter pattern of the same case, C: and C:', () => {
+    const verdict = historyVerdict(input({ path: 'C:\\w\\app\\build\\x.txt', projectRoot: 'C:\\w\\app', exclude: ['C:/w/app/build/**'] }));
+    assert.equal(verdict, 'excluded');
+  });
+
+  it('does not match a drive letter pattern of another drive, D: against c:', () => {
+    const verdict = historyVerdict(input({ path: 'c:\\w\\app\\build\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['D:/w/app/build/**'] }));
+    assert.equal(verdict, 'keep');
+  });
+});
+
+// A list from the settings can hold an empty string, which picomatch refuses: it matches nothing, and the other
+// patterns of the list still work.
+describe('historyVerdict: an empty pattern in a list', () => {
+  it('gives dotFile for .env when includeDotFiles holds only an empty pattern, without throwing', () => {
+    assert.equal(verdictWithoutThrow(dotInput({ path: '/w/app/.env', includeDotFiles: [''] })), 'dotFile');
+  });
+
+  it('keeps .env when includeDotFiles holds an empty pattern and **/.env', () => {
+    assert.equal(verdictWithoutThrow(dotInput({ path: '/w/app/.env', includeDotFiles: ['', '**/.env'] })), 'keep');
+  });
+
+  it('keeps a plain file when exclude holds only an empty pattern, without throwing', () => {
+    assert.equal(verdictWithoutThrow(input({ path: '/p/src/main.ts', exclude: [''] })), 'keep');
+  });
+
+  it('excludes a.log when exclude holds an empty pattern and **/*.log', () => {
+    assert.equal(verdictWithoutThrow(input({ path: '/p/a.log', exclude: ['', '**/*.log'] })), 'excluded');
+  });
+
+  it('excludes an outside a.log when exclude holds an empty pattern and **/*.log', () => {
+    assert.equal(verdictWithoutThrow(input({ path: '/tmp/a.log', projectRoot: undefined, exclude: ['', '**/*.log'] })), 'excluded');
+  });
+
+  it('matchesExclude matches nothing for a list of one empty pattern, without throwing', () => {
+    assert.doesNotThrow(() => matchesExclude('/p/src/main.ts', ['']));
+    assert.equal(matchesExclude('/p/src/main.ts', ['']), false);
+  });
+});
+
+describe('historyVerdict: the dot rule at the edges of a project root', () => {
+  it('gives dotFile for /.env in a project at /', () => {
+    assert.equal(historyVerdict(dotInput({ path: '/.env', projectRoot: '/' })), 'dotFile');
+  });
+
+  it('keeps /src/a.ts in a project at /', () => {
+    assert.equal(historyVerdict(dotInput({ path: '/src/a.ts', projectRoot: '/' })), 'keep');
+  });
+
+  it('gives dotFile for C:\\.env in a project at the drive root C:\\', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\.env', projectRoot: 'C:\\' })), 'dotFile');
+  });
+
+  it('keeps C:\\src\\a.ts in a project at the drive root C:\\', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\src\\a.ts', projectRoot: 'C:\\' })), 'keep');
+  });
+
+  it('gives dotFile for C:\\w\\app\\.env in a project whose root is written with forward slashes, C:/w/app', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\w\\app\\.env', projectRoot: 'C:/w/app' })), 'dotFile');
+  });
+
+  it('keeps C:\\w\\app\\src\\a.ts in a project whose root is written with forward slashes, C:/w/app', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\w\\app\\src\\a.ts', projectRoot: 'C:/w/app' })), 'keep');
+  });
+
+  it('keeps a file of a forward-slash Windows root under a dot folder, C:/Users/me/.dotfiles/app', () => {
+    const verdict = historyVerdict(dotInput({ path: 'C:\\Users\\me\\.dotfiles\\app\\src\\a.ts', projectRoot: 'C:/Users/me/.dotfiles/app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('keeps a path equal to the project root, even when the root sits under a dot folder', () => {
+    assert.equal(historyVerdict(dotInput({ path: '/home/u/.dotfiles/app', projectRoot: '/home/u/.dotfiles/app' })), 'keep');
+  });
+
+  it('keeps a Windows path equal to its project root under a dot folder', () => {
+    assert.equal(historyVerdict(dotInput({ path: 'C:\\Users\\me\\.dotfiles\\app', projectRoot: 'C:\\Users\\me\\.dotfiles\\app' })), 'keep');
+  });
+
+  it('keeps a file spelled c: of a project whose root is spelled C:, under a dot folder', () => {
+    const verdict = historyVerdict(dotInput({ path: 'c:\\Users\\me\\.dotfiles\\app\\src\\a.ts', projectRoot: 'C:\\Users\\me\\.dotfiles\\app' }));
+    assert.equal(verdict, 'keep');
+  });
+
+  it('checks a file of a sibling folder that starts with the root name by its full path, /w/.hidden/app-old against /w/.hidden/app', () => {
+    // Taken for a project file, it would be checked as `-old/a.ts` and kept.
+    assert.equal(historyVerdict(dotInput({ path: '/w/.hidden/app-old/a.ts', projectRoot: '/w/.hidden/app' })), 'dotFile');
   });
 });

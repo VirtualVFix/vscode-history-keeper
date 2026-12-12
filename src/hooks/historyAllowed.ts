@@ -3,8 +3,8 @@ import type { HistoryStore } from '../contracts';
 import { historyVerdict } from '../core/rules/historyRules';
 import type { Settings } from '../model';
 
-/** The setting that keeps a file from getting history (`exclude`, `enabled`), or the storage root it sits in. */
-export type HistoryBlock = 'exclude' | 'enabled' | 'storage';
+/** The setting that keeps a file from getting history (`exclude`, `excludeDotFiles`, `enabled`), or the storage root it sits in. */
+export type HistoryBlock = 'exclude' | 'excludeDotFiles' | 'enabled' | 'storage';
 
 /** What stops `path` from getting history, or undefined when it gets history. */
 export function historyBlock(store: HistoryStore, path: string, settings: Settings): HistoryBlock | undefined {
@@ -12,6 +12,8 @@ export function historyBlock(store: HistoryStore, path: string, settings: Settin
     path,
     enabled: settings.enabled,
     exclude: settings.exclude,
+    excludeDotFiles: settings.excludeDotFiles,
+    includeDotFiles: settings.includeDotFiles,
     projectRoot: store.projectFor(path)?.root,
     isHistoryPath: store.isHistoryPath(path),
   });
@@ -20,6 +22,8 @@ export function historyBlock(store: HistoryStore, path: string, settings: Settin
       return undefined;
     case 'excluded':
       return 'exclude';
+    case 'dotFile':
+      return 'excludeDotFiles';
     case 'disabled':
     case 'outsideWorkspace':
       return 'enabled';
@@ -28,7 +32,7 @@ export function historyBlock(store: HistoryStore, path: string, settings: Settin
   }
 }
 
-/** Whether `enabled`, `exclude` and the storage roots let `path` get history. */
+/** Whether `enabled`, `exclude`, the dot rule (`excludeDotFiles`, `includeDotFiles`) and the storage roots let `path` get history. */
 export function historyAllowed(store: HistoryStore, path: string, settings: Settings): boolean {
   return historyBlock(store, path, settings) === undefined;
 }

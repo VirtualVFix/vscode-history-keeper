@@ -98,7 +98,7 @@ async function replaceOpenDocument(deps: CommandDeps, { document, text, expected
 async function askAboutUnrecordedFile(
   deps: CommandDeps,
   path: string,
-  block: 'exclude' | 'enabled',
+  block: Exclude<HistoryBlock, 'storage'>,
   time: string,
   lead: string,
 ): Promise<boolean | undefined> {
@@ -143,7 +143,7 @@ function turnForChangedQuestion(asked: Asked, now: Asked): RestoreTurn | undefin
 async function confirmRestore(deps: CommandDeps, version: Version, time: string, { block }: Asked, lead: string): Promise<boolean | undefined> {
   const path = version.sourcePath;
   // A path inside a storage root keeps the usual question: the store refuses to keep a copy of it and says so.
-  if (block === 'exclude' || block === 'enabled') {
+  if (block !== undefined && block !== 'storage') {
     return askAboutUnrecordedFile(deps, path, block, time, lead);
   }
   const confirmed = await deps.ui.confirm(
@@ -281,7 +281,7 @@ interface RestoreWrite {
 /**
  * Keeps the current content when asked to, then writes `bytes` over the file: in its open document, or on disk.
  * `moved` when the store kept no safety version because the version folder moved after the question, and `askAgain`
- * when it kept none because `enabled` or `exclude` changed what the file gets after the question: nothing was
+ * when it kept none because `enabled`, `exclude` or a dot-file setting changed what the file gets after the question: nothing was
  * written and Restore must ask again. `over` when Restore is finished, written or stopped with a warning.
  */
 async function writeRestored(

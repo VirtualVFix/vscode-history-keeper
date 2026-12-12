@@ -109,6 +109,10 @@ export interface Settings {
   readonly storageFolder: string;
   readonly storageArchive: ArchiveMode;
   readonly exclude: readonly string[];
+  /** Keep files out of the history when a folder or file name in their path starts with a dot. */
+  readonly excludeDotFiles: boolean;
+  /** Globs that lift the dot rule for the files they match, matched like `exclude`. `exclude` still wins. */
+  readonly includeDotFiles: readonly string[];
   /** 0 keeps everything. */
   readonly daysLimit: number;
   /** 0 means no limit. */
@@ -136,7 +140,38 @@ export const DEFAULT_SETTINGS: Settings = {
   storageMode: 'project',
   storageFolder: '',
   storageArchive: 'monthly',
-  exclude: ['**/.history/**', '**/.vscode/**', '**/node_modules/**', '**/typings/**', '**/out/**', '**/Code/User/**', '**/.git/**'],
+  exclude: [
+    '**/.history/**',
+    '**/.vscode/**',
+    '**/node_modules/**',
+    '**/typings/**',
+    '**/out/**',
+    '**/Code/User/**',
+    '**/.git/**',
+    '**/.playwright-mcp/**',
+    '**/__pycache__/**',
+    '**/*.pyc',
+    '**/*.pyo',
+    '**/.venv/**',
+    '**/venv/**',
+    '**/.pytest_cache/**',
+    '**/.mypy_cache/**',
+    '**/.ruff_cache/**',
+    '**/dist/**',
+    '**/target/**',
+    '**/coverage/**',
+    '**/.next/**',
+    '**/.cache/**',
+    '**/.gradle/**',
+    '**/.idea/**',
+    '**/.vscode-test/**',
+    '**/*.log',
+    '**/*.class',
+    '**/*.o',
+    '**/.DS_Store',
+  ],
+  excludeDotFiles: true,
+  includeDotFiles: ['**/.github/**', '**/.gitignore', '**/.gitattributes', '**/.editorconfig', '**/.env.example', '**/.prettierrc*', '**/.eslintrc*'],
   daysLimit: 30,
   maxVersionsPerFile: 0,
   maxFileSizeMB: 5,

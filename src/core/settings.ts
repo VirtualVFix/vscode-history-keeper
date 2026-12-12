@@ -9,6 +9,8 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
   storageFolder: 'storage.folder',
   storageArchive: 'storage.archive',
   exclude: 'exclude',
+  excludeDotFiles: 'excludeDotFiles',
+  includeDotFiles: 'includeDotFiles',
   daysLimit: 'daysLimit',
   maxVersionsPerFile: 'maxVersionsPerFile',
   maxFileSizeMB: 'maxFileSizeMB',

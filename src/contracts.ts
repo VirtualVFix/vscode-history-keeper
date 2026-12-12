@@ -45,19 +45,20 @@ export interface SaveRequest {
   readonly versionDir?: string;
   /**
    * Whether the file got history when the user was asked, or when an automatic request (an original, a save, a disk
-   * capture) was allowed, by `enabled`, `exclude` and the storage roots. When the file's eligibility is another one at
-   * write time (a setting changed while the save waited in a queue), nothing is kept and the reason is
-   * `eligibilityChanged`. Checked with `versionDir`, before the source is read, before a request is held for its merge
-   * window, and again when a held request is written. Checkpoints pass none.
+   * capture) was allowed, by `enabled`, `exclude`, the dot rule (`excludeDotFiles`, `includeDotFiles`) and the storage
+   * roots. When the file's eligibility is another one at write time (a setting changed while the save waited in a
+   * queue), nothing is kept and the reason is `eligibilityChanged`. Checked with `versionDir`, before the source is
+   * read, before a request is held for its merge window, and again when a held request is written. Checkpoints pass
+   * none.
    */
   readonly eligibility?: HistoryEligibility;
 }
 
 /**
- * Whether a file gets history: `allowed`, or the setting that keeps it from getting any (`exclude`, `enabled`), or
- * `storage` for a path inside a storage root.
+ * Whether a file gets history: `allowed`, or the setting that keeps it from getting any (`exclude`, `excludeDotFiles`,
+ * `enabled`), or `storage` for a path inside a storage root.
  */
-export type HistoryEligibility = 'allowed' | 'exclude' | 'enabled' | 'storage';
+export type HistoryEligibility = 'allowed' | 'exclude' | 'excludeDotFiles' | 'enabled' | 'storage';
 
 /** Why `saveVersion` kept nothing. */
 export type SkipReason =
@@ -160,7 +161,7 @@ export interface HistoryStore extends Disposable {
    * renames it, writes the sidecar when needed, then purges this file's old versions by `daysLimit` and
    * `maxVersionsPerFile`, never the one just written. A plain `save` or `disk` request (no note, no `source`, not
    * `force`) inside an open `mergeWindow` is held instead and answered `deferred`: the last one held is written at the
-   * window's end. Doesn't check `enabled` or `exclude`: callers do.
+   * window's end. Doesn't check `enabled`, `exclude` or the dot rule: callers do.
    */
   saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome>;
   /** Writes every request held for the end of its window now. A failed write is logged by the store, not thrown. */

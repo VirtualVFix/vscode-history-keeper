@@ -9,6 +9,7 @@ import type { HistoryKeeperApi, HistoryStore } from '../../../src/contracts';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { HooksUi } from '../../../src/hooks/ui';
 import type { Version } from '../../../src/model';
+import { outsideBase } from '../outsideBase';
 
 /** The store and section B's test hooks. */
 export interface HooksFixture {
@@ -38,9 +39,13 @@ export function projectPath(folder: string, ...segments: string[]): string {
   return Uri.file(nodePath.join(folderRoot(folder), ...segments)).fsPath;
 }
 
-/** Absolute path inside `outside/`, next to the workspace folders and inside none of them. */
+/**
+ * Absolute path in the window's folder for outside files, inside no workspace folder. It sits under the OS temp folder,
+ * not next to the workspace folders: their fixture copy is under `.vscode-test/`, which keeps an outside file out of the
+ * history by the dot rule and the default exclude.
+ */
 export function outsidePath(...segments: string[]): string {
-  return Uri.file(nodePath.join(nodePath.dirname(folderRoot('alpha')), 'outside', ...segments)).fsPath;
+  return Uri.file(nodePath.join(outsideBase(), ...segments)).fsPath;
 }
 
 /** Runs registered clean-up steps in reverse order. One per test file, run in `afterEach`. */
