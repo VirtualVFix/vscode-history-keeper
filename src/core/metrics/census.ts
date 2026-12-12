@@ -99,14 +99,7 @@ class Census {
       if (this.cancelled()) {
         return false;
       }
-      let listing: Awaited<ReturnType<CensusPort['readDirectory']>>;
-      try {
-        listing = await this.port.readDirectory(folder === '' ? root : path.join(root, ...folder.split('/')));
-      } catch {
-        // A folder that can't be listed (no permission, a failing disk) is counted and left out, and the walk goes on.
-        this.foldersUnreadable++;
-        listing = [];
-      }
+      const listing = await this.list(root, folder);
       await yieldTurn();
       if (this.cancelled()) {
         return false;
@@ -119,21 +112,40 @@ class Census {
           files.push(name);
         }
       }
-      for (let at = 0; at < files.length; at += STAT_BATCH) {
-        const batch = files.slice(at, at + STAT_BATCH);
-        const stats = await Promise.all(
-          batch.map((name) => this.port.stat(path.join(root, ...joinEntry(folder, name).split('/'))).catch((): EntryStat => SIZE_UNKNOWN)),
-        );
-        if (this.cancelled()) {
-          return false;
-        }
-        batch.forEach((name, index) => this.addFile(state, folder, name, stats[index]));
-        await yieldTurn();
-        if (this.cancelled()) {
-          return false;
-        }
-        this.progress();
+      if (!(await this.statFiles(state, root, folder, files))) {
+        return false;
       }
+    }
+    return true;
+  }
+
+  /** The entries of `folder` under `root`, or none when it can't be listed. */
+  private async list(root: string, folder: string): Promise<Awaited<ReturnType<CensusPort['readDirectory']>>> {
+    try {
+      return await this.port.readDirectory(absolutePath(root, folder));
+    } catch {
+      // A folder that can't be listed (no permission, a failing disk) is counted and left out, and the walk goes on.
+      this.foldersUnreadable++;
+      return [];
+    }
+  }
+
+  /** Stats the files of one folder in batches and counts them. False when cancelled. */
+  private async statFiles(state: OwnerState, root: string, folder: string, files: readonly string[]): Promise<boolean> {
+    for (let at = 0; at < files.length; at += STAT_BATCH) {
+      const batch = files.slice(at, at + STAT_BATCH);
+      const stats = await Promise.all(
+        batch.map((name) => this.port.stat(absolutePath(root, joinEntry(folder, name))).catch((): EntryStat => SIZE_UNKNOWN)),
+      );
+      if (this.cancelled()) {
+        return false;
+      }
+      batch.forEach((name, index) => this.addFile(state, folder, name, stats[index]));
+      await yieldTurn();
+      if (this.cancelled()) {
+        return false;
+      }
+      this.progress();
     }
     return true;
   }
@@ -206,11 +218,11 @@ class Census {
     const oldest = owners.flatMap((owner) => (owner.oldest === undefined ? [] : [owner.oldest]));
     const newest = owners.flatMap((owner) => (owner.newest === undefined ? [] : [owner.newest]));
     const total: CensusCounts = {
-      files: sum(owners.map((owner) => owner.files)),
-      versions: sum(owners.map((owner) => owner.versions)),
-      plainVersions: sum(owners.map((owner) => owner.plainVersions)),
-      zippedVersions: sum(owners.map((owner) => owner.zippedVersions)),
-      bytes: sum(owners.map((owner) => owner.bytes)),
+      files: sumOf(owners, 'files'),
+      versions: sumOf(owners, 'versions'),
+      plainVersions: sumOf(owners, 'plainVersions'),
+      zippedVersions: sumOf(owners, 'zippedVersions'),
+      bytes: sumOf(owners, 'bytes'),
       oldest: oldest.length === 0 ? undefined : Math.min(...oldest),
       newest: newest.length === 0 ? undefined : Math.max(...newest),
     };
@@ -218,8 +230,14 @@ class Census {
   }
 }
 
-function sum(values: readonly number[]): number {
-  return values.reduce((total, value) => total + value, 0);
+/** The sum of one count over every owner. */
+function sumOf(owners: readonly CensusCounts[], key: 'files' | 'versions' | 'plainVersions' | 'zippedVersions' | 'bytes'): number {
+  return owners.reduce((total, owner) => total + owner[key], 0);
+}
+
+/** `entry`, a `/`-separated path relative to `root` ('' for the root itself), as a path on disk. */
+function absolutePath(root: string, entry: string): string {
+  return entry === '' ? root : path.join(root, ...entry.split('/'));
 }
 
 /** A turn for the rest of the event loop, so a long count never holds it. */

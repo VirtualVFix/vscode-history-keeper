@@ -48,13 +48,15 @@ const KIND_LABELS: Readonly<Record<VersionKind, string>> = {
   checkpoint: 'Checkpoints',
 };
 
-/** The order and wording of the skip rows. A reason with no count has no row. */
+/**
+ * The order and wording of the skip rows. A reason with no count has no row. The hooks stop a save inside a history
+ * folder ('storage'); the store skips one that got through ('insideStorage'). One wording, two ids.
+ */
 const SKIP_LABELS: readonly (readonly [SkipKey, string])[] = [
   ['unchanged', 'Saves skipped, unchanged'],
   ['exclude', 'Saves skipped, excluded'],
   ['enabled', 'Saves skipped, history off'],
   ['storage', 'Saves skipped, inside a history folder'],
-  // The hooks stop a save inside a history folder ('storage'); the store skips one that got through ('insideStorage'). One wording, two ids.
   ['tooLarge', 'Saves skipped, file too large'],
   ['missing', 'Saves skipped, file missing'],
   ['insideStorage', 'Saves skipped, inside a history folder'],
@@ -66,8 +68,9 @@ const SKIP_LABELS: readonly (readonly [SkipKey, string])[] = [
 /** Builds the page's rows. */
 export function buildView(input: ViewInput): MetricsView {
   const { activity, census } = input;
+  const since = new Date(activity.since);
   return {
-    since: `Since ${twoDigits(new Date(activity.since).getHours())}:${twoDigits(new Date(activity.since).getMinutes())}`,
+    since: `Since ${twoDigits(since.getHours())}:${twoDigits(since.getMinutes())}`,
     counting: census.state === 'counting',
     groups: [
       { title: 'Storage', rows: storageRows(census) },

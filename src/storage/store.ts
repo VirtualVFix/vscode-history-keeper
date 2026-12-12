@@ -8,6 +8,7 @@ import type {
   HistoryChange,
   HistoryStore,
   Log,
+  MetricsRecorder,
   MoveReport,
   PendingMove,
   RecorderSource,
@@ -194,15 +195,7 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   purge(): Promise<number> {
-    const recorder = this.metrics();
-    if (recorder === undefined) {
-      return this.core.purge();
-    }
-    const started = recorder.now();
-    return this.core.purge().then((deleted) => {
-      recorder.purgeRan(recorder.now() - started, deleted);
-      return deleted;
-    });
+    return this.timed(() => this.core.purge(), (recorder, ms, deleted) => recorder.purgeRan(ms, deleted));
   }
 
   moveHistory(oldPath: string, newPath: string): Promise<void> {
@@ -239,19 +232,25 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   sweep(): Promise<void> {
-    const recorder = this.metrics();
-    if (recorder === undefined) {
-      return this.core.sweep();
-    }
-    const started = recorder.now();
-    return this.core.sweep().then(() => {
-      recorder.sweepRan(recorder.now() - started);
-    });
+    return this.timed(() => this.core.sweep(), (recorder, ms) => recorder.sweepRan(ms));
   }
 
   /** The read-only port the storage count walks. */
   censusPort(): CensusPort {
     return this.core.censusPort();
+  }
+
+  /** `work`'s promise, its duration passed to `report` once it resolves while metrics are on. Off: `work`'s own promise, unwrapped. */
+  private timed<T>(work: () => Promise<T>, report: (recorder: MetricsRecorder, ms: number, result: T) => void): Promise<T> {
+    const recorder = this.metrics();
+    if (recorder === undefined) {
+      return work();
+    }
+    const started = recorder.now();
+    return work().then((result) => {
+      report(recorder, recorder.now() - started, result);
+      return result;
+    });
   }
 
   versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined> {
