@@ -9,6 +9,13 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+- Changed the default of `historyKeeper.exclude`: besides the seven patterns it had, it now keeps out caches, virtual environments, build output, coverage reports, editor folders, logs, compiled files and `.DS_Store`. The dot folders in it are listed by name, so they stay out when the dot rule is off. VS Code keeps a `historyKeeper.exclude` you set yourself as it is, so it gets none of the new patterns. Copy the list from the README to use them. Versions that exist already stay.
+- Added `historyKeeper.excludeDotFiles`, on by default: a file gets no history when a folder name or the file name in its path starts with a dot. A file in a workspace folder is checked by its path inside that folder, so a project under `~/.dotfiles` still gets history. A file outside the workspace folders is checked by its full path, so `~/.zshrc` gets none. It applies wherever `historyKeeper.exclude` does. Save Checkpoint still keeps a version on purpose.
+- Added `historyKeeper.includeDotFiles`, the exceptions to the dot rule. By default it lists `.github/`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.env.example`, `.prettierrc*` and `.eslintrc*`. `historyKeeper.exclude` is checked first and wins, so `.vscode/settings.json` stays out, and `.env` stays out too.
+- Changed `historyKeeper.watchOutsideFiles` and the question Restore asks about an excluded file: they follow `historyKeeper.excludeDotFiles` as well as `historyKeeper.exclude`.
+- Changed the agents guide: an agent skips the files `historyKeeper.exclude` and `historyKeeper.excludeDotFiles` keep out, its own edits to dot files get no history unless `historyKeeper.includeDotFiles` lists them, and the Settings table lists both new settings.
+
 ## 0.2.1
 - Fixed Restore writing another version than the one you picked. Restore now checks the bytes it is about to write against the version you were asked about, and follows it when a sweep or a move put it elsewhere. When it is gone or was replaced by another version of the same name, nothing is restored, no safety version is kept, and a warning says so.
 - Fixed Unpack Archives writing over a file that appears at the name while it unpacks. Each plain file is created only where nothing is, and a write that fails removes the file it made, only while the name still leads to that file: a file another program put there stays, even an empty one. The count it reports now counts the same version in two projects twice.

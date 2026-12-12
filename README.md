@@ -35,6 +35,7 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
 - [Keeping .history out of git and search](#keeping-history-out-of-git-and-search)
 - [VS Code's built-in history](#vs-codes-built-in-history)
 - [Settings](#settings)
+  - [Dot files](#dot-files)
 - [Commands](#commands)
 - [Keybindings](#keybindings)
 - [Output channel](#output-channel)
@@ -67,6 +68,7 @@ npm run package
 - Saves a checkpoint of a file with a note, like "Before splitting parse()".
 - Moves a file's history when you rename or move the file or its folder in VS Code.
 - Skips a save when nothing changed, and drops old versions by age, by count and by file size.
+- Keeps dot files, and common generated files like build output and caches, out of the history by default. You can list exceptions. See Dot files under Settings.
 - While a file keeps changing, keeps its first version and then the state at the end of each time window, 5 seconds by default (`historyKeeper.mergeWindow`).
 - Waits up to 4 seconds when you close or reload a window, so versions still being written or held for the end of a window are kept.
 - Offers to keep `.history` out of git and out of search the first time a project gets one.
@@ -146,7 +148,7 @@ Inside a storage root, the layout mirrors the project: `<folder in the project>/
 
 - A second save in the same second replaces the first, whatever kind it is. The exception is a version held for the end of a time window, see Limits.
 - A file in the storage root whose name doesn't match the format is ignored. An existing `.history` folder in the classic format, with the same names, is read as it is, and its versions show in the History view.
-- The storage roots themselves never get history, whatever `exclude` says.
+- The storage roots themselves never get history, whatever `exclude` and `excludeDotFiles` say.
 - On Windows, paths that differ only in letter case, like `C:\work\a.ts` and `c:\work\a.ts`, are one file. They share one merge window and one history, and a delete of the file ends the window whichever way it is spelled.
 - Temp files that end in `.hk-tmp` are ignored.
 
@@ -241,7 +243,7 @@ The Filter button in the title bar opens a menu that picks what the view lists. 
 - A restore uses the text in the editor when the file has unsaved changes, so they are kept in the safety version.
 - When the file changes while Restore keeps the safety version, for example you type in it, nothing is restored and Restore says so.
 - A file that isn't open is checked again right before it is written. When it was opened, or changed on disk, while Restore kept the safety version, nothing is restored and Restore says so.
-- Restore of an excluded file, or of a file that `enabled` keeps out of the history, asks first: "Restore Without a Copy" or "Restore and Keep a Copy". Cancel changes nothing.
+- Restore of a file that `exclude` or the dot rule (`excludeDotFiles`) keeps out of the history, or that `enabled` keeps out, asks first: "Restore Without a Copy" or "Restore and Keep a Copy". Cancel changes nothing.
 - The question is about whether the file gets history and where its versions go. When either changes before the write, also while the safety version waits behind other writes, for example a setting or a storage move while the question is open, Restore writes nothing and asks again for the new state. That includes a history folder that changes before the safety version is written, for example when a storage move finishes first: the safety version is never written to another folder than the one the file had when you answered.
 - Restore Deleted File... lists the files whose history is left but whose source is gone, asks for a version, and writes the file at its old path, with its folder if that is gone too. It writes only when the file is still absent. When the file came back meanwhile, it says so and restores nothing. It asks nothing else.
 - Save Checkpoint... asks for a note and keeps the active file's current content as a `checkpoint`, even when it didn't change since the last version. The note is optional. It works on the editor's text when the file has unsaved changes.
@@ -263,7 +265,7 @@ Another program can change a file while you work: a coding agent, a formatter ru
 | `tracked` (default) | A file that already has history, or is open in an editor, changes on disk. Build output and generated files stay out |
 | `all` | Any file in a workspace folder changes on disk |
 
-- The usual rules apply: `enabled`, `exclude`, `maxFileSizeMB` and the storage roots.
+- The usual rules apply: `enabled`, `exclude`, `excludeDotFiles`, `maxFileSizeMB` and the storage roots.
 - A burst of more than 20 files within 3 seconds in one workspace folder, like a branch switch or an install, is skipped. The Output channel says `Skipped a burst of changes on disk in <folder>: more than 20 files changed within 3 s.` once when it starts. Bursts are counted per workspace folder, so a build in one folder doesn't drop the changes made on disk in the others. A workspace folder inside another one counts with the outer folder. A burst shows itself at its 21st file, so that folder's files that changed in the 3 seconds before it are skipped with it. The 3 seconds are judged by when the files changed, as the disk says, and by when the notices arrived. A burst whose notices come late or all at once is still recognised, and so is one that unpacks files with old change times.
 - A file bigger than `maxFileSizeMB` is never read: its size is checked first.
 - A save, restore or rename that VS Code does itself doesn't count as a change on disk.
@@ -271,7 +273,7 @@ Another program can change a file while you work: a coding agent, a formatter ru
 
 Files outside the workspace folders are watched too, when `historyKeeper.watchOutsideFiles` is on (the default). A file is watched while it is open in a tab, or when it got a version in this window: you saved it, you ran Save Checkpoint on it, or a change on disk was kept. A change is dropped when the file leaves the watched files before its bytes are read or kept, for example when you turn `watchOutsideFiles` off while the change waits, even behind an earlier change of the same file.
 
-- The rules are the same as for the workspace's files: `captureExternalChanges` (`tracked` means the file has history or is open in a tab), `exclude`, `maxFileSizeMB` and `enabled`. Nothing outside is watched when `enabled` isn't `always`, or when `captureExternalChanges` is `off`.
+- The rules are the same as for the workspace's files: `captureExternalChanges` (`tracked` means the file has history or is open in a tab), `exclude`, `excludeDotFiles`, `maxFileSizeMB` and `enabled`. A file outside the workspace folders is checked by its full path, so `~/.zshrc` gets none. Nothing outside is watched when `enabled` isn't `always`, or when `captureExternalChanges` is `off`.
 - The window remembers up to 100 such files across reloads, newest first, in its workspace state. A file that is gone drops off the list when the window opens or another file joins it.
 - There is one watcher per folder of these files, and it isn't recursive. Other files in those folders are ignored, and they don't count toward a burst.
 - All outside files share one burst group, `files outside the workspace folders`, with the same limit of 20 files within 3 seconds.
@@ -322,7 +324,9 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where versions of project files live: `.history` in each project, or one folder for all projects. See Storage |
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode, and of `_external` in both modes. Empty uses a folder in VS Code's storage for this extension. Machine-scoped |
 | `historyKeeper.storage.archive` | `monthly`, `off` | `monthly` | How new versions are stored. `monthly`: one zip per storage folder and month, `history-YYYY-MM.zip`. `off`: plain files. History in zips and in plain files is always read, so `off` still shows the versions that are already in zips. Switching to `off` asks whether to unpack them. History: Unpack Archives unpacks them, and while the setting is `monthly` it also sets `off`. See Monthly archives |
-| `historyKeeper.exclude` | Array of globs | see below | Files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy |
+| `historyKeeper.exclude` | Array of globs | see below | Files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `historyKeeper.excludeDotFiles` |
+| `historyKeeper.excludeDotFiles` | `true`, `false` | `true` | Keep a file out of the history when a folder or file name in its path starts with a dot. A file in a workspace folder is checked by its path inside that folder, a file outside the workspace by its full path. `historyKeeper.includeDotFiles` lists the exceptions, and `historyKeeper.exclude` is checked first. See Dot files |
+| `historyKeeper.includeDotFiles` | Array of globs | see below | Dot files and dot folders that still get history while `historyKeeper.excludeDotFiles` is on. They are matched like `historyKeeper.exclude`. A file that `historyKeeper.exclude` matches stays out. See Dot files |
 | `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically |
 | `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
 | `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. The size is checked before the file is read. `0` means no limit |
@@ -331,7 +335,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.saveOriginal` | `true`, `false` | `true` | Before the first save of a file without history, keep the version that is on disk |
 | `historyKeeper.trackRenames` | `true`, `false` | `true` | Move a file's history when you rename or move the file or its folder in VS Code |
 | `historyKeeper.captureExternalChanges` | `off`, `tracked`, `all` | `tracked` | Keep versions of changes made outside VS Code. See Changes made outside VS Code |
-| `historyKeeper.watchOutsideFiles` | `true`, `false` | `true` | Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges` and `exclude`. See Changes made outside VS Code |
+| `historyKeeper.watchOutsideFiles` | `true`, `false` | `true` | Watch files outside the workspace folders that are open or got a version in this window, and keep their changes made outside VS Code. Follows `captureExternalChanges`, `exclude` and `excludeDotFiles`. See Changes made outside VS Code |
 | `historyKeeper.suggestIgnore` | `true`, `false` | `true` | Offer to keep `.history` out of git and search the first time a project gets one |
 | `historyKeeper.dateLocale` | Locale tag, like `en-GB` | `""` | Locale for dates. Empty uses VS Code's display language |
 | `historyKeeper.tree.location` | `historyKeeper`, `explorer` | `historyKeeper` | Where the History view shows: in its own container in the activity bar, or as a section of the Explorer |
@@ -357,11 +361,68 @@ The default of `historyKeeper.exclude`:
   "**/typings/**",
   "**/out/**",
   "**/Code/User/**",
-  "**/.git/**"
+  "**/.git/**",
+  "**/.playwright-mcp/**",
+  "**/__pycache__/**",
+  "**/*.pyc",
+  "**/*.pyo",
+  "**/.venv/**",
+  "**/venv/**",
+  "**/.pytest_cache/**",
+  "**/.mypy_cache/**",
+  "**/.ruff_cache/**",
+  "**/dist/**",
+  "**/target/**",
+  "**/coverage/**",
+  "**/.next/**",
+  "**/.cache/**",
+  "**/.gradle/**",
+  "**/.idea/**",
+  "**/.vscode-test/**",
+  "**/*.log",
+  "**/*.class",
+  "**/*.o",
+  "**/.DS_Store"
 ]
 ```
 
-Start a pattern with `**/` to match in any folder. Matching includes dotfiles. Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
+Start a pattern with `**/` to match in any folder. Matching includes dotfiles. The dot folders are listed by name, so they stay out when `historyKeeper.excludeDotFiles` is off. Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
+
+When you set your own `historyKeeper.exclude`, VS Code keeps your list and none of the new defaults reach it. To get them, copy the list above into your setting and change what you want.
+
+The default of `historyKeeper.includeDotFiles`:
+
+```json
+[
+  "**/.github/**",
+  "**/.gitignore",
+  "**/.gitattributes",
+  "**/.editorconfig",
+  "**/.env.example",
+  "**/.prettierrc*",
+  "**/.eslintrc*"
+]
+```
+
+### Dot files
+With `historyKeeper.excludeDotFiles` on, the default, a file gets no history when a folder name or the file name in its path starts with a dot. `.env`, `.secrets/key.txt` and `src/.local/notes.md` stay out.
+
+- A file in a workspace folder is checked by its path inside that folder. A project under `~/.dotfiles/app` still gets history, because the dot in `.dotfiles` is not part of the path inside the project.
+- A file outside every workspace folder is checked by its full path. `~/.zshrc` and `~/.config/app/app.toml` get no history.
+- `historyKeeper.includeDotFiles` lists the exceptions: dot files and dot folders that still get history. The default is the common config files in the list above. The patterns are matched like `historyKeeper.exclude`: a file in a workspace folder by its path inside that folder, an outside file by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path.
+- `historyKeeper.exclude` is checked first and wins. An exception only lifts the dot rule, so a file that `exclude` matches stays out. `.vscode/settings.json` stays out by default for that reason.
+- `.env` is not in the exceptions, so it stays out. `.env.example` is, so it gets history.
+- The rule applies wherever `exclude` does: saves, changes on disk, files outside the workspace, and the question Restore asks. Save Checkpoint still keeps a version on purpose. Versions that exist already stay.
+- To turn the rule off, set `historyKeeper.excludeDotFiles` to `false`. Only `historyKeeper.exclude` then keeps files out.
+
+| File | History | Why |
+|------|---------|-----|
+| `src/app.ts` | Yes | No name in the path starts with a dot |
+| `.github/workflows/ci.yml` | Yes | An exception lists `**/.github/**` |
+| `.env` | No | A dot file that no exception lists |
+| `.vscode/settings.json` | No | `exclude` matches `**/.vscode/**` |
+| `src/main.ts` in the project `~/.dotfiles/app` | Yes | Only the path inside the project counts |
+| `~/.zshrc`, outside every workspace folder | No | The full path has a dot name |
 
 ## Commands
 These 12 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder.
@@ -519,7 +580,7 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 - Recover lost code: when a function is gone or "it worked yesterday", the agent searches the file's versions for the missing code, diffs a version with the current file and brings back only what is needed.
 - See recent changes: before debugging, the agent lists the versions saved today across the project and diffs each with the one before it, to see what changed and when.
 - Checkpoint before a risky edit: before a refactor, the agent keeps a copy of each file it will change, with a note that says why. The checkpoint is one Restore away.
-- Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between.
+- Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between. Edits to dot files get no history, unless `historyKeeper.includeDotFiles` lists them.
 - Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version, only when the file is still absent.
 
 An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later. With `historyKeeper.storage.folder` empty, a storage folder the agent finds by itself is for reading only: it writes there after you confirm that it is the one your VS Code uses.
