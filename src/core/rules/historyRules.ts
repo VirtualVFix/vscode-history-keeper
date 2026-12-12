@@ -72,8 +72,10 @@ function matchersFor(role: ListRole, patterns: readonly string[]): Matchers {
   if (entry?.key === key) {
     return entry.matchers;
   }
-  const absolute = patterns.filter((pattern) => ABSOLUTE_PATTERN.test(pattern)).map(expandAbsolute);
-  const relative = patterns.filter((pattern) => !ABSOLUTE_PATTERN.test(pattern));
+  // An empty pattern matches nothing, and picomatch throws on it.
+  const usable = patterns.filter((pattern) => pattern !== '');
+  const absolute = usable.filter((pattern) => ABSOLUTE_PATTERN.test(pattern)).map(expandAbsolute);
+  const relative = usable.filter((pattern) => !ABSOLUTE_PATTERN.test(pattern));
   const matchers = { absolute: compile(absolute), relative: compile(relative) };
   cached[role] = { key, matchers };
   return matchers;
@@ -83,16 +85,25 @@ function compile(patterns: readonly string[]): (path: string) => boolean {
   return patterns.length === 0 ? NEVER : picomatch([...patterns], { dot: true });
 }
 
-/** `~` becomes the home folder, and a drive letter path gets forward slashes, so it compares with `slashed` paths. */
+/** `~` becomes the home folder, and a drive letter path gets forward slashes, so it compares with `absoluteForm` paths. */
 function expandAbsolute(pattern: string): string {
   if (pattern === '~' || pattern.startsWith('~/')) {
-    return slashed(os.homedir()) + pattern.slice(1);
+    return absoluteForm(os.homedir()) + pattern.slice(1);
   }
-  return /^[A-Za-z]:/.test(pattern) ? slashed(pattern) : pattern;
+  return /^[A-Za-z]:/.test(pattern) ? absoluteForm(pattern) : pattern;
 }
 
 function slashed(path: string): string {
   return path.replace(/\\/g, '/');
+}
+
+/**
+ * A full path as the absolute patterns are compared: forward slashes and a lower-case drive letter. `Uri.fsPath` writes
+ * the drive letter in lower case while `os.homedir()` and typed patterns keep `C:`, and Windows ignores the case. The
+ * rest of the path keeps its case, as VS Code leaves it.
+ */
+function absoluteForm(path: string): string {
+  return slashed(path).replace(/^[A-Za-z]:/, (drive) => drive.toLowerCase());
 }
 
 /** A drive letter or `\\` UNC path: the shapes `Uri.fsPath` gives on Windows. */
@@ -137,7 +148,7 @@ function matchesGlobs(role: ListRole, path: string, patterns: readonly string[],
     return false;
   }
   const matchers = matchersFor(role, patterns);
-  return matchers.absolute(slashed(path)) || matchers.relative(checkedPath(path, projectRoot));
+  return matchers.absolute(absoluteForm(path)) || matchers.relative(checkedPath(path, projectRoot));
 }
 
 /** Whether `path` matches one of the `exclude` globs. See `matchesGlobs` for what a pattern is matched against. */

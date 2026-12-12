@@ -32,7 +32,7 @@ export function historyBlock(store: HistoryStore, path: string, settings: Settin
   }
 }
 
-/** Whether `enabled`, `exclude` and the storage roots let `path` get history. */
+/** Whether `enabled`, `exclude`, the dot rule (`excludeDotFiles`, `includeDotFiles`) and the storage roots let `path` get history. */
 export function historyAllowed(store: HistoryStore, path: string, settings: Settings): boolean {
   return historyBlock(store, path, settings) === undefined;
 }
