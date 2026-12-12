@@ -2,7 +2,7 @@
 import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { COMMANDS, CONTEXT_KEYS, HOOK_COMMANDS, TREE_COMMANDS, TREE_ITEM_CONTEXT, VIEW_CONTAINER_ID, VIEW_IDS } from '../../src/constants';
+import { COMMANDS, CONTEXT_KEYS, HOOK_COMMANDS, METRICS_COMMANDS, TREE_COMMANDS, TREE_ITEM_CONTEXT, VIEW_CONTAINER_ID, VIEW_IDS } from '../../src/constants';
 import { parseSettings, SETTING_KEYS } from '../../src/core/settings';
 import { DEFAULT_SETTINGS, type Settings, type TreeFilterKind } from '../../src/model';
 
@@ -33,15 +33,13 @@ const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'
 const contributes = manifest.contributes;
 const contributed = contributes.commands.map((entry) => entry.command);
 
-/** The metrics page's command. Its id lives with the metrics section, not in `COMMANDS`. */
-const SHOW_METRICS = 'historyKeeper.showMetrics';
-/** The palette category of Show Metrics, as the plan names it; every other command is in `History`. */
-const METRICS_CATEGORY = 'History Keeper';
+/** The metrics page's command. */
+const SHOW_METRICS = COMMANDS.showMetrics;
 /** The `when` term that shows Show Metrics only while metrics are on. */
 const METRICS_ON = 'config.historyKeeper.metrics.enabled';
 
-/** Every command `package.json` should contribute: `COMMANDS` and Show Metrics. */
-const ALL_COMMANDS: readonly string[] = [...new Set<string>([...Object.values(COMMANDS), SHOW_METRICS])];
+/** Every command `package.json` should contribute. */
+const ALL_COMMANDS: readonly string[] = Object.values(COMMANDS);
 
 /** The commands the spec lists for the Command Palette, plus Save Checkpoint and Show Metrics. Every other command is internal. */
 const PUBLIC_COMMANDS: readonly string[] = [
@@ -61,15 +59,15 @@ const PUBLIC_COMMANDS: readonly string[] = [
 ];
 
 describe('package.json', () => {
-  it('contributes exactly the commands in COMMANDS and Show Metrics, each but Show Metrics in the History category', () => {
+  it('contributes exactly the commands in COMMANDS, each in the History category', () => {
     assert.deepEqual([...contributed].sort(), [...ALL_COMMANDS].sort());
     for (const entry of contributes.commands) {
-      assert.equal(entry.category, entry.command === SHOW_METRICS ? METRICS_CATEGORY : 'History', entry.command);
+      assert.equal(entry.category, 'History', entry.command);
     }
   });
 
-  it('splits the commands between sections B and C with none left over', () => {
-    assert.deepEqual([...HOOK_COMMANDS, ...TREE_COMMANDS].sort(), Object.values(COMMANDS).sort());
+  it('splits the commands between sections B, C and metrics with none left over', () => {
+    assert.deepEqual([...HOOK_COMMANDS, ...TREE_COMMANDS, ...METRICS_COMMANDS].sort(), Object.values(COMMANDS).sort());
   });
 
   it('hides every internal command from the Command Palette and no public one', () => {
@@ -312,10 +310,10 @@ describe('package.json: metrics', () => {
     assert.equal(DEFAULT_SETTINGS.metricsEnabled, false);
   });
 
-  it('contributes historyKeeper.showMetrics titled Show Metrics in the History Keeper category', () => {
+  it('contributes historyKeeper.showMetrics titled Show Metrics in the History category', () => {
     assert.ok(command, `no command ${SHOW_METRICS}`);
     assert.equal(command.title, 'Show Metrics');
-    assert.equal(command.category, METRICS_CATEGORY);
+    assert.equal(command.category, 'History');
   });
 
   it('gives Show Metrics the dashboard icon, which VS Code 1.81 has', () => {
