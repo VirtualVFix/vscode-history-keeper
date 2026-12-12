@@ -307,6 +307,10 @@ describe('metrics page', () => {
     const firstSavedAt = Date.now();
     assert.ok(await document.save(), 'first save failed');
     await waitUntil(async () => (await versionsOf(store, file)).some((version) => version.kind === 'save'), "the first save's version");
+    // A held save of the same whole second takes the first version's name and replaces it, leaving one `save`: the second
+    // save waits for the next second (a fast host saves both within one, as 1.81 did).
+    const firstTime = (await versionsOf(store, file)).find((version) => version.kind === 'save')?.time ?? Date.now();
+    await waitUntil(() => Date.now() >= firstTime + 1050, 'the second after the first version');
     assert.ok(await editor.edit((builder) => builder.replace(whole(), 'second\n')), 'second edit failed');
     assert.ok(await document.save(), 'second save failed');
     const gap = Date.now() - firstSavedAt;

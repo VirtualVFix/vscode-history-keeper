@@ -53,6 +53,7 @@ const H2_ORDER: readonly string[] = [
   'Comparing and restoring',
   'Changes made outside VS Code',
   'Keeping .history out of git and search',
+  'Metrics',
   "VS Code's built-in history",
   'Settings',
   'Commands',

@@ -9,6 +9,10 @@ All notable changes to History Keeper are listed here, newest first.
 ## Links
 - [History Keeper repository](https://github.com/VirtualVFix/vscode-history-keeper)
 
+## Unreleased
+### Added
+- A metrics page, History: Show Metrics, behind the new setting `historyKeeper.metrics.enabled` (off by default). It shows what the history holds on disk, what this window wrote and skipped, and how long writes take. While the setting is off, nothing is measured. The README has a Metrics section.
+
 ## 0.2.1
 - Fixed Restore writing another version than the one you picked. Restore now checks the bytes it is about to write against the version you were asked about, and follows it when a sweep or a move put it elsewhere. When it is gone or was replaced by another version of the same name, nothing is restored, no safety version is kept, and a warning says so.
 - Fixed Unpack Archives writing over a file that appears at the name while it unpacks. Each plain file is created only where nothing is, and a write that fails removes the file it made, only while the name still leads to that file: a file another program put there stays, even an empty one. The count it reports now counts the same version in two projects twice.
