@@ -50,20 +50,22 @@ const KIND_LABELS: Readonly<Record<VersionKind, string>> = {
 
 /**
  * The order and wording of the skip rows. A reason with no count has no row. The hooks stop a save inside a history
- * folder ('storage'); the store skips one that got through ('insideStorage'). One wording, two ids.
+ * folder ('storage'); the store skips one that got through ('insideStorage'). One wording, two ids. A record, so a new
+ * reason or setting block (another branch adds one) fails to compile until it has a row: an unlabelled key would
+ * otherwise count and never show.
  */
-const SKIP_LABELS: readonly (readonly [SkipKey, string])[] = [
-  ['unchanged', 'Saves skipped, unchanged'],
-  ['exclude', 'Saves skipped, excluded'],
-  ['enabled', 'Saves skipped, history off'],
-  ['storage', 'Saves skipped, inside a history folder'],
-  ['tooLarge', 'Saves skipped, file too large'],
-  ['missing', 'Saves skipped, file missing'],
-  ['insideStorage', 'Saves skipped, inside a history folder'],
-  ['moved', 'Saves skipped, storage moved'],
-  ['eligibilityChanged', 'Saves skipped, settings changed'],
-  ['deferred', 'Saves held for the merge window'],
-];
+const SKIP_LABELS: Record<SkipKey, string> = {
+  unchanged: 'Saves skipped, unchanged',
+  exclude: 'Saves skipped, excluded',
+  enabled: 'Saves skipped, history off',
+  storage: 'Saves skipped, inside a history folder',
+  tooLarge: 'Saves skipped, file too large',
+  missing: 'Saves skipped, file missing',
+  insideStorage: 'Saves skipped, inside a history folder',
+  moved: 'Saves skipped, storage moved',
+  eligibilityChanged: 'Saves skipped, settings changed',
+  deferred: 'Saves held for the merge window',
+};
 
 /** Builds the page's rows. */
 export function buildView(input: ViewInput): MetricsView {
@@ -129,7 +131,8 @@ function activityRows(activity: ActivitySnapshot): MetricsViewRow[] {
       rows.push({ id: `activity.kind.${kind}`, label: KIND_LABELS[kind], value: formatCount(activity.writtenByKind[kind]) });
     }
   }
-  for (const [key, label] of SKIP_LABELS) {
+  // Insertion order is the row order: the keys are names, never integer-like.
+  for (const [key, label] of Object.entries(SKIP_LABELS) as [SkipKey, string][]) {
     const count = activity.skipped[key] ?? 0;
     if (count > 0) {
       rows.push({ id: `activity.skipped.${key}`, label, value: formatCount(count) });
