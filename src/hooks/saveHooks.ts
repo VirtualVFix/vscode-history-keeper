@@ -1,13 +1,13 @@
 // Save hooks: keep the original before the first save and a version after each save, for text files and notebooks.
 import { workspace, type Disposable, type TextEdit, type Uri } from 'vscode';
-import type { HistoryStore, Log } from '../contracts';
+import type { HistoryStore, Log, RecorderSource } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { exceedsSizeLimit } from '../core/storage/rules';
 import type { Settings } from '../model';
 import { readSettings } from '../shared/settings';
 import { errorText } from './errorText';
 import { isFileStat, readBytes, statPath } from './fsAccess';
-import { historyAllowed } from './historyAllowed';
+import { historyAllowed, historyBlock } from './historyAllowed';
 
 /** How long a restore's own save stays unrecorded after `save()` returns: its save event can arrive a moment later. */
 const UNRECORDED_GRACE_MS = 300;
@@ -21,6 +21,8 @@ export interface SaveHooksDeps {
   noteOutsideVersion(path: string): void;
   /** Makes `idle()` wait for `work`. */
   track<T>(work: Promise<T>): Promise<T>;
+  /** Where saves the hooks stopped are reported for the metrics page. */
+  readonly metrics?: RecorderSource;
 }
 
 /** What is on disk just before VS Code writes a file: the bytes and the file's modification time (ms). */
@@ -204,7 +206,13 @@ export class SaveHooks implements Disposable {
   private async readSavedRevision(path: string): Promise<SavedRevision | undefined> {
     const time = Date.now();
     const settings = readSettings();
-    if (!this.wants(path, settings)) {
+    // `wants` split in two, so a save the rules stopped is counted: this method runs once per save.
+    if (this.unrecorded.has(path)) {
+      return undefined;
+    }
+    const block = historyBlock(this.deps.store, path, settings);
+    if (block !== undefined) {
+      this.deps.metrics?.()?.saveBlocked(block);
       return undefined;
     }
     try {
@@ -214,6 +222,7 @@ export class SaveHooks implements Disposable {
       }
       if (exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
         this.deps.log.info(`${path} is bigger than the size limit, so no version was kept.`);
+        this.deps.metrics?.()?.saveSkipped('tooLarge', false);
         return undefined;
       }
       const content = await readBytes(path);

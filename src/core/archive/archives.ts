@@ -2,7 +2,7 @@
 // update is one lock hold (see `hold.ts`): lock, open by path, directory (recovered when torn), the caller's task, a check
 // that the path still leads to the file we wrote, release. Everything the layer does on disk goes through the port.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Log } from '../../contracts';
+import type { Log, RecorderSource } from '../../contracts';
 import { asDirectory, closeQuietly, DirectoryCache, Hold, isKind, noop, viaPort } from './hold';
 import type { ArchiveDirectory, ArchiveWriter, HoldEnv } from './hold';
 import { LeftoverCleaner } from './leftovers';
@@ -30,6 +30,8 @@ export interface ArchivesDeps {
   readonly onRecovered?: (report: RecoveryReport) => void;
   /** Called with the archive each time a lock another live process holds makes an update wait. The extension sets it only in test mode. */
   readonly onLockBusy?: (archivePath: string) => void;
+  /** Where lock waits and archive rewrites are reported for the metrics page. */
+  readonly metrics?: RecorderSource;
 }
 
 /**
@@ -69,6 +71,7 @@ export class Archives {
       lockLimit: new LockWaitLimit(deps.host),
       announce: (report) => this.announce(report),
       ...(deps.onLockBusy === undefined ? {} : { onLockBusy: deps.onLockBusy }),
+      ...(deps.metrics === undefined ? {} : { metrics: deps.metrics }),
     };
     this.leftovers = new LeftoverCleaner(this.env);
   }

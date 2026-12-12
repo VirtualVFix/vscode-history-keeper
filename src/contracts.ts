@@ -1,6 +1,7 @@
 // Interfaces between the sections. Storage (A) implements `HistoryStore`; Hooks and commands (B) and the Tree view (C) use it.
 // Every doc comment here is part of the contract. Changes go through the manager.
 import type { Disposable, Event, ExtensionContext } from 'vscode';
+import type { HistoryFileSystem } from './core/storage/fileSystem';
 import type { ServedVersions } from './documents/servedVersions';
 import type { FileHistory, FileLocation, ProjectInfo, StorageMode, Version, VersionKind, VersionSource } from './model';
 
@@ -75,6 +76,33 @@ export type SkipReason =
   | 'eligibilityChanged'
   /** Held until the end of `mergeWindow`, then written. */
   | 'deferred';
+
+/** Where the store and the hooks report their work for the metrics page. Exists only while `historyKeeper.metrics.enabled` is on. */
+export interface MetricsRecorder {
+  /** Monotonic milliseconds (`performance.now`), for the durations reported below. */
+  now(): number;
+  /** A version was written, by a request or by a held request at the end of its window. `bytes` is the version's size. */
+  versionWritten(event: { kind: VersionKind; held: boolean; archived: boolean; ms: number; bytes: number; purged: number }): void;
+  /** A save kept nothing: `deferred` for a request held for its window, `held` for a held request whose write kept nothing. */
+  saveSkipped(reason: SkipReason, held: boolean): void;
+  /** The hooks stopped a save before it reached the store. */
+  saveBlocked(block: Exclude<HistoryEligibility, 'allowed'>): void;
+  /** A version write threw. */
+  saveFailed(held: boolean): void;
+  /** Time spent waiting for an archive's lock. */
+  lockWaited(ms: number): void;
+  /** Time spent rewriting an archive. */
+  archiveRewritten(ms: number): void;
+  /** A purge ran and deleted `deleted` versions. */
+  purgeRan(ms: number, deleted: number): void;
+  /** A sweep ran. */
+  sweepRan(ms: number): void;
+  /** A line was logged at error level. */
+  errorLogged(): void;
+}
+
+/** The recorder while metrics are on, undefined while off. Call sites ask each time and do nothing, not even read the clock, on undefined. */
+export type RecorderSource = () => MetricsRecorder | undefined;
 
 /** What `saveVersion` did. */
 export type SaveOutcome =
@@ -231,6 +259,30 @@ export interface HistoryStore extends Disposable {
   holdsArchives(): Promise<boolean>;
 }
 
+/** One open project, or `_external`, with every place its root holds history now (both places while a storage move is pending). */
+export interface CensusOwner {
+  /** The project's name, or `_external`. */
+  readonly name: string;
+  readonly roots: readonly string[];
+}
+
+/** One archive as the storage count reads it: the names of its entries, or that its directory can't be read. */
+export type CensusArchive =
+  | { readonly archivePath: string; readonly needsRepair?: false; readonly entryNames: readonly string[] }
+  | { readonly archivePath: string; readonly needsRepair: true };
+
+/** What the storage count may use: read-only, so counting never changes what is stored. */
+export interface CensusPort {
+  /** Every open project and `_external`, with the roots that hold their history now. */
+  owners(): readonly CensusOwner[];
+  /** Names and types of the entries directly in `path`, through the same boundary guard as the store's reads. */
+  readDirectory: HistoryFileSystem['readDirectory'];
+  /** What is at `path`, or undefined. */
+  stat: HistoryFileSystem['stat'];
+  /** The archives directly in `root`, one at a time, as entry names only. Never writes, repairs or logs. */
+  archiveIndexes(root: string): AsyncIterable<CensusArchive>;
+}
+
 /** The History view's selection, which Compare Selected reads when it runs from the palette. */
 export interface VersionSelection {
   /** The version rows selected in the visible History view, in selection order. Empty when none. */
@@ -277,6 +329,8 @@ export interface SectionActivation {
 /** What the storage section's activate function returns. */
 export interface StorageActivation extends SectionActivation {
   readonly store: HistoryStore;
+  /** The read-only port the storage count walks. */
+  readonly census: CensusPort;
 }
 
 /** What the tree section's activate function returns. */
@@ -285,11 +339,18 @@ export interface TreeActivation extends SectionActivation {
 }
 
 /** `activateStorage` in `src/storage/index.ts`. */
-export type ActivateStorage = (context: ExtensionContext, log: Log) => StorageActivation;
+export type ActivateStorage = (context: ExtensionContext, log: Log, metrics: RecorderSource) => StorageActivation;
 /** `activateTree` in `src/tree/index.ts`. */
 export type ActivateTree = (context: ExtensionContext, store: HistoryStore, log: Log, served: ServedVersions) => TreeActivation;
 /** `activateHooks` in `src/hooks/index.ts`. */
-export type ActivateHooks = (context: ExtensionContext, store: HistoryStore, selection: VersionSelection, log: Log, served: ServedVersions) => SectionActivation;
+export type ActivateHooks = (
+  context: ExtensionContext,
+  store: HistoryStore,
+  selection: VersionSelection,
+  log: Log,
+  served: ServedVersions,
+  metrics: RecorderSource,
+) => SectionActivation;
 
 /** What `activate` returns. Integration tests get it from `extensions.getExtension(EXTENSION_ID).exports`. */
 export interface HistoryKeeperApi {
@@ -299,5 +360,6 @@ export interface HistoryKeeperApi {
     readonly storage?: unknown;
     readonly hooks?: unknown;
     readonly tree?: unknown;
+    readonly metrics?: unknown;
   };
 }

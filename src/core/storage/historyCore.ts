@@ -4,12 +4,14 @@ import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
 import type {
+  CensusPort,
   ContentIdentity,
   HistoryChange,
   HistoryEligibility,
   Log,
   MoveReport,
   PendingMove,
+  RecorderSource,
   SaveOutcome,
   SaveRequest,
   SkipReason,
@@ -136,6 +138,8 @@ export interface HistoryCoreDeps {
   readonly moveJournal?: MoveJournalPort;
   /** Monthly archives. Without it the store acts as with `storage.archive` `off` and lists no archive. */
   readonly archive?: StoreArchiveDeps;
+  /** Where the core reports its work for the metrics page. Without it, or while it gives no recorder, nothing is measured. */
+  readonly metrics?: RecorderSource;
 }
 
 /** The longest delay `setTimeout` takes; a longer window re-arms its timer when it fires early. */
@@ -1110,7 +1114,7 @@ export class HistoryCore {
       return;
     }
     this.sweepChecks.delete(dir);
-    this.tracked(() => this.sweepFolder(dir, [...check.versionPaths])).catch((error: unknown) => {
+    this.tracked(() => this.timedSweep(() => this.sweepFolder(dir, [...check.versionPaths]))).catch((error: unknown) => {
       this.deps.log.warn(`Couldn't move ${dir} into archives: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
@@ -1876,7 +1880,7 @@ export class HistoryCore {
     await this.writeHeldAndClose(sourcePath, flush);
     // The raw time, kept for the window: the version's own time is floored to the second.
     const madeAt = request.time ?? this.now();
-    const outcome = await this.save(sourcePath, { ...request, time: madeAt });
+    const outcome = await this.measuredSave(sourcePath, { ...request, time: madeAt });
     // Window ends are anchored to the whole second of the version's name, and a version whose window is over by now (a
     // disk capture that arrives late) opens none: the time it stands for has passed.
     const next = afterWrite(plain, outcome.saved ? outcome.version.time : undefined, this.now(), this.deps.settings().mergeWindow);
@@ -1895,7 +1899,7 @@ export class HistoryCore {
     // The spelling of the request that is held, not the one that opened the window.
     const { sourcePath } = held;
     try {
-      const outcome = await this.save(sourcePath, { ...held.request, eligibility: held.eligibility }, true);
+      const outcome = await this.measuredSave(sourcePath, { ...held.request, eligibility: held.eligibility }, true);
       if (!outcome.saved && outcome.reason === 'eligibilityChanged') {
         this.deps.log.debug(`Dropped the held version of ${sourcePath}: its eligibility for history changed while it was held.`);
       }
@@ -2573,4 +2577,81 @@ export class HistoryCore {
     const external = this.rootsOf(undefined).map((root) => ({ root, sourceDirOf: (relativeDir: string) => externalSourceDir(relativeDir, this.path) }));
     return [...projectRoots, ...external];
   }
+
+  // Metrics
+
+  /**
+   * `save`, reported to the metrics recorder while there is one: a written version (and, for a held write, a skip), or a
+   * failure that is thrown again. A request's own skips are reported by the store that answers it, so nothing counts
+   * twice. Measuring changes nothing about what is saved or returned.
+   */
+  private async measuredSave(sourcePath: string, request: SaveRequest, isHeld = false): Promise<SaveOutcome> {
+    const recorder = this.deps.metrics?.();
+    if (recorder === undefined) {
+      return this.save(sourcePath, request, isHeld);
+    }
+    const started = recorder.now();
+    let outcome: SaveOutcome;
+    try {
+      outcome = await this.save(sourcePath, request, isHeld);
+    } catch (error) {
+      recorder.saveFailed(isHeld);
+      throw error;
+    }
+    const ms = recorder.now() - started;
+    if (outcome.saved) {
+      const { version } = outcome;
+      // An archived version carries its size; a plain file is measured on disk.
+      const bytes = version.size ?? (await this.sizeOnDisk(version.versionPath));
+      recorder.versionWritten({ kind: version.kind, held: isHeld, archived: version.size !== undefined, ms, bytes, purged: outcome.purged });
+    } else if (isHeld) {
+      recorder.saveSkipped(outcome.reason, true);
+    }
+    return outcome;
+  }
+
+  /** The size of the file at `filePath`, 0 when it can't be read: a number for the page must never fail a save. */
+  private async sizeOnDisk(filePath: string): Promise<number> {
+    try {
+      return (await this.fs.stat(filePath))?.size ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Runs a check of the sweep and reports its duration to the metrics recorder, when there is one. */
+  private async timedSweep(work: () => Promise<void>): Promise<void> {
+    const recorder = this.deps.metrics?.();
+    if (recorder === undefined) {
+      return work();
+    }
+    const started = recorder.now();
+    try {
+      await work();
+    } finally {
+      recorder.sweepRan(recorder.now() - started);
+    }
+  }
+
+  /**
+   * The read-only door of the storage count: the open projects and `_external` with every place their roots hold
+   * history now, the boundary-guarded directory reader and stat, and the entry names of each archive. It never writes,
+   * and it runs outside the write queue.
+   */
+  censusPort(): CensusPort {
+    return {
+      owners: () => [
+        ...this.projects().map((project) => ({ name: project.name, roots: this.rootsOf(project) })),
+        { name: EXTERNAL_FOLDER, roots: this.rootsOf(undefined) },
+      ],
+      readDirectory: (folder) => this.fs.readDirectory(folder),
+      stat: (entryPath) => this.fs.stat(entryPath),
+      archiveIndexes: (root) => this.archiveStore?.archiveIndexes(root) ?? NO_ARCHIVES,
+    };
+  }
 }
+
+/** The archives of a store that has none. */
+const NO_ARCHIVES: AsyncIterable<never> = {
+  [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ done: true, value: undefined }) }),
+};

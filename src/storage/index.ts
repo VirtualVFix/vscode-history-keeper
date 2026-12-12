@@ -16,7 +16,7 @@ export interface StorageTestHooks {
 }
 
 /** Creates the history store and disposes it with the extension. */
-export const activateStorage: ActivateStorage = (context, log) => {
+export const activateStorage: ActivateStorage = (context, log, metrics) => {
   const inTest = context.extensionMode === ExtensionMode.Test;
   const logged: string[] = [];
   // Only test mode keeps the lines, so the list can't grow in real use.
@@ -37,7 +37,7 @@ export const activateStorage: ActivateStorage = (context, log) => {
   const heardLockWait = (archivePath: string): void => {
     lockWaits.push(archivePath);
   };
-  const store = new VscodeHistoryStore(context, recordingLog, inTest ? heardLockWait : undefined);
+  const store = new VscodeHistoryStore(context, recordingLog, inTest ? heardLockWait : undefined, metrics);
   context.subscriptions.push(store);
   const testHooks: StorageTestHooks = {
     logged,
@@ -48,5 +48,5 @@ export const activateStorage: ActivateStorage = (context, log) => {
       return store.whenIdle();
     },
   };
-  return { store, ...(inTest ? { testHooks } : {}) };
+  return { store, census: store.censusPort(), ...(inTest ? { testHooks } : {}) };
 };

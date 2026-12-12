@@ -2,7 +2,20 @@
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
-import type { ContentIdentity, HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
+import type {
+  CensusPort,
+  ContentIdentity,
+  HistoryChange,
+  HistoryStore,
+  Log,
+  MoveReport,
+  PendingMove,
+  RecorderSource,
+  SaveOutcome,
+  SaveRequest,
+  StorageTarget,
+  UnpackReport,
+} from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot, type PlainChangeKind } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
@@ -48,11 +61,15 @@ export class VscodeHistoryStore implements HistoryStore {
 
   readonly onDidChange: Event<HistoryChange> = this.emitter.event;
 
-  /** `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. */
+  /**
+   * `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. `metrics` gives
+   * the recorder while metrics are on, and undefined while off.
+   */
   constructor(
     context: ExtensionContext,
     private readonly log: Log,
     onLockBusy?: (archivePath: string) => void,
+    private readonly metrics: RecorderSource = () => undefined,
   ) {
     this.core = new HistoryCore({
       fs: this.fs,
@@ -68,7 +85,9 @@ export class VscodeHistoryStore implements HistoryStore {
         // read, never repaired or written.
         mayWriteArchives: (root) => workspace.isTrusted || !currentProjects().some((project) => root === path.join(project.root, PROJECT_HISTORY_FOLDER)),
         ...(onLockBusy === undefined ? {} : { onLockBusy }),
+        metrics,
       },
+      metrics,
       notify: (change) => this.emitter.fire(change),
       // A storage move that stops part way survives a reload in the workspace state.
       moveJournal: {
@@ -134,8 +153,13 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.listVersions(sourcePath);
   }
 
-  saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
-    return this.core.saveVersion(sourcePath, request);
+  async saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
+    const outcome = await this.core.saveVersion(sourcePath, request);
+    // The writes the core makes report themselves; this reports what the request itself was answered.
+    if (!outcome.saved) {
+      this.metrics()?.saveSkipped(outcome.reason, false);
+    }
+    return outcome;
   }
 
   flushHeld(): Promise<void> {
@@ -162,8 +186,15 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.listFiles(project);
   }
 
-  purge(): Promise<number> {
-    return this.core.purge();
+  async purge(): Promise<number> {
+    const recorder = this.metrics();
+    if (recorder === undefined) {
+      return this.core.purge();
+    }
+    const started = recorder.now();
+    const deleted = await this.core.purge();
+    recorder.purgeRan(recorder.now() - started, deleted);
+    return deleted;
   }
 
   moveHistory(oldPath: string, newPath: string): Promise<void> {
@@ -199,8 +230,19 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.relocate(oldRoot, project);
   }
 
-  sweep(): Promise<void> {
-    return this.core.sweep();
+  async sweep(): Promise<void> {
+    const recorder = this.metrics();
+    if (recorder === undefined) {
+      return this.core.sweep();
+    }
+    const started = recorder.now();
+    await this.core.sweep();
+    recorder.sweepRan(recorder.now() - started);
+  }
+
+  /** The read-only port the storage count walks. */
+  censusPort(): CensusPort {
+    return this.core.censusPort();
   }
 
   versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined> {

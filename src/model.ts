@@ -128,6 +128,8 @@ export interface Settings {
   readonly dateLocale: string;
   readonly treeLocation: TreeLocation;
   readonly treePageSize: number;
+  /** Measure the store's work and show it on the metrics page. Off by default; while off nothing is measured. */
+  readonly metricsEnabled: boolean;
 }
 
 /** The defaults, the same as `package.json`. `test/unit/manifest.test.ts` keeps them in step. */
@@ -150,6 +152,7 @@ export const DEFAULT_SETTINGS: Settings = {
   dateLocale: '',
   treeLocation: 'historyKeeper',
   treePageSize: 10,
+  metricsEnabled: false,
 };
 
 /** Name of the history folder inside a project in `project` mode. */

@@ -22,6 +22,7 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
   dateLocale: 'dateLocale',
   treeLocation: 'tree.location',
   treePageSize: 'tree.pageSize',
+  metricsEnabled: 'metrics.enabled',
 };
 
 /** The allowed values of each enum setting. */
