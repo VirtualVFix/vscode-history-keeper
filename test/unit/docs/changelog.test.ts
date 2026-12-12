@@ -3,7 +3,11 @@
 // it is there, it is the only one and the first section after Links. Every other section after Links is a plain
 // semver heading, newest first, and every section lists its changes.
 import * as assert from 'node:assert/strict';
-import { docHeadings, proseBlocks, readDoc } from './docText';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { docHeadings, proseBlocks, readDoc, repoRoot } from './docText';
 
 /** The CHANGELOG's text, read fresh for each caller. */
 function changelog(): string {
@@ -191,17 +195,13 @@ describe('CHANGELOG (CHANGELOG.md)', () => {
 });
 
 /**
- * The list items of `## Unreleased` of `kind` (`Added`, `Changed`): items under a `### <kind>` heading, and items that
- * open with the word. Empty when there is no `## Unreleased`.
+ * The list items of a section body of `kind` (`Added`, `Changed`): items under a `### <kind>` heading, and items that
+ * open with the word.
  */
-function unreleasedItems(text: string, kind: string): string[] {
-  const unreleased = sectionsAfterLinks(text).find((section) => section.name === 'Unreleased');
-  if (unreleased === undefined) {
-    return [];
-  }
+function itemsOfKind(body: string, kind: string): string[] {
   const items: string[] = [];
   let heading: string | undefined;
-  for (const block of unreleased.body.split(/\n(?=#{3,} |[-*] )/)) {
+  for (const block of body.split(/\n(?=#{3,} |[-*] )/)) {
     const match = /^#{3,} (.+)$/m.exec(block.split('\n')[0] ?? '');
     if (match) {
       heading = match[1]?.trim();
@@ -216,27 +216,102 @@ function unreleasedItems(text: string, kind: string): string[] {
   return items;
 }
 
+/**
+ * The sections that may hold the dot-file entries: `## Unreleased` before the release, and the version sections after
+ * it. The release script renames `## Unreleased` to a version the tests can't know, and later rounds add a new
+ * `## Unreleased` above it, so any version section counts (HK-60).
+ */
+function dotFileHomes(text: string): ChangelogSection[] {
+  return sectionsAfterLinks(text).filter((section) => section.name === 'Unreleased' || versionParts(section.name) !== undefined);
+}
+
+/** Whether a home section has a Changed item about the new default of `historyKeeper.exclude`. */
+function hasExcludeDefaultItem(text: string): boolean {
+  return dotFileHomes(text).some((section) =>
+    itemsOfKind(section.body, 'Changed').some((item) => item.includes('`historyKeeper.exclude`') && /\bdefault/i.test(item)),
+  );
+}
+
+/** Whether a home section has an Added item that names `historyKeeper.excludeDotFiles`. */
+function hasExcludeDotFilesItem(text: string): boolean {
+  return dotFileHomes(text).some((section) => itemsOfKind(section.body, 'Added').some((item) => item.includes('`historyKeeper.excludeDotFiles`')));
+}
+
+/** Whether a home section names `historyKeeper.includeDotFiles`. */
+function namesIncludeDotFiles(text: string): boolean {
+  return dotFileHomes(text).some((section) => section.body.includes('`historyKeeper.includeDotFiles`'));
+}
+
+/** The repository's release script that renames `## Unreleased`, as the release workflow runs it. */
+const RELEASE_CHANGELOG_SCRIPT = join(repoRoot(), 'scripts', 'release-changelog.mjs');
+
+/**
+ * `text` after the release script's own rename: the script runs on a copy in a temp folder, releasing the next minor
+ * after the newest version section. Undefined when there is no `## Unreleased` to rename.
+ */
+function scriptReleasedChangelog(text: string): string | undefined {
+  if (!UNRELEASED_HEADING.test(text)) {
+    return undefined;
+  }
+  const newest = sectionsAfterLinks(text)
+    .map((section) => versionParts(section.name))
+    .find((parts) => parts !== undefined);
+  const next = newest ? `${newest[0]}.${newest[1] + 1}.0` : '0.1.0';
+  const dir = mkdtempSync(join(tmpdir(), 'hk-changelog-'));
+  try {
+    writeFileSync(join(dir, 'CHANGELOG.md'), text);
+    execFileSync(process.execPath, [RELEASE_CHANGELOG_SCRIPT, next, 'notes.md'], { cwd: dir, stdio: 'pipe' });
+    return readFileSync(join(dir, 'CHANGELOG.md'), 'utf8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describe('CHANGELOG: dot files and the default excludes', () => {
-  it('has a Changed item in ## Unreleased about the new default of historyKeeper.exclude', () => {
-    const items = unreleasedItems(changelog(), 'Changed').filter((item) => item.includes('`historyKeeper.exclude`') && /\bdefault/i.test(item));
-    assert.ok(items.length > 0, 'no Changed item of ## Unreleased names `historyKeeper.exclude` and its default');
+  it('has a Changed item in ## Unreleased, or in a version section once released, about the new default of historyKeeper.exclude', () => {
+    assert.ok(hasExcludeDefaultItem(changelog()), 'no Changed item names `historyKeeper.exclude` and its default');
   });
 
-  it('has an Added item in ## Unreleased that names historyKeeper.excludeDotFiles', () => {
-    const items = unreleasedItems(changelog(), 'Added').filter((item) => item.includes('`historyKeeper.excludeDotFiles`'));
-    assert.ok(items.length > 0, 'no Added item of ## Unreleased names `historyKeeper.excludeDotFiles`');
+  it('has an Added item in ## Unreleased, or in a version section once released, that names historyKeeper.excludeDotFiles', () => {
+    assert.ok(hasExcludeDotFilesItem(changelog()), 'no Added item names `historyKeeper.excludeDotFiles`');
   });
 
-  it('names historyKeeper.includeDotFiles in ## Unreleased', () => {
-    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
-    assert.ok(unreleased, 'no ## Unreleased');
-    assert.ok(unreleased.body.includes('`historyKeeper.includeDotFiles`'), '## Unreleased does not name `historyKeeper.includeDotFiles`');
+  it('names historyKeeper.includeDotFiles in ## Unreleased, or in a version section once released', () => {
+    assert.ok(namesIncludeDotFiles(changelog()), 'no section names `historyKeeper.includeDotFiles`');
+  });
+
+  it('still finds all three after the release script renames ## Unreleased (skipped without ## Unreleased)', function () {
+    const released = scriptReleasedChangelog(changelog());
+    if (released === undefined) {
+      this.skip();
+    }
+    assert.equal(UNRELEASED_HEADING.test(released), false, 'the release script left a ## Unreleased heading');
+    assert.ok(hasExcludeDefaultItem(released), 'no Changed item names `historyKeeper.exclude` and its default after the release');
+    assert.ok(hasExcludeDotFilesItem(released), 'no Added item names `historyKeeper.excludeDotFiles` after the release');
+    assert.ok(namesIncludeDotFiles(released), 'no section names `historyKeeper.includeDotFiles` after the release');
+  });
+
+  it('HK-60: finds the dot-file entries in ## 0.3.0 right after the release, with no ## Unreleased', () => {
+    const text = sample(
+      '## 0.3.0',
+      '- Changed the default of `historyKeeper.exclude`.',
+      '- Added `historyKeeper.excludeDotFiles` and `historyKeeper.includeDotFiles`.',
+      '',
+      '## 0.2.1',
+      '- Fixed.',
+    );
+    assert.deepEqual([hasExcludeDefaultItem(text), hasExcludeDotFilesItem(text), namesIncludeDotFiles(text)], [true, true, true]);
+  });
+
+  it('HK-60: misses the dot-file entries when no section lists them', () => {
+    const text = sample('## Unreleased', '- Added something else.', '', '## 0.2.1', '- Fixed.');
+    assert.deepEqual([hasExcludeDefaultItem(text), hasExcludeDotFilesItem(text), namesIncludeDotFiles(text)], [false, false, false]);
   });
 
   it('finds Changed and Added items both under ### headings and by their opening word', () => {
-    const text = sample('## Unreleased', '- Changed by word.', '', '### Changed', '- New default.', '', '### Added', '- A setting.', '', '## 0.1.0', '- First release.');
-    assert.deepEqual(unreleasedItems(text, 'Changed'), ['- Changed by word.', '- New default.']);
-    assert.deepEqual(unreleasedItems(text, 'Added'), ['- A setting.']);
+    const body = ['- Changed by word.', '', '### Changed', '- New default.', '', '### Added', '- A setting.'].join('\n');
+    assert.deepEqual(itemsOfKind(body, 'Changed'), ['- Changed by word.', '- New default.']);
+    assert.deepEqual(itemsOfKind(body, 'Added'), ['- A setting.']);
   });
 });
 
