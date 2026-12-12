@@ -10,13 +10,14 @@ interface MenuItem {
   command?: string;
   submenu?: string;
   when?: string;
+  group?: string;
 }
 
 interface Manifest {
   engines: { vscode: string };
   devDependencies: Record<string, string>;
   contributes: {
-    commands: { command: string; category?: string }[];
+    commands: { command: string; title?: string; category?: string; icon?: string }[];
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
     viewsContainers: { activitybar: { id: string; icon?: string }[] };
@@ -32,8 +33,19 @@ const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'
 const contributes = manifest.contributes;
 const contributed = contributes.commands.map((entry) => entry.command);
 
-/** The commands the spec lists for the Command Palette, plus Save Checkpoint. Every other command is internal. */
+/** The metrics page's command. Its id lives with the metrics section, not in `COMMANDS`. */
+const SHOW_METRICS = 'historyKeeper.showMetrics';
+/** The palette category of Show Metrics, as the plan names it; every other command is in `History`. */
+const METRICS_CATEGORY = 'History Keeper';
+/** The `when` term that shows Show Metrics only while metrics are on. */
+const METRICS_ON = 'config.historyKeeper.metrics.enabled';
+
+/** Every command `package.json` should contribute: `COMMANDS` and Show Metrics. */
+const ALL_COMMANDS: readonly string[] = [...new Set<string>([...Object.values(COMMANDS), SHOW_METRICS])];
+
+/** The commands the spec lists for the Command Palette, plus Save Checkpoint and Show Metrics. Every other command is internal. */
 const PUBLIC_COMMANDS: readonly string[] = [
+  SHOW_METRICS,
   COMMANDS.showAll,
   COMMANDS.showCurrent,
   COMMANDS.compareToCurrent,
@@ -49,10 +61,10 @@ const PUBLIC_COMMANDS: readonly string[] = [
 ];
 
 describe('package.json', () => {
-  it('contributes exactly the commands in COMMANDS, each in the History category', () => {
-    assert.deepEqual([...contributed].sort(), Object.values(COMMANDS).sort());
+  it('contributes exactly the commands in COMMANDS and Show Metrics, each but Show Metrics in the History category', () => {
+    assert.deepEqual([...contributed].sort(), [...ALL_COMMANDS].sort());
     for (const entry of contributes.commands) {
-      assert.equal(entry.category, 'History', entry.command);
+      assert.equal(entry.category, entry.command === SHOW_METRICS ? METRICS_CATEGORY : 'History', entry.command);
     }
   });
 
@@ -275,6 +287,62 @@ describe('package.json', () => {
   it('pins @types/vscode to the engines floor', () => {
     assert.equal(manifest.engines.vscode, '^1.81.0');
     assert.equal(manifest.devDependencies['@types/vscode'], '~1.81.0');
+  });
+});
+
+// The metrics page: off by default, and its command shows in the palette and the History views' title bar only while
+// the setting is on.
+describe('package.json: metrics', () => {
+  const property = contributes.configuration.properties['historyKeeper.metrics.enabled'] as
+    | { type?: unknown; default?: unknown; scope?: unknown }
+    | undefined;
+  const command = contributes.commands.find((entry) => entry.command === SHOW_METRICS);
+  const entriesIn = (menu: string): MenuItem[] => (contributes.menus[menu] ?? []).filter((item) => item.command === SHOW_METRICS);
+  /** The `&&` terms of a `when` clause, trimmed. */
+  const termsOf = (when: string | undefined): string[] => (when ?? '').split('&&').map((term) => term.trim());
+
+  it('contributes historyKeeper.metrics.enabled as a boolean, false by default', () => {
+    assert.ok(property, 'no historyKeeper.metrics.enabled setting');
+    assert.equal(property.type, 'boolean');
+    assert.equal(property.default, false);
+  });
+
+  it('keys the metricsEnabled field to historyKeeper.metrics.enabled', () => {
+    assert.equal(SETTING_KEYS.metricsEnabled, 'metrics.enabled');
+    assert.equal(DEFAULT_SETTINGS.metricsEnabled, false);
+  });
+
+  it('contributes historyKeeper.showMetrics titled Show Metrics in the History Keeper category', () => {
+    assert.ok(command, `no command ${SHOW_METRICS}`);
+    assert.equal(command.title, 'Show Metrics');
+    assert.equal(command.category, METRICS_CATEGORY);
+  });
+
+  it('gives Show Metrics the dashboard icon, which VS Code 1.81 has', () => {
+    assert.equal(command?.icon, '$(dashboard)');
+  });
+
+  it('shows Show Metrics in the Command Palette only while metrics are on', () => {
+    const entries = entriesIn('commandPalette');
+    assert.equal(entries.length, 1, 'one commandPalette entry');
+    const terms = termsOf(entries[0]?.when);
+    assert.ok(terms.includes(METRICS_ON), `when "${entries[0]?.when ?? ''}" lacks ${METRICS_ON}`);
+  });
+
+  it('puts Show Metrics in the title bar of both History views, only while metrics are on', () => {
+    const entries = entriesIn('view/title');
+    assert.equal(entries.length, 1, 'one view/title entry for both views');
+    assert.equal(entries[0]?.when, `(view == ${VIEW_IDS.explorer} || view == ${VIEW_IDS.container}) && ${METRICS_ON}`);
+  });
+
+  it('puts Show Metrics in the navigation group of the view title, after Filter and Refresh', () => {
+    assert.equal(entriesIn('view/title')[0]?.group, 'navigation@3');
+  });
+
+  it('never negates the metrics term in a when clause of Show Metrics', () => {
+    for (const item of [...entriesIn('commandPalette'), ...entriesIn('view/title')]) {
+      assert.doesNotMatch(item.when ?? '', /!\s*config\.historyKeeper\.metrics\.enabled/, item.when);
+    }
   });
 });
 

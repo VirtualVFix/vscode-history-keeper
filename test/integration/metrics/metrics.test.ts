@@ -1,0 +1,280 @@
+// The metrics page: Show Metrics shows only while `historyKeeper.metrics.enabled` is on, the page reports the window's
+// saves, skips and write times and counts the storage, turning the setting off closes it, and nothing is measured
+// while it is off.
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as nodePath from 'node:path';
+import { commands, Range, TabInputWebview, Uri, window, workspace } from 'vscode';
+import { formatTimestamp } from '../../../src/core/storage/names';
+import { Cleanup, closeAllEditors, editAndSave, sleep, versionsOf } from '../hooks/helpers';
+import { hooksFile } from '../hooks/scenario';
+import { archivedAt } from '../storage/archiveHelpers';
+import {
+  configKeysOf,
+  countIn,
+  firstCount,
+  hasNumber,
+  loadedWhens,
+  metricsFixture,
+  openPanel,
+  recount,
+  setMetrics,
+  SHOW_METRICS,
+  storageCounts,
+  waitForView,
+  waitUntil,
+  within,
+  type MetricsFixture,
+} from './helpers';
+
+/** The webview tabs open in any group. */
+function webviewTabs(): number {
+  return window.tabGroups.all.flatMap((group) => group.tabs).filter((tab) => tab.input instanceof TabInputWebview).length;
+}
+
+/** Whether every `config.*` term of `when` reads true in the settings VS Code holds now. */
+function configTermsHold(when: string): boolean {
+  return configKeysOf(when).every((key) => workspace.getConfiguration().get<unknown>(key) === true);
+}
+
+describe('metrics page', () => {
+  const cleanup = new Cleanup();
+  let fixture: MetricsFixture;
+
+  before(async () => {
+    fixture = await metricsFixture();
+  });
+
+  afterEach(async () => {
+    await fixture.hooks.idle();
+    await closeAllEditors();
+    await cleanup.run();
+  });
+
+  /** Changes on disk stay out of these tests: only saves made here reach the recorder. */
+  async function withoutDiskCapture(): Promise<void> {
+    await cleanup.setting('captureExternalChanges', 'off');
+  }
+
+  /** A fresh file under alpha's `hooks/` with `text` on disk, deleted with its history on clean-up. */
+  function newFile(prefix: string, text: string, ...subfolders: string[]): string {
+    const file = hooksFile('alpha', prefix, '.txt', ...subfolders);
+    cleanup.writeFile(fixture.store, file, text);
+    return file;
+  }
+
+  it('hides Show Metrics from the palette and the History view title while metrics are off', async () => {
+    await setMetrics(cleanup, false);
+    for (const menu of ['commandPalette', 'view/title']) {
+      const whens = loadedWhens(menu);
+      assert.ok(whens.length > 0, `Show Metrics has no ${menu} entry`);
+      for (const when of whens) {
+        assert.ok(configKeysOf(when).includes('historyKeeper.metrics.enabled'), `${menu}: "${when}" does not read the setting`);
+        assert.equal(configTermsHold(when), false, `${menu}: "${when}" holds while metrics are off`);
+      }
+    }
+  });
+
+  it('shows Show Metrics in the palette and the History view title once metrics are on', async () => {
+    await setMetrics(cleanup, true);
+    for (const menu of ['commandPalette', 'view/title']) {
+      const whens = loadedWhens(menu);
+      assert.ok(whens.length > 0, `Show Metrics has no ${menu} entry`);
+      for (const when of whens) {
+        assert.equal(configTermsHold(when), true, `${menu}: "${when}" does not hold while metrics are on`);
+      }
+    }
+    assert.ok((await commands.getCommands(true)).includes(SHOW_METRICS), `${SHOW_METRICS} is not registered`);
+  });
+
+  it('opens the metrics page from Show Metrics', async () => {
+    await setMetrics(cleanup, true);
+    const panel = await openPanel(fixture.metrics);
+    assert.equal(panel.visible, true);
+    assert.deepEqual(
+      panel.snapshot()?.groups.map((group) => group.title),
+      ['Storage', 'Activity', 'Write speed'],
+    );
+  });
+
+  it('keeps one page: Show Metrics again reveals the open one', async () => {
+    await setMetrics(cleanup, true);
+    await openPanel(fixture.metrics);
+    await commands.executeCommand(SHOW_METRICS);
+    await sleep(300);
+    assert.equal(webviewTabs(), 1);
+  });
+
+  it("reports a save's versions under the versions written", async () => {
+    const { store, hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, true);
+    const before = countIn((await openPanel(metrics)).snapshot(), 'activity.written') ?? 0;
+    const file = newFile('metrics-save', 'on disk\n');
+
+    await editAndSave(hooks, file, 'saved\n');
+
+    const kept = (await versionsOf(store, file)).length;
+    assert.ok(kept > 0, 'setup: the save kept no version');
+    await waitForView(await openPanel(metrics), (view) => countIn(view, 'activity.written') === before + kept, `${before + kept} versions written`);
+  });
+
+  it('reports the write time of a save', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, true);
+    const empty = (await openPanel(metrics)).snapshot();
+    assert.equal(hasNumber(empty, 'speed.write'), false, `a write time before any write: ${JSON.stringify(empty)}`);
+    const file = newFile('metrics-write-time', 'on disk\n');
+
+    await editAndSave(hooks, file, 'saved\n');
+
+    await waitForView(await openPanel(metrics), (view) => hasNumber(view, 'speed.write'), 'a write time');
+  });
+
+  it('counts a save whose content equals the newest version under unchanged', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await cleanup.setting('skipUnchanged', true);
+    await setMetrics(cleanup, true);
+    await openPanel(metrics);
+    const file = newFile('metrics-unchanged', 'on disk\n');
+    await editAndSave(hooks, file, 'kept\n');
+
+    // Two edits, the second back to the saved text, leave the document dirty with the newest version's content.
+    const document = await workspace.openTextDocument(Uri.file(file));
+    const editor = await window.showTextDocument(document);
+    const whole = (): Range => new Range(document.positionAt(0), document.positionAt(document.getText().length));
+    assert.ok(await editor.edit((builder) => builder.replace(whole(), 'changed\n')), 'first edit failed');
+    assert.ok(await editor.edit((builder) => builder.replace(whole(), 'kept\n')), 'second edit failed');
+    assert.ok(await document.save(), 'save failed');
+    await hooks.idle();
+
+    await waitForView(await openPanel(metrics), (view) => countIn(view, 'activity.skipped.unchanged') === 1, 'one save skipped as unchanged');
+  });
+
+  it('counts a save of an excluded file under exclude', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await cleanup.setting('exclude', ['**/hooks/metrics-excluded/**']);
+    await setMetrics(cleanup, true);
+    await openPanel(metrics);
+    const file = newFile('metrics-excluded', 'on disk\n', 'metrics-excluded');
+
+    await editAndSave(hooks, file, 'saved\n');
+
+    await waitForView(await openPanel(metrics), (view) => countIn(view, 'activity.skipped.exclude') === 1, 'one save skipped by exclude');
+  });
+
+  it('counts a known history written into the storage: its files, versions and plain versions', async () => {
+    const { store, metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const panel = await openPanel(metrics);
+    const before = storageCounts(await firstCount(panel));
+
+    // Two files gone from disk, with 3 and 2 plain versions a minute apart, written straight into alpha's storage.
+    const known: readonly (readonly [string, number])[] = [
+      [hooksFile('alpha', 'metrics-count', '.txt'), 3],
+      [hooksFile('alpha', 'metrics-count', '.md'), 2],
+    ];
+    for (const [source, count] of known) {
+      cleanup.forget(store, source);
+      const { versionDir } = store.locate(source);
+      const { name, ext } = nodePath.parse(source);
+      fs.mkdirSync(versionDir, { recursive: true });
+      for (let i = 1; i <= count; i++) {
+        fs.writeFileSync(nodePath.join(versionDir, `${name}_${formatTimestamp(Date.now() - i * 60_000)}${ext}`), `version ${i}\n`);
+      }
+    }
+
+    const after = storageCounts(await recount(panel, (view) => countIn(view, 'storage.versions') === before.versions + 5, `${before.versions + 5} versions`));
+    assert.equal(after.files - before.files, 2, 'files with history');
+    assert.equal(after.plain - before.plain, 5, 'plain versions');
+    assert.equal(after.zipped, before.zipped, 'versions in zips');
+  });
+
+  it('counts the versions a save put into a zip under the versions in zips', async () => {
+    const { store, hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, true);
+    const before = storageCounts(await firstCount(await openPanel(metrics)));
+    const file = newFile('metrics-zipped', 'on disk\n');
+
+    await editAndSave(hooks, file, 'saved\n');
+
+    const versions = await versionsOf(store, file);
+    const zipped = versions.filter((version) => archivedAt(version.versionPath) !== undefined).length;
+    assert.ok(zipped > 0, 'setup: with storage.archive monthly the save should go into a zip');
+    const panel = await openPanel(metrics);
+    const after = storageCounts(await recount(panel, (view) => countIn(view, 'storage.zipped') === before.zipped + zipped, `${before.zipped + zipped} versions in zips`));
+    assert.equal(after.versions - before.versions, versions.length, 'versions');
+    assert.equal(after.plain - before.plain, versions.length - zipped, 'plain versions');
+  });
+
+  it('closes the page when metrics are turned off', async () => {
+    const { metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const panel = await openPanel(metrics);
+
+    await setMetrics(cleanup, false);
+
+    await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+    assert.equal(panel.visible, false);
+    assert.equal(webviewTabs(), 0);
+  });
+
+  it('ends the storage count when metrics are turned off', async () => {
+    const { metrics } = fixture;
+    await setMetrics(cleanup, true);
+    const panel = await openPanel(metrics);
+    panel.refresh();
+
+    await setMetrics(cleanup, false);
+
+    await within(panel.whenCounted(), 5000, 'the count after metrics went off');
+    await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+  });
+
+  it('starts the activity from zero when metrics are turned on again', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, true);
+    await openPanel(metrics);
+    await editAndSave(hooks, newFile('metrics-restart', 'on disk\n'), 'saved\n');
+    await waitForView(await openPanel(metrics), (view) => (countIn(view, 'activity.written') ?? 0) > 0, 'the save on the page');
+
+    await setMetrics(cleanup, false);
+    await waitUntil(() => metrics.panel() === undefined, 'the page to close');
+    await setMetrics(cleanup, true);
+
+    const view = (await openPanel(metrics)).snapshot();
+    assert.equal(countIn(view, 'activity.written') ?? 0, 0, JSON.stringify(view));
+    assert.match(view?.since ?? '', /^Since \d{2}:\d{2}$/);
+  });
+
+  it('makes no recorder calls while metrics are off, across a save', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, false);
+    // The switch learns of the setting from a change event: give it a moment after a test that left metrics on.
+    await sleep(500);
+    const before = metrics.recorderCalls();
+
+    await editAndSave(hooks, newFile('metrics-off', 'on disk\n'), 'saved\n');
+    await sleep(300);
+
+    assert.equal(metrics.recorderCalls(), before);
+  });
+
+  it('reports to the recorder once metrics are on', async () => {
+    const { hooks, metrics } = fixture;
+    await withoutDiskCapture();
+    await setMetrics(cleanup, true);
+    await openPanel(metrics);
+    const before = metrics.recorderCalls();
+
+    await editAndSave(hooks, newFile('metrics-on', 'on disk\n'), 'saved\n');
+
+    assert.ok(metrics.recorderCalls() > before, `recorder calls stayed at ${before}`);
+  });
+});

@@ -331,7 +331,7 @@ const configs = [
     // Two project folders, alpha (with a `.history` folder in the classic format) and beta, plus files outside both in `outside/`.
     ...common('multi'),
     label: 'multi',
-    files: 'out/test/integration/{smoke,storage,hooks,commands,tree,e2e}/**/*.test.js',
+    files: 'out/test/integration/{smoke,storage,hooks,commands,tree,e2e,metrics}/**/*.test.js',
     workspaceFolder: `${multi}/fixture.code-workspace`,
   },
   {
