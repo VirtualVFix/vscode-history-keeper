@@ -38,9 +38,11 @@ export function historyVerdict(input: HistoryRuleInput): HistoryVerdict {
   if (matchesExclude(input.path, input.exclude, input.projectRoot)) {
     return 'excluded';
   }
+  if (!input.excludeDotFiles || !hasDotName(input.path, input.projectRoot)) {
+    return 'keep';
+  }
   // An exception only lifts the dot rule, so it is looked at after `exclude` has had its say.
-  const isDotFile = input.excludeDotFiles && hasDotName(input.path, input.projectRoot);
-  return isDotFile && !matchesGlobs('includeDotFiles', input.path, input.includeDotFiles, input.projectRoot) ? 'dotFile' : 'keep';
+  return matchesGlobs('includeDotFiles', input.path, input.includeDotFiles, input.projectRoot) ? 'keep' : 'dotFile';
 }
 
 /** The matchers of one glob list, split by what each pattern is matched against. */
