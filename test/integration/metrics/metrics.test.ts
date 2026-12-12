@@ -53,7 +53,8 @@ describe('metrics page', () => {
 
   /** Changes on disk stay out of these tests: only saves made here reach the recorder. */
   async function withoutDiskCapture(): Promise<void> {
-    await cleanup.setting('captureExternalChanges', 'off');
+    // User settings, as every setting in this file: a workspace write saves the workspace file, a save the page would count.
+    await cleanup.setting('captureExternalChanges', 'off', ConfigurationTarget.Global);
   }
 
   /** A fresh file under alpha's `hooks/` with `text` on disk, deleted with its history on clean-up. */
@@ -135,7 +136,7 @@ describe('metrics page', () => {
   it('counts a save whose content equals the newest version under unchanged', async () => {
     const { hooks, metrics } = fixture;
     await withoutDiskCapture();
-    await cleanup.setting('skipUnchanged', true);
+    await cleanup.setting('skipUnchanged', true, ConfigurationTarget.Global);
     await setMetrics(cleanup, true);
     await openPanel(metrics);
     const file = newFile('metrics-unchanged', 'on disk\n');
@@ -156,7 +157,7 @@ describe('metrics page', () => {
   it('counts a save of an excluded file under exclude', async () => {
     const { hooks, metrics } = fixture;
     await withoutDiskCapture();
-    await cleanup.setting('exclude', ['**/hooks/metrics-excluded/**']);
+    await cleanup.setting('exclude', ['**/hooks/metrics-excluded/**'], ConfigurationTarget.Global);
     await setMetrics(cleanup, true);
     await openPanel(metrics);
     const file = newFile('metrics-excluded', 'on disk\n', 'metrics-excluded');
