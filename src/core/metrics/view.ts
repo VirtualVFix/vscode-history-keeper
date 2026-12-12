@@ -28,8 +28,11 @@ export interface MetricsView {
   readonly groups: readonly MetricsViewGroup[];
 }
 
-/** Where the storage count is: running (with its totals so far, once it has any) or done. */
-export type CensusState = { readonly state: 'counting'; readonly running?: CensusResult } | { readonly state: 'done'; readonly result: CensusResult };
+/** Where the storage count is: running (with its totals so far, once it has any), done, or failed with no numbers to show. */
+export type CensusState =
+  | { readonly state: 'counting'; readonly running?: CensusResult }
+  | { readonly state: 'done'; readonly result: CensusResult }
+  | { readonly state: 'failed' };
 
 /** What the view is built from. */
 export interface ViewInput {
@@ -51,9 +54,10 @@ const SKIP_LABELS: readonly (readonly [SkipKey, string])[] = [
   ['exclude', 'Saves skipped, excluded'],
   ['enabled', 'Saves skipped, history off'],
   ['storage', 'Saves skipped, inside a history folder'],
+  // The hooks stop a save inside a history folder ('storage'); the store skips one that got through ('insideStorage'). One wording, two ids.
   ['tooLarge', 'Saves skipped, file too large'],
   ['missing', 'Saves skipped, file missing'],
-  ['insideStorage', 'Saves skipped, inside a storage root'],
+  ['insideStorage', 'Saves skipped, inside a history folder'],
   ['moved', 'Saves skipped, storage moved'],
   ['eligibilityChanged', 'Saves skipped, settings changed'],
   ['deferred', 'Saves held for the merge window'],
@@ -74,6 +78,9 @@ export function buildView(input: ViewInput): MetricsView {
 }
 
 function storageRows(census: CensusState): MetricsViewRow[] {
+  if (census.state === 'failed') {
+    return [{ id: 'storage.failed', label: "Couldn't count the storage. The output channel says why.", value: '' }];
+  }
   const rows: MetricsViewRow[] = [];
   if (census.state === 'counting') {
     rows.push({ id: 'storage.counting', label: 'Counting...', value: '' });
@@ -93,6 +100,10 @@ function storageRows(census: CensusState): MetricsViewRow[] {
     { id: 'storage.newest', label: 'Newest version', value: formatDate(total.newest) },
     { id: 'storage.zipsNeedingRepair', label: 'Zips that need repair', value: formatCount(result.zipsNeedingRepair) },
   );
+  // Only when the count had to leave folders out: the other numbers are then short by what those folders held.
+  if (result.foldersUnreadable > 0) {
+    rows.push({ id: 'storage.foldersUnreadable', label: "Folders that couldn't be read", value: formatCount(result.foldersUnreadable) });
+  }
   result.owners.forEach((owner, index) => {
     rows.push({ id: `storage.owner.${index}`, label: owner.name, value: ownerValue(owner) });
   });
@@ -123,7 +134,7 @@ function activityRows(activity: ActivitySnapshot): MetricsViewRow[] {
   }
   rows.push(
     { id: 'activity.purged', label: 'Versions purged', value: formatCount(activity.purgedVersions) },
-    { id: 'activity.bytes', label: 'Bytes written', value: formatBytes(activity.bytes) },
+    { id: 'activity.bytes', label: 'Content written', value: formatBytes(activity.bytes) },
     { id: 'activity.failed', label: 'Failed writes', value: formatCount(activity.failed) },
     { id: 'activity.errors', label: 'Errors logged', value: formatCount(activity.errors) },
   );
@@ -137,8 +148,8 @@ function speedRows(activity: ActivitySnapshot): MetricsViewRow[] {
     { id: 'speed.lock', label: 'Waiting for a zip lock', value: formatSpread(activity.lockWait) },
     { id: 'speed.rewrite', label: 'Rewriting a zip', value: formatSpread(activity.rewrite) },
     { id: 'speed.purge', label: 'Purge', value: formatSpread(activity.purge) },
-    { id: 'speed.sweep', label: 'Sweep', value: formatSpread(activity.sweep) },
-    { id: 'speed.note', label: 'Percentiles are taken from the', value: `last ${formatCount(SAMPLE_LIMIT)} samples` },
+    { id: 'speed.sweep', label: 'Sweeps that checked a folder', value: formatSpread(activity.sweep) },
+    { id: 'speed.note', label: 'Percentiles from', value: `the last ${formatCount(SAMPLE_LIMIT)} samples` },
   ];
 }
 

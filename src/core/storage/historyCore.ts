@@ -1124,12 +1124,12 @@ export class HistoryCore {
    * up a save: a stat of each noted file (a delete event leaves nothing to look at), one listing of the folder, and only the
    * agent pairs that are quiet queue a batch. A pair that is not quiet yet is timed again.
    */
-  private async sweepFolder(dir: string, versionPaths: readonly string[]): Promise<void> {
+  private async sweepFolder(dir: string, versionPaths: readonly string[]): Promise<boolean> {
     const intake = this.intake;
     const [first] = versionPaths;
     const root = first === undefined ? undefined : this.plainVersionAt(first)?.storageRoot;
     if (intake === undefined || root === undefined || !this.mayIntake(root)) {
-      return;
+      return false;
     }
     this.beginOperation();
     const present: string[] = [];
@@ -1141,7 +1141,7 @@ export class HistoryCore {
       }
     }
     if (present.length === 0 || !this.mayIntake(root)) {
-      return;
+      return false;
     }
     const { take, waiting } = await intake.checkFolder(root, dir, present);
     for (const { versionPath, waitMs } of waiting) {
@@ -1153,6 +1153,7 @@ export class HistoryCore {
     if (done.complete && take.length > 0) {
       await this.pruneFolders(root, [dir]);
     }
+    return true;
   }
 
   /** See `HistoryStore.holdsArchives`. */
@@ -2075,7 +2076,8 @@ export class HistoryCore {
 
   /**
    * The answer to a held save that found a version of its second that is not plain: nothing is written, and the debug log
-   * names that version. The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
+   * names that version. The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this;
+   * `measuredSave` reports it to the metrics recorder as `unchanged` too.
    */
   private skippedHeld(sourcePath: string, versionPath: string): SaveOutcome {
     this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${versionPath} is not a plain version and the held one would have replaced it.`);
@@ -2585,11 +2587,14 @@ export class HistoryCore {
    * failure that is thrown again. A request's own skips are reported by the store that answers it, so nothing counts
    * twice. Measuring changes nothing about what is saved or returned.
    */
-  private async measuredSave(sourcePath: string, request: SaveRequest, isHeld = false): Promise<SaveOutcome> {
+  private measuredSave(sourcePath: string, request: SaveRequest, isHeld = false): Promise<SaveOutcome> {
     const recorder = this.deps.metrics?.();
-    if (recorder === undefined) {
-      return this.save(sourcePath, request, isHeld);
-    }
+    // Off: the save's own promise, with no extra turn of the event loop.
+    return recorder === undefined ? this.save(sourcePath, request, isHeld) : this.recordSave(recorder, sourcePath, request, isHeld);
+  }
+
+  /** `save` with its duration and outcome reported to `recorder`. */
+  private async recordSave(recorder: Recorder, sourcePath: string, request: SaveRequest, isHeld: boolean): Promise<SaveOutcome> {
     const started = recorder.now();
     let outcome: SaveOutcome;
     try {
@@ -2601,8 +2606,9 @@ export class HistoryCore {
     const ms = recorder.now() - started;
     if (outcome.saved) {
       const { version } = outcome;
-      // An archived version carries its size; a plain file is measured on disk.
-      const bytes = version.size ?? (await this.sizeOnDisk(version.versionPath));
+      // The content the request carried, so no stat runs inside the write queue; a request without content (the file as it
+      // is on disk) is measured by the file that was kept, and an archived version carries its size.
+      const bytes = request.content?.byteLength ?? version.size ?? (await this.sizeOnDisk(version.versionPath));
       recorder.versionWritten({ kind: version.kind, held: isHeld, archived: version.size !== undefined, ms, bytes, purged: outcome.purged });
     } else if (isHeld) {
       recorder.saveSkipped(outcome.reason, true);
@@ -2619,18 +2625,22 @@ export class HistoryCore {
     }
   }
 
-  /** Runs a check of the sweep and reports its duration to the metrics recorder, when there is one. */
-  private async timedSweep(work: () => Promise<void>): Promise<void> {
+  /**
+   * Runs a sweep check and, when there is a recorder, reports its duration if the check got as far as looking at its
+   * folder (`work` answers true): a check that found nothing to do is not a sweep. Off, it is `work`'s own promise.
+   */
+  private timedSweep(work: () => Promise<boolean>): Promise<boolean> {
     const recorder = this.deps.metrics?.();
-    if (recorder === undefined) {
-      return work();
-    }
+    return recorder === undefined ? work() : this.recordSweep(recorder, work);
+  }
+
+  private async recordSweep(recorder: Recorder, work: () => Promise<boolean>): Promise<boolean> {
     const started = recorder.now();
-    try {
-      await work();
-    } finally {
+    const looked = await work();
+    if (looked) {
       recorder.sweepRan(recorder.now() - started);
     }
+    return looked;
   }
 
   /**
@@ -2650,6 +2660,9 @@ export class HistoryCore {
     };
   }
 }
+
+/** The recorder a `RecorderSource` gives while metrics are on. */
+type Recorder = NonNullable<ReturnType<RecorderSource>>;
 
 /** The archives of a store that has none. */
 const NO_ARCHIVES: AsyncIterable<never> = {

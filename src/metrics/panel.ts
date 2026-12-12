@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { ViewColumn, window, type Disposable, type WebviewPanel } from 'vscode';
 import type { CensusPort, Log } from '../contracts';
 import type { MetricsAggregate } from '../core/metrics/aggregate';
-import { countHistory, type CensusResult } from '../core/metrics/census';
+import { countHistory } from '../core/metrics/census';
 import { buildView, type CensusState, type MetricsView } from '../core/metrics/view';
 import { renderPage } from './page';
 
@@ -33,13 +33,6 @@ export interface MetricsPanelDeps {
   readonly aggregate: () => MetricsAggregate | undefined;
   readonly log: Log;
 }
-
-/** The result shown when a count failed: nothing was counted, and the log says why. */
-const NOTHING_COUNTED: CensusResult = {
-  owners: [],
-  total: { files: 0, versions: 0, plainVersions: 0, zippedVersions: 0, bytes: 0 },
-  zipsNeedingRepair: 0,
-};
 
 /** The kind of a message from the page, or undefined for anything else. */
 function messageType(message: unknown): 'ready' | 'refresh' | undefined {
@@ -149,7 +142,7 @@ export class MetricsPanel implements Disposable {
       .catch((error: unknown) => {
         if (!token.cancelled) {
           this.deps.log.warn(`Couldn't count the history storage: ${error instanceof Error ? error.message : String(error)}`);
-          this.censusState = { state: 'done', result: NOTHING_COUNTED };
+          this.censusState = { state: 'failed' };
         }
       });
   }

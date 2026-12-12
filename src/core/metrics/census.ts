@@ -10,6 +10,9 @@ import { parseVersionFileName, type ParsedVersionName } from '../storage/names';
 /** Stats started together: the most in flight at once. */
 const STAT_BATCH = 32;
 
+/** What a file counts as when its stat fails: a file its folder listed, so a version if it is named like one, of no known size. */
+const SIZE_UNKNOWN: EntryStat = { type: 'file', size: 0, mtime: 0 };
+
 /** What the count found in one owner's roots, or in all of them. Times are epoch milliseconds. */
 export interface CensusCounts {
   /** Files with history: each folder, name and extension once, however many versions and places it has. */
@@ -29,6 +32,8 @@ export interface CensusResult {
   readonly total: CensusCounts;
   /** Zips whose directory can't be read. Their entries are not counted. */
   readonly zipsNeedingRepair: number;
+  /** Folders that couldn't be listed and were left out. Their files are missing from the other numbers. */
+  readonly foldersUnreadable: number;
 }
 
 /** How a count is run and watched. */
@@ -57,6 +62,7 @@ interface OwnerState {
 class Census {
   private readonly states: OwnerState[] = [];
   private zipsNeedingRepair = 0;
+  private foldersUnreadable = 0;
   private lastProgress = Number.NEGATIVE_INFINITY;
 
   constructor(
@@ -93,7 +99,14 @@ class Census {
       if (this.cancelled()) {
         return false;
       }
-      const listing = await this.port.readDirectory(folder === '' ? root : path.join(root, ...folder.split('/')));
+      let listing: Awaited<ReturnType<CensusPort['readDirectory']>>;
+      try {
+        listing = await this.port.readDirectory(folder === '' ? root : path.join(root, ...folder.split('/')));
+      } catch {
+        // A folder that can't be listed (no permission, a failing disk) is counted and left out, and the walk goes on.
+        this.foldersUnreadable++;
+        listing = [];
+      }
       await yieldTurn();
       if (this.cancelled()) {
         return false;
@@ -108,7 +121,9 @@ class Census {
       }
       for (let at = 0; at < files.length; at += STAT_BATCH) {
         const batch = files.slice(at, at + STAT_BATCH);
-        const stats = await Promise.all(batch.map((name) => this.port.stat(path.join(root, ...joinEntry(folder, name).split('/')))));
+        const stats = await Promise.all(
+          batch.map((name) => this.port.stat(path.join(root, ...joinEntry(folder, name).split('/'))).catch((): EntryStat => SIZE_UNKNOWN)),
+        );
         if (this.cancelled()) {
           return false;
         }
@@ -199,7 +214,7 @@ class Census {
       oldest: oldest.length === 0 ? undefined : Math.min(...oldest),
       newest: newest.length === 0 ? undefined : Math.max(...newest),
     };
-    return { owners, total, zipsNeedingRepair: this.zipsNeedingRepair };
+    return { owners, total, zipsNeedingRepair: this.zipsNeedingRepair, foldersUnreadable: this.foldersUnreadable };
   }
 }
 

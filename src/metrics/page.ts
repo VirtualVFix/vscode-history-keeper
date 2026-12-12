@@ -68,12 +68,12 @@ export function renderPage(nonce: string): string {
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy(nonce)}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>History metrics</title>
+<title>History Metrics</title>
 <style nonce="${nonce}">${STYLE}</style>
 </head>
 <body>
 <header>
-<h1>History metrics</h1>
+<h1>History Metrics</h1>
 <span id="since"></span>
 <button id="refresh" type="button">Refresh</button>
 </header>

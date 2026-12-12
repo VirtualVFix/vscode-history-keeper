@@ -4,8 +4,10 @@ import { COMMANDS } from '../constants';
 import type { CensusPort, Log, SectionActivation } from '../contracts';
 import type { MetricsSwitch } from '../core/metrics/switch';
 import { affectsSettings, readSettings } from '../shared/settings';
+import { CensusProbe, type CensusHold } from './censusProbe';
 import { MetricsPanel, type MetricsPanelTestHooks } from './panel';
 
+export type { CensusHold } from './censusProbe';
 export type { MetricsPanelTestHooks } from './panel';
 
 /** What the integration tests read of the metrics section. */
@@ -14,6 +16,10 @@ export interface MetricsTestHooks {
   recorderCalls(): number;
   /** The open page, or undefined when none is open. */
   panel(): MetricsPanelTestHooks | undefined;
+  /** Every call made on the census port since activation, counted when it is made. */
+  censusCalls(): number;
+  /** Holds the census port's listings and stats until released, so a test can stop a count part way. */
+  holdCensus(): CensusHold;
 }
 
 /** What the metrics section is built from. */
@@ -26,8 +32,11 @@ export interface MetricsDeps {
 
 /** Starts the section. The switch already follows the setting as it was at start-up. */
 export function activateMetrics(context: ExtensionContext, deps: MetricsDeps): SectionActivation {
-  const { metrics, census, log } = deps;
+  const { metrics, log } = deps;
   const inTest = context.extensionMode === ExtensionMode.Test;
+  // Only test mode wraps the port, to count its calls and to hold its reads.
+  const probe = new CensusProbe();
+  const census = inTest ? probe.wrap(deps.census) : deps.census;
   let panel: MetricsPanel | undefined;
 
   /** Reads the setting into the switch. Turning metrics off closes the page, which cancels its count. */
@@ -70,6 +79,8 @@ export function activateMetrics(context: ExtensionContext, deps: MetricsDeps): S
   const testHooks: MetricsTestHooks = {
     recorderCalls: () => metrics.calls(),
     panel: () => panel?.hooks,
+    censusCalls: () => probe.callCount(),
+    holdCensus: () => probe.hold(),
   };
   return inTest ? { testHooks } : {};
 }

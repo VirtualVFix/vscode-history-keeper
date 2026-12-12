@@ -153,13 +153,20 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.listVersions(sourcePath);
   }
 
-  async saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
-    const outcome = await this.core.saveVersion(sourcePath, request);
-    // The writes the core makes report themselves; this reports what the request itself was answered.
-    if (!outcome.saved) {
-      this.metrics()?.saveSkipped(outcome.reason, false);
+  saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
+    const answer = this.core.saveVersion(sourcePath, request);
+    const recorder = this.metrics();
+    // Off: the core's own promise, with no extra turn of the event loop.
+    if (recorder === undefined) {
+      return answer;
     }
-    return outcome;
+    // The writes the core makes report themselves; this reports what the request itself was answered.
+    return answer.then((outcome) => {
+      if (!outcome.saved) {
+        recorder.saveSkipped(outcome.reason, false);
+      }
+      return outcome;
+    });
   }
 
   flushHeld(): Promise<void> {
@@ -186,15 +193,16 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.listFiles(project);
   }
 
-  async purge(): Promise<number> {
+  purge(): Promise<number> {
     const recorder = this.metrics();
     if (recorder === undefined) {
       return this.core.purge();
     }
     const started = recorder.now();
-    const deleted = await this.core.purge();
-    recorder.purgeRan(recorder.now() - started, deleted);
-    return deleted;
+    return this.core.purge().then((deleted) => {
+      recorder.purgeRan(recorder.now() - started, deleted);
+      return deleted;
+    });
   }
 
   moveHistory(oldPath: string, newPath: string): Promise<void> {
@@ -230,14 +238,15 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.core.relocate(oldRoot, project);
   }
 
-  async sweep(): Promise<void> {
+  sweep(): Promise<void> {
     const recorder = this.metrics();
     if (recorder === undefined) {
       return this.core.sweep();
     }
     const started = recorder.now();
-    await this.core.sweep();
-    recorder.sweepRan(recorder.now() - started);
+    return this.core.sweep().then(() => {
+      recorder.sweepRan(recorder.now() - started);
+    });
   }
 
   /** The read-only port the storage count walks. */

@@ -1,4 +1,4 @@
-// Wires the three sections together: the store first, then the tree, then the hooks and commands, which read the tree's selection.
+// Wires the four sections together: the store first, then the tree, then the hooks and commands, which read the tree's selection, then the metrics page.
 import { ExtensionMode, window, type ExtensionContext } from 'vscode';
 import { OUTPUT_CHANNEL } from './constants';
 import type { HistoryKeeperApi, Log } from './contracts';
