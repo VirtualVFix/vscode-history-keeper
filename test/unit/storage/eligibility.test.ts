@@ -16,16 +16,31 @@ interface VerdictCase {
   readonly path: string;
   readonly enabled: EnabledMode;
   readonly exclude: readonly string[];
+  readonly excludeDotFiles: boolean;
+  readonly includeDotFiles: readonly string[];
   readonly project: ProjectInfo | undefined;
   readonly isHistoryPath: boolean;
 }
 
+/** The dot rule off and no exceptions: the settings of the cases written before the dot rule. */
+const NO_DOT_RULE = { excludeDotFiles: false, includeDotFiles: [] } as const;
+
 const CASES: readonly VerdictCase[] = [
-  { verdict: 'keep', path: '/w/alpha/src/main.ts', enabled: 'always', exclude: [], project: PROJECT, isHistoryPath: false },
-  { verdict: 'disabled', path: '/w/alpha/src/main.ts', enabled: 'never', exclude: [], project: PROJECT, isHistoryPath: false },
-  { verdict: 'outsideWorkspace', path: '/elsewhere/notes.txt', enabled: 'workspace', exclude: [], project: undefined, isHistoryPath: false },
-  { verdict: 'excluded', path: '/w/alpha/docs/notes.md', enabled: 'always', exclude: ['**/*.md'], project: PROJECT, isHistoryPath: false },
-  { verdict: 'historyPath', path: '/w/alpha/.history/src/main_20261201090000.ts', enabled: 'always', exclude: [], project: PROJECT, isHistoryPath: true },
+  { verdict: 'keep', path: '/w/alpha/src/main.ts', enabled: 'always', exclude: [], ...NO_DOT_RULE, project: PROJECT, isHistoryPath: false },
+  { verdict: 'disabled', path: '/w/alpha/src/main.ts', enabled: 'never', exclude: [], ...NO_DOT_RULE, project: PROJECT, isHistoryPath: false },
+  { verdict: 'outsideWorkspace', path: '/elsewhere/notes.txt', enabled: 'workspace', exclude: [], ...NO_DOT_RULE, project: undefined, isHistoryPath: false },
+  { verdict: 'excluded', path: '/w/alpha/docs/notes.md', enabled: 'always', exclude: ['**/*.md'], ...NO_DOT_RULE, project: PROJECT, isHistoryPath: false },
+  {
+    verdict: 'dotFile',
+    path: '/w/alpha/.env',
+    enabled: 'always',
+    exclude: [],
+    excludeDotFiles: true,
+    includeDotFiles: DEFAULT_SETTINGS.includeDotFiles,
+    project: PROJECT,
+    isHistoryPath: false,
+  },
+  { verdict: 'historyPath', path: '/w/alpha/.history/src/main_20261201090000.ts', enabled: 'always', exclude: [], ...NO_DOT_RULE, project: PROJECT, isHistoryPath: true },
 ];
 
 /** A store that knows only what `historyBlock` asks it: the project of a path, and whether it is a history path. */
@@ -37,6 +52,17 @@ function storeFor(input: VerdictCase): HistoryStore {
   return parts as HistoryStore;
 }
 
+/** The settings of a case, over the defaults. */
+function settingsOf(input: VerdictCase): Settings {
+  return {
+    ...DEFAULT_SETTINGS,
+    enabled: input.enabled,
+    exclude: input.exclude,
+    excludeDotFiles: input.excludeDotFiles,
+    includeDotFiles: input.includeDotFiles,
+  };
+}
+
 describe('The eligibility the store checks and the block Restore asks by (HK-11)', () => {
   for (const input of CASES) {
     it(`HK-11 the store's eligibility and Restore's history block agree for ${input.verdict}`, () => {
@@ -44,15 +70,38 @@ describe('The eligibility the store checks and the block Restore asks by (HK-11)
         path: input.path,
         enabled: input.enabled,
         exclude: input.exclude,
-        excludeDotFiles: false,
-        includeDotFiles: [],
+        excludeDotFiles: input.excludeDotFiles,
+        includeDotFiles: input.includeDotFiles,
         projectRoot: input.project?.root,
         isHistoryPath: input.isHistoryPath,
       });
       assert.equal(verdict, input.verdict, 'setup: the inputs give another verdict');
-      const settings: Settings = { ...DEFAULT_SETTINGS, enabled: input.enabled, exclude: input.exclude };
 
-      assert.equal(historyBlock(storeFor(input), input.path, settings) ?? 'allowed', eligibilityOfVerdict(verdict));
+      assert.equal(historyBlock(storeFor(input), input.path, settingsOf(input)) ?? 'allowed', eligibilityOfVerdict(verdict));
     });
   }
+
+  it('names the setting excludeDotFiles as the eligibility of a dot file, for the store', () => {
+    assert.equal(eligibilityOfVerdict('dotFile'), 'excludeDotFiles');
+  });
+
+  it("names the setting excludeDotFiles as Restore's history block of a dot file", () => {
+    const dotCase = CASES.find((candidate) => candidate.verdict === 'dotFile');
+    assert.ok(dotCase, 'setup: no dotFile case');
+    assert.equal(historyBlock(storeFor(dotCase), dotCase.path, settingsOf(dotCase)), 'excludeDotFiles');
+  });
+
+  it("gives no history block for a dot file that an exception lists, so Restore doesn't ask", () => {
+    const excepted: VerdictCase = {
+      verdict: 'keep',
+      path: '/w/alpha/.env',
+      enabled: 'always',
+      exclude: [],
+      excludeDotFiles: true,
+      includeDotFiles: ['**/.env'],
+      project: PROJECT,
+      isHistoryPath: false,
+    };
+    assert.equal(historyBlock(storeFor(excepted), excepted.path, settingsOf(excepted)), undefined);
+  });
 });

@@ -58,7 +58,7 @@ describe('manage commands', () => {
     // Node writes in these tests must not turn into `disk` versions.
     await cleanup.setting('captureExternalChanges', 'off');
     messages = recordMessages(cleanup, hooks);
-    // A workspace setting rewrites the fixture's .code-workspace file, and the save hook keeps a version of it.
+    // A workspace setting rewrites the fixture's .code-workspace file, and the save hook looks at it: let that finish.
     await hooks.idle();
   });
 
@@ -86,9 +86,10 @@ describe('manage commands', () => {
   }
 
   /**
-   * The changes that name a file in the fixture's projects or in `outside/`. Saving a workspace setting keeps a version
-   * of the .code-workspace file, whose change (and the store's watcher echo of it) may arrive at any time, so it is left
-   * out. `{}` is left out too: the store fires it for folders it creates under `_external` for that version.
+   * The changes that name a file in the fixture's projects or in the window's folder for outside files (`outsidePath`).
+   * Saving a workspace setting rewrites the .code-workspace file, and a change about it (or the store's watcher echo of
+   * one) may arrive at any time, so it is left out. `{}` is left out too: the store fires it for folders it creates under
+   * `_external`.
    */
   function fixtureChanges(changes: readonly HistoryChange[]): HistoryChange[] {
     const roots = [folderRoot('alpha'), folderRoot('beta'), outsidePath()];
@@ -410,7 +411,8 @@ describe('manage commands', () => {
      * Folder mode in a fresh temp folder with `limits`, seeded with Node:
      * - alpha `src/purge-age.ts`: 20 days old (checkpoint), 5 days old, a minute old (checkpoint).
      * - beta `lib/purge-count.md`: five versions 1 to 5 minutes old, the 5 and 3 minute ones with sidecars.
-     * - `outside/commands/purge-outside.txt` under `_external`: 30 days old and 2 days old, both with sidecars.
+     * - `commands/purge-outside.txt` of the outside folder (`outsidePath`) under `_external`: 30 days old and 2 days old,
+     *   both with sidecars.
      * - Files that are no versions: `project.json` of both roots, `notes.txt` and `drafts/idea.md` in alpha's root,
      *   `lib/keep.txt` next to beta's versions, `readme.txt` in `_external`.
      */

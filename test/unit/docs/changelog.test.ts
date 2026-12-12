@@ -190,6 +190,56 @@ describe('CHANGELOG (CHANGELOG.md)', () => {
   });
 });
 
+/**
+ * The list items of `## Unreleased` of `kind` (`Added`, `Changed`): items under a `### <kind>` heading, and items that
+ * open with the word. Empty when there is no `## Unreleased`.
+ */
+function unreleasedItems(text: string, kind: string): string[] {
+  const unreleased = sectionsAfterLinks(text).find((section) => section.name === 'Unreleased');
+  if (unreleased === undefined) {
+    return [];
+  }
+  const items: string[] = [];
+  let heading: string | undefined;
+  for (const block of unreleased.body.split(/\n(?=#{3,} |[-*] )/)) {
+    const match = /^#{3,} (.+)$/m.exec(block.split('\n')[0] ?? '');
+    if (match) {
+      heading = match[1]?.trim();
+      continue;
+    }
+    for (const item of listItems(block)) {
+      if (heading === kind || new RegExp(`^[-*] ${kind}\\b`).test(item)) {
+        items.push(item);
+      }
+    }
+  }
+  return items;
+}
+
+describe('CHANGELOG: dot files and the default excludes', () => {
+  it('has a Changed item in ## Unreleased about the new default of historyKeeper.exclude', () => {
+    const items = unreleasedItems(changelog(), 'Changed').filter((item) => item.includes('`historyKeeper.exclude`') && /\bdefault/i.test(item));
+    assert.ok(items.length > 0, 'no Changed item of ## Unreleased names `historyKeeper.exclude` and its default');
+  });
+
+  it('has an Added item in ## Unreleased that names historyKeeper.excludeDotFiles', () => {
+    const items = unreleasedItems(changelog(), 'Added').filter((item) => item.includes('`historyKeeper.excludeDotFiles`'));
+    assert.ok(items.length > 0, 'no Added item of ## Unreleased names `historyKeeper.excludeDotFiles`');
+  });
+
+  it('names historyKeeper.includeDotFiles in ## Unreleased', () => {
+    const unreleased = sectionsAfterLinks(changelog()).find((section) => section.name === 'Unreleased');
+    assert.ok(unreleased, 'no ## Unreleased');
+    assert.ok(unreleased.body.includes('`historyKeeper.includeDotFiles`'), '## Unreleased does not name `historyKeeper.includeDotFiles`');
+  });
+
+  it('finds Changed and Added items both under ### headings and by their opening word', () => {
+    const text = sample('## Unreleased', '- Changed by word.', '', '### Changed', '- New default.', '', '### Added', '- A setting.', '', '## 0.1.0', '- First release.');
+    assert.deepEqual(unreleasedItems(text, 'Changed'), ['- Changed by word.', '- New default.']);
+    assert.deepEqual(unreleasedItems(text, 'Added'), ['- A setting.']);
+  });
+});
+
 describe('the CHANGELOG rule', () => {
   it('accepts ## Unreleased followed by version sections', () => {
     const text = sample('## Unreleased', '### Changed', '- New default.', '', '## 0.1.0', '- First release.');

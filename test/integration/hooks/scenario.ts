@@ -20,7 +20,7 @@ export function hooksFile(folder: string, prefix: string, ext: string, ...subfol
   return projectPath(folder, 'hooks', ...subfolders, uniqueName(prefix, ext));
 }
 
-/** A fresh path under `outside/hooks/`, in no workspace folder. */
+/** A fresh path under `hooks/` of the window's folder for outside files (`outsidePath`), in no workspace folder. */
 export function outsideHooksFile(prefix: string, ext: string): string {
   return outsidePath('hooks', uniqueName(prefix, ext));
 }

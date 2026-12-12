@@ -1,16 +1,12 @@
 // Watched outside files in a window without folders, where every file is outside: a file open in a tab, or saved and
 // then closed, gets a `disk` version when another program changes it. `mergeWindow` is 0, so no version is held back.
 import * as assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { Uri, window, workspace } from 'vscode';
 import { EXPECTED_WRITE_MS } from '../../../src/core/rules/expectedWrites';
-import { Cleanup, closeAllEditors, editAndSave, hooksFixture, sleep, versionsOf, type HooksFixture } from '../hooks/helpers';
+import { Cleanup, closeAllEditors, editAndSave, hooksFixture, outsidePath, sleep, versionsOf, type HooksFixture } from '../hooks/helpers';
 import { freshFolder, replaceAtomically, untilWatched, waitForDiskVersion, writeUntilSeen } from '../hooks/outsideWatch';
 import { setUserSetting } from '../e2e/steps';
-
-/** The `empty` fixture copy that `.vscode-test.mjs` makes for this window, next to the compiled tests' repository root. */
-const EMPTY_FIXTURE = resolve(__dirname, '..', '..', '..', '..', '.vscode-test', 'fixtures', 'empty');
 
 describe('outside files without folders: changes on disk', function () {
   this.timeout(40000);
@@ -24,8 +20,8 @@ describe('outside files without folders: changes on disk', function () {
 
   beforeEach(async () => {
     assert.equal(workspace.workspaceFolders, undefined, 'the empty window should have no folder');
-    const outside = join(EMPTY_FIXTURE, 'outside');
-    assert.ok(existsSync(outside), `setup: no fixture copy at ${outside}`);
+    // Not the `empty` fixture copy: it sits under `.vscode-test/`, which keeps an outside file out of the history.
+    const outside = outsidePath('empty-watch');
     await closeAllEditors();
     await setUserSetting(cleanup, 'mergeWindow', 0);
     await setUserSetting(cleanup, 'enabled', 'always');
