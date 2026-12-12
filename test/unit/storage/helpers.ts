@@ -1,7 +1,7 @@
 // Shared builders for the storage unit tests: projects, local times, versions, and a `HistoryCore` over the fake disk.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
-import type { HistoryChange } from '../../../src/contracts';
+import type { HistoryChange, RecorderSource } from '../../../src/contracts';
 import { Archives, type ArchiveDirectory } from '../../../src/core/archive/archives';
 import { lockPathOf } from '../../../src/core/archive/names';
 import type { ArchiveTunables } from '../../../src/core/archive/ports';
@@ -248,6 +248,8 @@ export interface HarnessOptions {
    * `archive` deps and works as before archives.
    */
   readonly archive?: true | ArchiveOptions;
+  /** Where the core reports its work for the metrics page. Omitted: the core gets no source and measures nothing. */
+  readonly metrics?: RecorderSource;
 }
 
 /**
@@ -285,6 +287,7 @@ export function harness(options: HarnessOptions = {}): Harness {
     notify: (change) => changes.push(change),
     ...(options.moveJournal === undefined ? {} : { moveJournal: options.moveJournal }),
     ...(archive === undefined || archiveOptions === undefined ? {} : { archive: archive.deps(archiveOptions) }),
+    ...(options.metrics === undefined ? {} : { metrics: options.metrics }),
   });
   return Object.assign(state, { core, fs, log, changes, timers }, archive === undefined ? {} : { archive });
 }

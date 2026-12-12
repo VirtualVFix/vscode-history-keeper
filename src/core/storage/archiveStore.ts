@@ -2,7 +2,7 @@
 // leaves them. It wraps the layer's port in the boundary guard, finds the rules of each volume once, and keeps the
 // baselines that tell a watcher event what changed in an archive since the store last looked.
 import type { PlatformPath } from 'node:path';
-import type { ContentIdentity, Log } from '../../contracts';
+import type { CensusArchive, ContentIdentity, Log, RecorderSource } from '../../contracts';
 import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '../../model';
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
@@ -33,6 +33,8 @@ export interface StoreArchiveDeps {
   readonly tunables?: Partial<ArchiveTunables>;
   /** Called with the archive each time another live process's lock makes a write wait. Set only in test mode. */
   readonly onLockBusy?: (archivePath: string) => void;
+  /** Where lock waits and archive rewrites are reported for the metrics page. */
+  readonly metrics?: RecorderSource;
   /**
    * Whether the store may write archives in `storageRoot`: append to them, repair a damaged one, rewrite one. False for
    * an open project's `.history` while the workspace isn't trusted: new versions there stay plain files, and archives are
@@ -276,6 +278,7 @@ export class ArchiveStore {
       log: deps.log,
       ...(config.tunables === undefined ? {} : { tunables: config.tunables }),
       ...(config.onLockBusy === undefined ? {} : { onLockBusy: config.onLockBusy }),
+      ...(config.metrics === undefined ? {} : { metrics: config.metrics }),
     });
     this.volumes = new VolumeCache({ fs: deps.rawFs, path: deps.path, ...(config.volumeOf === undefined ? {} : { volumeOf: config.volumeOf }) });
   }
@@ -336,6 +339,27 @@ export class ArchiveStore {
   /** The archive files directly in `storageRoot`, oldest month first, then by part. */
   async archivesIn(storageRoot: string): Promise<readonly ArchiveRef[]> {
     return (await this.layoutOf(storageRoot)).archives;
+  }
+
+  /**
+   * The archives directly in `storageRoot` for the storage count, one at a time as entry names. Read-only: each
+   * directory is read lock-free, never rebuilt or recovered, and nothing is logged. An archive whose directory can't be
+   * read is yielded as needing repair. One that went missing since the listing is left out.
+   */
+  async *archiveIndexes(storageRoot: string): AsyncGenerator<CensusArchive> {
+    for (const { archivePath } of await this.archivesIn(storageRoot)) {
+      try {
+        const directory = await this.archives.read(archivePath);
+        if (directory !== undefined) {
+          yield { archivePath, entryNames: directory.entries.map((entry) => entry.name) };
+        }
+      } catch (error) {
+        if (!(error instanceof ArchiveError)) {
+          throw error;
+        }
+        yield { archivePath, needsRepair: true };
+      }
+    }
   }
 
   /**

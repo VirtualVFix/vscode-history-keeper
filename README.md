@@ -33,6 +33,7 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
 - [Comparing and restoring](#comparing-and-restoring)
 - [Changes made outside VS Code](#changes-made-outside-vs-code)
 - [Keeping .history out of git and search](#keeping-history-out-of-git-and-search)
+- [Metrics](#metrics)
 - [VS Code's built-in history](#vs-codes-built-in-history)
 - [Settings](#settings)
   - [Dot files](#dot-files)
@@ -303,6 +304,32 @@ History Keeper reads the root `.gitignore` like git does: wildcards (`*`, `?`, `
 
 A project's default `exclude` already keeps `.history` from getting history of its own.
 
+## Metrics
+History Keeper can show a page of numbers about its own work: what the history holds, what it did in this window and how fast it writes. It is off by default, and while it is off nothing is measured.
+
+- Turn on `historyKeeper.metrics.enabled`. No reload is needed.
+- Run History: Show Metrics from the command palette, or click the dashboard icon in the History view's title bar. Both show only while the setting is on.
+- The page updates at most once a second while it is visible.
+- Turning the setting off closes the page and drops the numbers. Turning it on again starts from zero.
+
+The metrics page for a window with two projects, after a few saves:
+
+![The metrics page with its Storage, Activity and Write speed groups](docs/images/metrics.png)
+
+The page has three groups:
+
+| Group | What it shows |
+|-------|---------------|
+| Storage | Files with history and versions, in total and for each project and `_external`. Versions as plain files and in zips, "Size on disk", "Oldest version" and "Newest version". "Zips that need repair". "Folders that couldn't be read", shown only when there are some, because the other numbers are then short by what those folders hold |
+| Activity | What this window did since the page's "Since HH:MM" time, which is when metrics were turned on: versions written (right away, at the end of a window, into zips, by kind), saves skipped and why, versions purged, "Content written", "Failed writes" and "Errors logged". Nothing is written to disk, so a reload starts from zero |
+| Write speed | For each version write, the median, the 95th percentile and the max, in milliseconds. "Write rate" is "Content written" over the time spent writing. The same three numbers for "Waiting for a zip lock", "Rewriting a zip", "Purge" and "Sweeps that checked a folder". The percentiles come from the last 1,024 samples of each |
+
+- The storage numbers are counted when the page opens and when you click Refresh on it. The count runs in the background and shows its totals as it goes.
+- The count reads folder listings and the directories of zips only. It never reads the contents of a version, and it never writes or repairs anything.
+- When the count fails, the page says so and the Output channel gives the reason.
+- "Content written" is the size of the content before it is compressed into a zip.
+- "Errors logged" counts the errors written to the History Keeper output channel.
+
 ## VS Code's built-in history
 VS Code has its own local history. It is the Timeline view, with its `workbench.localHistory.*` settings, and it keeps its entries in VS Code's user data. History Keeper doesn't read, change or replace it, and both run side by side. To stop the built-in one, set `workbench.localHistory.enabled` to `false`.
 
@@ -340,6 +367,7 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.dateLocale` | Locale tag, like `en-GB` | `""` | Locale for dates. Empty uses VS Code's display language |
 | `historyKeeper.tree.location` | `historyKeeper`, `explorer` | `historyKeeper` | Where the History view shows: in its own container in the activity bar, or as a section of the Explorer |
 | `historyKeeper.tree.pageSize` | Whole number, 1 or more | `10` | Versions shown per file before a Show more row |
+| `historyKeeper.metrics.enabled` | `true`, `false` | `false` | Measure what History Keeper does and show it on the metrics page, History: Show Metrics. While off, nothing is measured. Turning it off closes the page and drops the numbers. See Metrics |
 
 `historyKeeper.mergeWindow` works per file:
 
@@ -425,7 +453,7 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 | `~/.zshrc`, outside every workspace folder | No | The full path has a dot name |
 
 ## Commands
-These 12 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder.
+These 13 appear in the command palette, under the category History. Three of them show only while a version is open in an editor, either as a read-only history document or as a plain file named like a version, such as a file opened from a `.history` folder. Show Metrics shows only while `historyKeeper.metrics.enabled` is on.
 
 | Command | Title | What it does |
 |---------|-------|--------------|
@@ -441,6 +469,7 @@ These 12 appear in the command palette, under the category History. Three of the
 | `historyKeeper.relocateProject` | History: Relocate Project... | Moves the history of a project whose folder moved to the open project. See Moving history |
 | `historyKeeper.unpackArchives` | History: Unpack Archives | Writes the versions in monthly archives back as plain version files and sidecars, for going back to plain storage or to an older version. It asks first and shows a progress notification. While `historyKeeper.storage.archive` is `monthly`, the next start would pack them again, so it offers Unpack and Turn Off, which also sets the setting to `off`. It covers the open projects, the old places of a storage move that isn't finished, and `_external`. A project that isn't open keeps its archives: open it in VS Code and run the command there before you go back to 0.1.x. A version whose file name is taken by a different file stays in its archive, a clash that a `Left ...` line in the Output channel names. Move or delete that file, then run the command again |
 | `historyKeeper.saveCheckpoint` | History: Save Checkpoint... | Keeps the active file's current content as a checkpoint, with an optional note |
+| `historyKeeper.showMetrics` | History: Show Metrics | Opens the metrics page. Also a dashboard button in the History view's title bar. Palette and button: only while `historyKeeper.metrics.enabled` is on. With the setting off, the command only says so. See Metrics |
 
 The other 12 are for the History view. They are hidden from the palette, and they show in the Keyboard Shortcuts editor.
 
@@ -541,6 +570,7 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Warning | `Could not release the lock <lock file>: <error>` | An archive's lock file could not be removed. Other windows treat it as stale after 15 seconds and go on. When the error says a lock could not be put back, another window's lock was moved aside: that window writes its version again, and the moved file is cleaned up later. Check that the storage folder can be written to |
 | Warning | `Skipped a burst of changes on disk in <folder>: more than 20 files changed within 3 s.` | Nothing, unless you wanted those changes. A branch switch, a build or an install in that workspace folder causes it. The other folders keep their changes. Files outside the workspace folders count together, named `files outside the workspace folders` |
 | Warning | `Closed with history still being written. The last versions may be missing.` | A window closed or reloaded while versions were still being written, and the 4 seconds it waits ran out. The newest saves before closing may have no version. The files themselves are saved |
+| Warning | `Couldn't count the history storage: <reason>` | The count of the Storage group on the metrics page failed, and the page says so. Click Refresh on the page to count again. The other groups are not affected |
 | Warning | `Couldn't refresh history documents: <error>` | Close and open the version. Refresh the view |
 | Warning | `Couldn't check the version picked for compare: <error>` | Pick the version again |
 | Warning | `Couldn't set the compare context: <error>` | Only the Compare with Selected menu entry is affected |

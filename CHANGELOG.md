@@ -17,6 +17,7 @@ All notable changes to History Keeper are listed here, newest first.
 - Fixed patterns in `historyKeeper.exclude` that start with `~` or a drive letter never matching on Windows when the drive letter's case differed. VS Code writes `c:`, while the home folder and typed patterns use `C:`. The drive letter now matches in either case.
 - Fixed an empty pattern in `historyKeeper.exclude` breaking the check of every file. An empty pattern now matches nothing.
 - Changed the agents guide: an agent skips the files `historyKeeper.exclude` and `historyKeeper.excludeDotFiles` keep out, its own edits to dot files get no history unless `historyKeeper.includeDotFiles` lists them, and the Settings table lists both new settings.
+- Added a metrics page, History: Show Metrics, behind the new setting `historyKeeper.metrics.enabled` (off by default). It shows what the history holds on disk, what this window wrote and skipped, and how long writes take. While the setting is off, nothing is measured. The README has a Metrics section.
 
 ## 0.2.1
 - Fixed Restore writing another version than the one you picked. Restore now checks the bytes it is about to write against the version you were asked about, and follows it when a sweep or a move put it elsewhere. When it is gone or was replaced by another version of the same name, nothing is restored, no safety version is kept, and a warning says so.

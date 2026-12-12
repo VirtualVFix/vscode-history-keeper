@@ -1,7 +1,7 @@
 // One lock hold on one archive, the writer a task of `Archives.update` gets, and the directory cache both reads and holds
 // share. A hold opens the archive by path under the lock, loads its directory (rebuilt when torn), checks before every
 // write that the lock and the path are still ours, and after the task that the path still leads to the file it wrote.
-import type { Log } from '../../contracts';
+import type { Log, RecorderSource } from '../../contracts';
 import type { NewEntry } from './format';
 import { ArchiveLock } from './lock';
 import type { LockWaitLimit } from './lock';
@@ -172,6 +172,8 @@ export interface HoldEnv {
   announce(report: RecoveryReport): void;
   /** Told the archive each time a lock another live owner holds makes a hold wait. */
   readonly onLockBusy?: (archivePath: string) => void;
+  /** Told how long each lock wait and each archive rewrite took, while metrics are on. */
+  readonly metrics?: RecorderSource;
 }
 
 /** One lock hold on one archive: the writer a task gets, and the checks around it. */
@@ -197,7 +199,16 @@ export class Hold implements ArchiveWriter {
   /** Takes the lock. Throws `lockTimeout` when it can't, by `lockWaitMs` or where the env's `lockLimit` ends. */
   static async begin(env: HoldEnv, archivePath: string): Promise<Hold> {
     const { files, host, tunables, log, lockLimit, onLockBusy } = env;
-    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, lockLimit));
+    const recorder = env.metrics?.();
+    const waitStarted = recorder?.now();
+    let lock: ArchiveLock;
+    try {
+      lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, lockLimit));
+    } finally {
+      if (recorder !== undefined && waitStarted !== undefined) {
+        recorder.lockWaited(recorder.now() - waitStarted);
+      }
+    }
     return new Hold(env, archivePath, lock);
   }
 
@@ -494,7 +505,15 @@ export class Hold implements ArchiveWriter {
 
   private async rewriteWith(plan: RewritePlan): Promise<void> {
     await this.write(async (ctx) => {
-      await rewriteArchive(ctx, this.current, plan);
+      const recorder = this.env.metrics?.();
+      const started = recorder?.now();
+      try {
+        await rewriteArchive(ctx, this.current, plan);
+      } finally {
+        if (recorder !== undefined && started !== undefined) {
+          recorder.archiveRewritten(recorder.now() - started);
+        }
+      }
       // The rewrite synced the folder after its rename.
       this.nameDurable = true;
       // The rename left the open handle on the replaced file.

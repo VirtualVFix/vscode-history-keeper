@@ -2,7 +2,21 @@
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
-import type { ContentIdentity, HistoryChange, HistoryStore, Log, MoveReport, PendingMove, SaveOutcome, SaveRequest, StorageTarget, UnpackReport } from '../contracts';
+import type {
+  CensusPort,
+  ContentIdentity,
+  HistoryChange,
+  HistoryStore,
+  Log,
+  MetricsRecorder,
+  MoveReport,
+  PendingMove,
+  RecorderSource,
+  SaveOutcome,
+  SaveRequest,
+  StorageTarget,
+  UnpackReport,
+} from '../contracts';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot, type PlainChangeKind } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
@@ -48,11 +62,15 @@ export class VscodeHistoryStore implements HistoryStore {
 
   readonly onDidChange: Event<HistoryChange> = this.emitter.event;
 
-  /** `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. */
+  /**
+   * `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. `metrics` gives
+   * the recorder while metrics are on, and undefined while off.
+   */
   constructor(
     context: ExtensionContext,
     private readonly log: Log,
     onLockBusy?: (archivePath: string) => void,
+    private readonly metrics: RecorderSource = () => undefined,
   ) {
     this.core = new HistoryCore({
       fs: this.fs,
@@ -68,7 +86,9 @@ export class VscodeHistoryStore implements HistoryStore {
         // read, never repaired or written.
         mayWriteArchives: (root) => workspace.isTrusted || !currentProjects().some((project) => root === path.join(project.root, PROJECT_HISTORY_FOLDER)),
         ...(onLockBusy === undefined ? {} : { onLockBusy }),
+        metrics,
       },
+      metrics,
       notify: (change) => this.emitter.fire(change),
       // A storage move that stops part way survives a reload in the workspace state.
       moveJournal: {
@@ -135,7 +155,19 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   saveVersion(sourcePath: string, request: SaveRequest): Promise<SaveOutcome> {
-    return this.core.saveVersion(sourcePath, request);
+    const answer = this.core.saveVersion(sourcePath, request);
+    const recorder = this.metrics();
+    // Off: the core's own promise, with no extra turn of the event loop.
+    if (recorder === undefined) {
+      return answer;
+    }
+    // The writes the core makes report themselves; this reports what the request itself was answered.
+    return answer.then((outcome) => {
+      if (!outcome.saved) {
+        recorder.saveSkipped(outcome.reason, false);
+      }
+      return outcome;
+    });
   }
 
   flushHeld(): Promise<void> {
@@ -163,7 +195,7 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   purge(): Promise<number> {
-    return this.core.purge();
+    return this.timed(() => this.core.purge(), (recorder, ms, deleted) => recorder.purgeRan(ms, deleted));
   }
 
   moveHistory(oldPath: string, newPath: string): Promise<void> {
@@ -200,7 +232,25 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   sweep(): Promise<void> {
-    return this.core.sweep();
+    return this.timed(() => this.core.sweep(), (recorder, ms) => recorder.sweepRan(ms));
+  }
+
+  /** The read-only port the storage count walks. */
+  censusPort(): CensusPort {
+    return this.core.censusPort();
+  }
+
+  /** `work`'s promise, its duration passed to `report` once it resolves while metrics are on. Off: `work`'s own promise, unwrapped. */
+  private timed<T>(work: () => Promise<T>, report: (recorder: MetricsRecorder, ms: number, result: T) => void): Promise<T> {
+    const recorder = this.metrics();
+    if (recorder === undefined) {
+      return work();
+    }
+    const started = recorder.now();
+    return work().then((result) => {
+      report(recorder, recorder.now() - started, result);
+      return result;
+    });
   }
 
   versionMovedFrom(versionPath: string, expected?: ContentIdentity): Promise<Version | undefined> {

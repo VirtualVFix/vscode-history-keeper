@@ -28,6 +28,8 @@ export const COMMANDS = {
   filterDeletedFiles: 'historyKeeper.filterDeletedFiles',
   showMore: 'historyKeeper.showMore',
   refresh: 'historyKeeper.refresh',
+  // Metrics
+  showMetrics: 'historyKeeper.showMetrics',
 } as const;
 
 /** Commands section B registers. */
@@ -61,6 +63,9 @@ export const TREE_COMMANDS = [
   COMMANDS.showMore,
   COMMANDS.refresh,
 ] as const;
+
+/** Commands the metrics section registers. */
+export const METRICS_COMMANDS = [COMMANDS.showMetrics] as const;
 
 /** Context keys set with `setContext`, and who sets them. */
 export const CONTEXT_KEYS = {

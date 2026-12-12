@@ -1,6 +1,6 @@
 // parseSettings falls back to the default for any value it can't use.
 import * as assert from 'node:assert/strict';
-import { parseSettings } from '../../src/core/settings';
+import { parseSettings, SETTING_KEYS, settingKey } from '../../src/core/settings';
 import { DEFAULT_SETTINGS } from '../../src/model';
 
 function parse(values: Record<string, unknown>) {
@@ -178,6 +178,35 @@ describe('parseSettings: mergeWindow', () => {
   it('falls back to 5 for a value that is not a number', () => {
     for (const value of ['5', true, null, [5], { seconds: 5 }]) {
       assert.equal(parse({ mergeWindow: value }).mergeWindow, 5, JSON.stringify(value));
+    }
+  });
+});
+
+describe('parseSettings: metrics.enabled', () => {
+  it('reads the field metricsEnabled from the key metrics.enabled', () => {
+    assert.equal(SETTING_KEYS.metricsEnabled, 'metrics.enabled');
+    assert.equal(settingKey('metricsEnabled'), 'historyKeeper.metrics.enabled');
+  });
+
+  it('defaults to false', () => {
+    assert.equal(DEFAULT_SETTINGS.metricsEnabled, false);
+  });
+
+  it('reads false when metrics.enabled is not set', () => {
+    assert.equal(parse({}).metricsEnabled, false);
+  });
+
+  it('keeps true', () => {
+    assert.equal(parse({ 'metrics.enabled': true }).metricsEnabled, true);
+  });
+
+  it('keeps false', () => {
+    assert.equal(parse({ 'metrics.enabled': false }).metricsEnabled, false);
+  });
+
+  it('falls back to false for a value that is not a boolean', () => {
+    for (const value of ['true', 'on', 1, 0, null, [true], { enabled: true }]) {
+      assert.equal(parse({ 'metrics.enabled': value }).metricsEnabled, false, JSON.stringify(value));
     }
   });
 });

@@ -59,7 +59,7 @@ export interface HooksActivation extends SectionActivation {
 }
 
 /** Sets up the save hooks, the `historykeeper:` documents and every version and file command. */
-export const activateHooks = ((context, store, selection, log, served): HooksActivation => {
+export const activateHooks = ((context, store, selection, log, served, metrics): HooksActivation => {
   const inTest = context.extensionMode === ExtensionMode.Test;
   const ui = createDefaultUi();
   const logged: string[] = [];
@@ -104,6 +104,7 @@ export const activateHooks = ((context, store, selection, log, served): HooksAct
     expectedWrites,
     noteOutsideVersion: (path) => diskCapture.noteOutsideVersion(path),
     track: trackPersistence,
+    metrics,
   });
   // Test mode only: replaces the History view's selection for Compare Selected from the palette.
   let selectionOverride: readonly Version[] | undefined;
