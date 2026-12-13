@@ -5,6 +5,8 @@
 // changes waiting in another, and its warning names the folder.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as nodePath from 'node:path';
+import { RelativePattern, Uri, workspace } from 'vscode';
 import type { HistoryStore } from '../../../src/contracts';
 import type { Version } from '../../../src/model';
 import { Cleanup, closeAllEditors, hooksFixture, sleep, versionsOf, versionText, waitFor, type HooksFixture } from './helpers';
@@ -345,6 +347,29 @@ describe('disk capture limits', () => {
       return false;
     }
 
+    /**
+     * A watcher of the test's own on the folder above the build folder, started before the build is written. It counts
+     * the build files VS Code reports, so a failure shows whether the events reached extensions at all: on 1.81 the
+     * first files written into a new folder are sometimes not reported. Disposed on clean-up.
+     */
+    function watchReported(files: readonly string[]): () => string {
+      const first = files[0];
+      assert.ok(first !== undefined, 'setup: no build files');
+      const above = nodePath.dirname(nodePath.dirname(first));
+      const wanted = new Set(files);
+      const seen = new Set<string>();
+      const watcher = workspace.createFileSystemWatcher(new RelativePattern(Uri.file(above), '**/*'), false, false, true);
+      const note = (uri: Uri): void => {
+        if (wanted.has(uri.fsPath)) {
+          seen.add(uri.fsPath);
+        }
+      };
+      watcher.onDidCreate(note);
+      watcher.onDidChange(note);
+      cleanup.defer(() => watcher.dispose());
+      return () => `\nthe test's own watcher saw ${seen.size} of the ${files.length} build files`;
+    }
+
     /** The files of `files` that got a `disk` version. */
     async function withDiskVersions(store: HistoryStore, files: readonly string[]): Promise<string[]> {
       const found: string[] = [];
@@ -367,27 +392,21 @@ describe('disk capture limits', () => {
       // The setup's own events must be over before capture starts.
       await settle(hooks, 1500);
       await cleanup.setting('captureExternalChanges', 'all');
+      const reported = watchReported(built);
       const loggedBefore = hooks.logged.length;
+      const trace = (): string => captureTrace(hooks.logged, loggedBefore) + reported();
 
       // The agent's edit in alpha and the build in beta land together.
       fs.writeFileSync(tracked, '# Notes\n\nedited by an agent during a build\n');
       writeAll(store, built);
 
       const kept = await hasDiskVersionOf(store, tracked, '# Notes\n\nedited by an agent during a build\n', 20_000);
-      assert.ok(kept, `the change in alpha got no disk version with its new bytes${captureTrace(hooks.logged, loggedBefore)}`);
+      assert.ok(kept, `the change in alpha got no disk version with its new bytes${trace()}`);
       // Beta's captures and the burst's own events must be over before beta is checked.
       await settle(hooks, 4500);
 
-      assert.deepEqual(
-        await withDiskVersions(store, built),
-        [],
-        `beta's burst files should keep no disk version${captureTrace(hooks.logged, loggedBefore)}`,
-      );
-      assert.deepEqual(
-        hooks.logged.slice(loggedBefore).filter(isBurstLine),
-        [expectedBurstLine('beta')],
-        `expected one burst warning naming beta${captureTrace(hooks.logged, loggedBefore)}`,
-      );
+      assert.deepEqual(await withDiskVersions(store, built), [], `beta's burst files should keep no disk version${trace()}`);
+      assert.deepEqual(hooks.logged.slice(loggedBefore).filter(isBurstLine), [expectedBurstLine('beta')], `expected one burst warning naming beta${trace()}`);
     }).timeout(60_000);
 
     it('per-folder bursts: keeps the disk version of a change in alpha whose capture is already waiting when 25 files change at once in beta', async () => {
@@ -401,7 +420,9 @@ describe('disk capture limits', () => {
       // The setup's own events must be over before capture starts.
       await settle(hooks, 1500);
       await cleanup.setting('captureExternalChanges', 'all');
+      const reported = watchReported(built);
       const loggedBefore = hooks.logged.length;
+      const trace = (): string => captureTrace(hooks.logged, loggedBefore) + reported();
 
       fs.writeFileSync(tracked, '# Plan\n\nedited by an agent before a build\n');
       // No line marks the start of a hold, so the test waits for alpha's last change line and then the quiet time plus a
@@ -410,32 +431,25 @@ describe('disk capture limits', () => {
       const holdEnd = arrived + 3000;
       assert.ok(
         Date.now() + 500 < holdEnd,
-        `setup not reached: alpha's capture holds until about ${new Date(holdEnd).toISOString()}, too soon to start beta's burst inside it${captureTrace(hooks.logged, loggedBefore)}`,
+        `setup not reached: alpha's capture holds until about ${new Date(holdEnd).toISOString()}, too soon to start beta's burst inside it${trace()}`,
       );
       writeAll(store, built);
 
       const kept = await hasDiskVersionOf(store, tracked, '# Plan\n\nedited by an agent before a build\n', 20_000);
-      assert.ok(kept, `the held change in alpha got no disk version with its new bytes${captureTrace(hooks.logged, loggedBefore)}`);
+      assert.ok(kept, `the held change in alpha got no disk version with its new bytes${trace()}`);
+      // The store makes the version listable before `saveVersion` resolves, and the capture logs "kept" only after it
+      // does, so the poll above can see the version before that line exists. The order is read once the line is there.
+      const keptLine = `Capture of ${tracked} kept`;
+      await waitFor(() => hooks.logged.slice(loggedBefore).some((line) => line.startsWith(keptLine)), `the line "${keptLine}"${trace()}`, 3000);
       // Beta's burst must have started while alpha's capture still held its bytes, or the test proved nothing.
       const since = hooks.logged.slice(loggedBefore);
       const burstAt = since.findIndex((line) => line.startsWith('Burst started by ') && line.includes(' in beta: '));
-      const keptAt = since.findIndex((line) => line.startsWith(`Capture of ${tracked} kept`));
-      assert.ok(
-        burstAt >= 0 && burstAt < keptAt,
-        `setup not reached: beta's burst should start before alpha's held capture is kept${captureTrace(hooks.logged, loggedBefore)}`,
-      );
+      const keptAt = since.findIndex((line) => line.startsWith(keptLine));
+      assert.ok(burstAt >= 0 && burstAt < keptAt, `setup not reached: beta's burst should start before alpha's held capture is kept${trace()}`);
       await settle(hooks, 4500);
 
-      assert.deepEqual(
-        await withDiskVersions(store, built),
-        [],
-        `beta's burst files should keep no disk version${captureTrace(hooks.logged, loggedBefore)}`,
-      );
-      assert.deepEqual(
-        hooks.logged.slice(loggedBefore).filter(isBurstLine),
-        [expectedBurstLine('beta')],
-        `expected one burst warning naming beta${captureTrace(hooks.logged, loggedBefore)}`,
-      );
+      assert.deepEqual(await withDiskVersions(store, built), [], `beta's burst files should keep no disk version${trace()}`);
+      assert.deepEqual(hooks.logged.slice(loggedBefore).filter(isBurstLine), [expectedBurstLine('beta')], `expected one burst warning naming beta${trace()}`);
     }).timeout(60_000);
   });
 });
