@@ -245,26 +245,66 @@ function namesIncludeDotFiles(text: string): boolean {
 /** The repository's release script that renames `## Unreleased`, as the release workflow runs it. */
 const RELEASE_CHANGELOG_SCRIPT = join(repoRoot(), 'scripts', 'release-changelog.mjs');
 
+/** What one run of the release script leaves: the version it released, the CHANGELOG and the notes file. */
+interface ScriptRelease {
+  readonly version: string;
+  readonly changelog: string;
+  readonly notes: string;
+}
+
 /**
- * `text` after the release script's own rename: the script runs on a copy in a temp folder, releasing the next minor
- * after the newest version section. Undefined when there is no `## Unreleased` to rename.
+ * The release script's own run on `text`, in a copy in a temp folder, releasing the next minor after the newest version
+ * section. Undefined when there is no `## Unreleased` to rename.
  */
-function scriptReleasedChangelog(text: string): string | undefined {
+function runReleaseScript(text: string): ScriptRelease | undefined {
   if (!UNRELEASED_HEADING.test(text)) {
     return undefined;
   }
   const newest = sectionsAfterLinks(text)
     .map((section) => versionParts(section.name))
     .find((parts) => parts !== undefined);
-  const next = newest ? `${newest[0]}.${newest[1] + 1}.0` : '0.1.0';
+  const version = newest ? `${newest[0]}.${newest[1] + 1}.0` : '0.1.0';
   const dir = mkdtempSync(join(tmpdir(), 'hk-changelog-'));
   try {
     writeFileSync(join(dir, 'CHANGELOG.md'), text);
-    execFileSync(process.execPath, [RELEASE_CHANGELOG_SCRIPT, next, 'notes.md'], { cwd: dir, stdio: 'pipe' });
-    return readFileSync(join(dir, 'CHANGELOG.md'), 'utf8');
+    execFileSync(process.execPath, [RELEASE_CHANGELOG_SCRIPT, version, 'notes.md'], { cwd: dir, stdio: 'pipe' });
+    return { version, changelog: readFileSync(join(dir, 'CHANGELOG.md'), 'utf8'), notes: readFileSync(join(dir, 'notes.md'), 'utf8') };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * What the release got wrong when it promoted `before`'s `## Unreleased`, one line per problem (HK-60). The new version
+ * section must be the first after Links and hold the whole Unreleased body, the notes must be that body, and every
+ * older section must stay byte for byte. Searching any section for an entry would miss an entry that landed in an
+ * older section, and dropping the notes would miss a feature lost from them.
+ */
+function promotionProblems(before: string, release: ScriptRelease): string[] {
+  const sectionsBefore = sectionsAfterLinks(before);
+  const unreleased = sectionsBefore.find((section) => section.name === 'Unreleased');
+  if (unreleased === undefined) {
+    return ['no ## Unreleased to promote'];
+  }
+  const problems: string[] = [];
+  const [promoted, ...olderAfter] = sectionsAfterLinks(release.changelog);
+  if (promoted?.name !== release.version) {
+    problems.push(`the first section after Links is ## ${promoted?.name ?? '(none)'}, not ## ${release.version}`);
+  } else if (promoted.body !== unreleased.body) {
+    problems.push(`## ${release.version} is not the ## Unreleased body`);
+  }
+  if (release.notes.trim() !== unreleased.body.trim()) {
+    problems.push('the release notes are not the ## Unreleased body');
+  }
+  for (const older of sectionsBefore.filter((section) => section !== unreleased)) {
+    const after = olderAfter.find((section) => section.name === older.name);
+    if (after === undefined) {
+      problems.push(`## ${older.name} is gone after the release`);
+    } else if (after.body !== older.body) {
+      problems.push(`## ${older.name} changed in the release`);
+    }
+  }
+  return problems;
 }
 
 describe('CHANGELOG: dot files and the default excludes', () => {
@@ -281,14 +321,34 @@ describe('CHANGELOG: dot files and the default excludes', () => {
   });
 
   it('still finds all three after the release script renames ## Unreleased (skipped without ## Unreleased)', function () {
-    const released = scriptReleasedChangelog(changelog());
-    if (released === undefined) {
+    const release = runReleaseScript(changelog());
+    if (release === undefined) {
       this.skip();
     }
+    const released = release.changelog;
     assert.equal(UNRELEASED_HEADING.test(released), false, 'the release script left a ## Unreleased heading');
     assert.ok(hasExcludeDefaultItem(released), 'no Changed item names `historyKeeper.exclude` and its default after the release');
     assert.ok(hasExcludeDotFilesItem(released), 'no Added item names `historyKeeper.excludeDotFiles` after the release');
     assert.ok(namesIncludeDotFiles(released), 'no section names `historyKeeper.includeDotFiles` after the release');
+  });
+
+  it('HK-60: the release script moves the whole ## Unreleased body into the new version section and the notes, and leaves the older sections as they were (skipped without ## Unreleased)', function () {
+    const before = changelog();
+    const release = runReleaseScript(before);
+    if (release === undefined) {
+      this.skip();
+    }
+    assert.deepEqual(promotionProblems(before, release), []);
+  });
+
+  it('HK-60: the release notes carry both unreleased features, the dot-file settings and the metrics page (skipped without ## Unreleased)', function () {
+    const release = runReleaseScript(changelog());
+    if (release === undefined) {
+      this.skip();
+    }
+    for (const setting of ['`historyKeeper.exclude`', '`historyKeeper.excludeDotFiles`', '`historyKeeper.includeDotFiles`', '`historyKeeper.metrics.enabled`']) {
+      assert.ok(release.notes.includes(setting), `the release notes don't name ${setting}`);
+    }
   });
 
   it('HK-60: finds the dot-file entries in ## 0.3.0 right after the release, with no ## Unreleased', () => {
@@ -312,6 +372,68 @@ describe('CHANGELOG: dot files and the default excludes', () => {
     const body = ['- Changed by word.', '', '### Changed', '- New default.', '', '### Added', '- A setting.'].join('\n');
     assert.deepEqual(itemsOfKind(body, 'Changed'), ['- Changed by word.', '- New default.']);
     assert.deepEqual(itemsOfKind(body, 'Added'), ['- A setting.']);
+  });
+});
+
+describe('HK-60: what the release script promotes', () => {
+  const BEFORE = sample(
+    '## Unreleased',
+    '- Added `historyKeeper.excludeDotFiles`.',
+    '- Added a metrics page.',
+    '',
+    '## 0.2.1',
+    '- Fixed Restore.',
+    '',
+    '## 0.2.0',
+    '- Two.',
+  );
+
+  /** `text` with the line `line` taken out. */
+  function without(text: string, line: string): string {
+    return text.replace(`${line}\n`, '');
+  }
+
+  it('HK-60: accepts what the real script makes of a sample', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    assert.equal(release.version, '0.3.0');
+    assert.deepEqual(promotionProblems(BEFORE, release), []);
+  });
+
+  it('HK-60 control: rejects an unreleased entry that landed in the older ## 0.2.1 instead of the new section', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const moved = without(release.changelog, '- Added a metrics page.').replace('- Fixed Restore.', '- Fixed Restore.\n- Added a metrics page.');
+    const problems = promotionProblems(BEFORE, { ...release, changelog: moved }).join('\n');
+    assert.match(problems, /## 0\.3\.0 is not the ## Unreleased body/);
+    assert.match(problems, /## 0\.2\.1 changed in the release/);
+  });
+
+  it('HK-60 control: rejects release notes that lost a line of ## Unreleased', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const notes = without(release.notes, '- Added a metrics page.');
+    assert.match(promotionProblems(BEFORE, { ...release, notes }).join('\n'), /the release notes are not the ## Unreleased body/);
+  });
+
+  it('HK-60 control: rejects an older section that the release edited', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const edited = release.changelog.replace('- Two.', '- Two, edited.');
+    assert.match(promotionProblems(BEFORE, { ...release, changelog: edited }).join('\n'), /## 0\.2\.0 changed in the release/);
+  });
+
+  it('HK-60 control: rejects a release that dropped an older section', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const dropped = release.changelog.replace('\n## 0.2.0\n- Two.', '');
+    assert.match(promotionProblems(BEFORE, { ...release, changelog: dropped }).join('\n'), /## 0\.2\.0 is gone after the release/);
+  });
+
+  it('HK-60 control: rejects a release that left ## Unreleased in place', () => {
+    const release = runReleaseScript(BEFORE);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    assert.match(promotionProblems(BEFORE, { ...release, changelog: BEFORE }).join('\n'), /the first section after Links is ## Unreleased, not ## 0\.3\.0/);
   });
 });
 
