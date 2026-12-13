@@ -1790,6 +1790,7 @@ export class HistoryCore {
         includeDotFiles: settings.includeDotFiles,
         projectRoot: this.projectFor(sourcePath)?.root,
         isHistoryPath: this.isHistoryPath(sourcePath),
+        pathApi: this.path,
       }),
     );
   }

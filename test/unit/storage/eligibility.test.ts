@@ -2,7 +2,8 @@
 // hooks' `historyBlock` map every rules verdict alike, so a Restore that asked by the block and the store that checks it
 // again inside its queue never disagree about a file whose settings did not change.
 import * as assert from 'node:assert/strict';
-import type { HistoryStore } from '../../../src/contracts';
+import { posix } from 'node:path';
+import type { HistoryEligibility, HistoryStore } from '../../../src/contracts';
 import { eligibilityOfVerdict } from '../../../src/core/storage/eligibility';
 import { historyVerdict, type HistoryVerdict } from '../../../src/core/rules/historyRules';
 import { historyBlock } from '../../../src/hooks/historyAllowed';
@@ -43,6 +44,28 @@ const CASES: readonly VerdictCase[] = [
   { verdict: 'historyPath', path: '/w/alpha/.history/src/main_20261201090000.ts', enabled: 'always', exclude: [], ...NO_DOT_RULE, project: PROJECT, isHistoryPath: true },
 ];
 
+/** Every verdict once. tsc rejects the record when `HistoryVerdict` gains or loses a value, so the list stays complete. */
+const EVERY_VERDICT = Object.keys({
+  keep: true,
+  disabled: true,
+  outsideWorkspace: true,
+  excluded: true,
+  dotFile: true,
+  historyPath: true,
+} satisfies Record<HistoryVerdict, true>) as HistoryVerdict[];
+
+/** The verdict-to-eligibility mapping the store uses, or one a test puts in its place. */
+type EligibilityMapper = (verdict: HistoryVerdict) => HistoryEligibility;
+
+/** The verdicts whose case gets a different answer from the hooks' `historyBlock` and from `mapper`. */
+function disagreements(mapper: EligibilityMapper): HistoryVerdict[] {
+  return EVERY_VERDICT.filter((verdict) => {
+    const input = CASES.find((candidate) => candidate.verdict === verdict);
+    assert.ok(input, `setup: no case for ${verdict}`);
+    return (historyBlock(storeFor(input), input.path, settingsOf(input)) ?? 'allowed') !== mapper(verdict);
+  });
+}
+
 /** A store that knows only what `historyBlock` asks it: the project of a path, and whether it is a history path. */
 function storeFor(input: VerdictCase): HistoryStore {
   const parts: Pick<HistoryStore, 'projectFor' | 'isHistoryPath'> = {
@@ -74,12 +97,29 @@ describe('The eligibility the store checks and the block Restore asks by (HK-11)
         includeDotFiles: input.includeDotFiles,
         projectRoot: input.project?.root,
         isHistoryPath: input.isHistoryPath,
+        pathApi: posix,
       });
       assert.equal(verdict, input.verdict, 'setup: the inputs give another verdict');
 
       assert.equal(historyBlock(storeFor(input), input.path, settingsOf(input)) ?? 'allowed', eligibilityOfVerdict(verdict));
     });
   }
+
+  it('has a case for every verdict, so the agreement check covers them all', () => {
+    assert.deepEqual(
+      EVERY_VERDICT.filter((verdict) => !CASES.some((candidate) => candidate.verdict === verdict)),
+      [],
+    );
+  });
+
+  it('maintainability: the hooks and the store answer alike for every verdict, through one mapping', () => {
+    assert.deepEqual(disagreements(eligibilityOfVerdict), []);
+  });
+
+  it('maintainability control: the agreement check catches a mapping that names another setting for a dot file', () => {
+    const wrong: EligibilityMapper = (verdict) => (verdict === 'dotFile' ? 'exclude' : eligibilityOfVerdict(verdict));
+    assert.deepEqual(disagreements(wrong), ['dotFile']);
+  });
 
   it('names the setting excludeDotFiles as the eligibility of a dot file, for the store', () => {
     assert.equal(eligibilityOfVerdict('dotFile'), 'excludeDotFiles');
