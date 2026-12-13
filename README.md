@@ -447,6 +447,7 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 - A file outside every workspace folder is checked by its full path. `~/.zshrc` and `~/.config/app/app.toml` get no history.
 - `historyKeeper.includeDotFiles` lists the exceptions: dot files and dot folders that still get history. The default is the common config files in the list above. The patterns are matched like `historyKeeper.exclude`: a file in a workspace folder by its path inside that folder, an outside file by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path.
 - `historyKeeper.exclude` is checked first and wins. An exception only lifts the dot rule, so a file that `exclude` matches stays out. `.vscode/settings.json` stays out by default for that reason.
+- An exception covers every file under it, dot files too. `.github/.env` gets history under the default `**/.github/**` exception.
 - `.env` is not in the exceptions, so it stays out. `.env.example` is, so it gets history.
 - The rule applies wherever `exclude` does: saves, changes on disk, files outside the workspace, and the question Restore asks. Save Checkpoint still keeps a version on purpose. Versions that exist already stay.
 - To turn the rule off, set `historyKeeper.excludeDotFiles` to `false`. Only `historyKeeper.exclude` then keeps files out.
@@ -455,8 +456,11 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 |------|---------|-----|
 | `src/app.ts` | Yes | No name in the path starts with a dot |
 | `.github/workflows/ci.yml` | Yes | An exception lists `**/.github/**` |
+| `.github/.env` | Yes | The exception `**/.github/**` covers every file under `.github`, dot files too |
 | `.env` | No | A dot file that no exception lists |
+| `.env` with `historyKeeper.excludeDotFiles` set to `false` | Yes | With the rule off, only `historyKeeper.exclude` keeps files out |
 | `.vscode/settings.json` | No | `exclude` matches `**/.vscode/**` |
+| `.env.example` with `**/.env.example` added to `historyKeeper.exclude` | No | `exclude` is checked first and wins over an exception |
 | `src/main.ts` in the project `~/.dotfiles/app` | Yes | Only the path inside the project counts |
 | `~/.zshrc`, outside every workspace folder | No | The full path has a dot name |
 
@@ -618,7 +622,7 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 - Recover lost code: when a function is gone or "it worked yesterday", the agent searches the file's versions for the missing code, diffs a version with the current file and brings back only what is needed.
 - See recent changes: before debugging, the agent lists the versions saved today across the project and diffs each with the one before it, to see what changed and when.
 - Checkpoint before a risky edit: before a refactor, the agent keeps a copy of each file it will change, with a note that says why. The checkpoint is one Restore away.
-- Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between. Edits to dot files get no history, unless `historyKeeper.includeDotFiles` lists them.
+- Your edits get history: the agent edits files on disk, and History Keeper keeps a "Changed on disk" version for each file, so you can review and undo the edits per file, without git. Many edits of one file within a time window give its first and its end state, not every step. A checkpoint keeps a step in between. While `historyKeeper.excludeDotFiles` is on, the default, edits to dot files get no history, unless `historyKeeper.includeDotFiles` lists them.
 - Bring back a deleted file: the agent finds files whose source is gone but whose history is left, and recreates one from its newest version, only when the file is still absent.
 
 An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later. With `historyKeeper.storage.folder` empty, a storage folder the agent finds by itself is for reading only: it writes there after you confirm that it is the one your VS Code uses.
@@ -651,6 +655,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - Versions are named by the second, so with `mergeWindow` above 0 a window whose changes all fall in its first second gives one version: the version kept at the end of the window replaces the first, when that is a plain save. For the same reason, a checkpoint or a safety version made in the same second as a held version written just before it replaces that held version.
 - A crash or a kill of VS Code can lose up to one window of the latest state, because a held version is only in memory until the window ends. The file itself still has that state. Closing or reloading the window writes the held versions.
 - A window watches only its own outside files. Files outside the workspace folders are watched when they are open in a tab or got a version in this window, so a change made outside VS Code to one that you never opened or saved there gets no version.
+- On Linux and macOS, a backslash is part of a file name. A file outside the workspace folders whose name has a backslash gets history when you save it in VS Code, but a change made to it outside VS Code gets no version, because VS Code doesn't report it. Windows is not affected, because a name can't hold a backslash there.
 - Deleting a file outside the workspace folders, or under `files.watcherExclude`, doesn't mark its history as deleted in the History view until you run Refresh.
 - When one workspace folder sits inside another, versions of the inner folder's files that are kept in the outer project's storage don't show in the History view.
 - Nested workspace folders count as one group under the outer folder when bursts of changes on disk are counted: a burst in the inner folder skips the waiting changes of the outer one too, and the warning names the outer folder.

@@ -695,7 +695,7 @@ stmp=; vtmp=
 ```
 
 ### 4. Your edits get history
-Use it when you edit files on disk, outside VS Code's own save. While the project is open in a VS Code window, History Keeper watches its folders. About 3 seconds after the last change to a file, it keeps a version of kind `disk` ("Changed on disk", a pencil icon). On a slow or busy machine it can take longer: it waits 3 seconds from the moment it hears of the change, and waits more while related events keep arriving. The user can review and undo your edits per file, without git. A file outside the workspace folders is watched too, while it is open in a tab or got a version in that window, and when `historyKeeper.watchOutsideFiles` is on (the default). Not every file gets a version: your edits to dot files get no history, unless `historyKeeper.includeDotFiles` lists them, and a file that `historyKeeper.exclude` matches gets none either (Rule 12).
+Use it when you edit files on disk, outside VS Code's own save. While the project is open in a VS Code window, History Keeper watches its folders. About 3 seconds after the last change to a file, it keeps a version of kind `disk` ("Changed on disk", a pencil icon). On a slow or busy machine it can take longer: it waits 3 seconds from the moment it hears of the change, and waits more while related events keep arriving. The user can review and undo your edits per file, without git. A file outside the workspace folders is watched too, while it is open in a tab or got a version in that window, and when `historyKeeper.watchOutsideFiles` is on (the default). Not every file gets a version. While `historyKeeper.excludeDotFiles` is on (the default), your edits to dot files get no history, unless `historyKeeper.includeDotFiles` lists them. An exception covers every file under it: `.github/.env` gets history under the default `**/.github/**` exception, though `.env` stays out. With `historyKeeper.excludeDotFiles` off, dot files get history like any other file, and only `historyKeeper.exclude` keeps files out. `historyKeeper.exclude` is checked first and wins: a file it matches gets none, even when `historyKeeper.includeDotFiles` lists it (Rule 12).
 
 1. Read `historyKeeper.captureExternalChanges`, `historyKeeper.excludeDotFiles` and `historyKeeper.includeDotFiles` (Rule 2). `tracked` is the default: it keeps changes to files that already have history or are open in an editor. `all` keeps every file. `off` keeps nothing.
 2. With `tracked`, a file the user never saved or opened has no history yet. Write a checkpoint of it first (scenario 3). The checkpoint gives it history, and your edit is then kept as a `disk` version. This doesn't work for a dot file that `historyKeeper.includeDotFiles` doesn't list, or a file that `historyKeeper.exclude` matches: the checkpoint is kept, but your later edits to the file get no version. Tell the user, and write a checkpoint of such a file only when the user asks (Rule 12).
@@ -714,6 +714,8 @@ printf '%s\n' "$v"
 cat "$v.meta.json" 2>/dev/null || echo '{ "kind": "save" }'
 if diff -u -L "$v" -L "$file" "$v" "$file"; then echo 'the newest version equals the file'; fi   # -L: the paths as they are
 ```
+
+One limit for a file outside the workspace folders. On Linux and macOS a backslash is part of a file name. Such a file whose name has a backslash gets history when the user saves it in VS Code, but your edits to it on disk get no `disk` version, because VS Code's file watcher doesn't report them. Tell the user, and don't rely on a `disk` version of that file. Windows is not affected, because a name can't hold a backslash there.
 
 ### 5. Bring back a deleted file
 Use it when a file is gone, deleted by a command, a branch switch or a mistake, and its content isn't in git. The history of a deleted file stays, so the newest version is its last saved content.
@@ -980,7 +982,7 @@ Read these before you write. They decide where the history is and what the exten
 | `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | The oldest versions beyond this are purged. `0` means no limit by count |
 | `historyKeeper.exclude` | Array of globs | see the README | Files the extension keeps no history of. It doesn't stop a checkpoint, and Restore asks the user whether to keep a copy. Its default now also keeps out caches, build output, logs and compiled files (Rule 12) |
 | `historyKeeper.excludeDotFiles` | `true`, `false` | `true` | A file with a folder or file name in its path that starts with a dot gets no history, unless `historyKeeper.includeDotFiles` lists it. A file in the project is judged by its path inside the project, a file outside it by its full path. `historyKeeper.exclude` is checked first and wins (Rule 12, scenario 4) |
-| `historyKeeper.includeDotFiles` | Array of globs | see the README | The exceptions to the dot rule, like `.github/`, `.gitignore` and `.env.example` by default. `.env` and `.vscode/settings.json` stay out |
+| `historyKeeper.includeDotFiles` | Array of globs | see the README | The exceptions to the dot rule, like `.github/`, `.gitignore` and `.env.example` by default. An exception covers every file under it, so `.github/.env` gets history. `.env` and `.vscode/settings.json` stay out |
 
 Leave these alone unless the user asks. They are the user's habits, not the project's:
 
