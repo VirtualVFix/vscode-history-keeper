@@ -956,6 +956,8 @@ describe('archive reader: caps', () => {
     ['a first record without the central signature', (): Uint8Array => patch(whole().bytes, whole().directoryOffset, u32(0x12345678))],
     // Within every cap, but its count can't fit its bytes: damaged, not too big.
     ['an end record that counts more records than the directory holds', (): Uint8Array => buildArchive([{ name: 'a.txt' }, { name: 'b.txt' }], { end: { entries: 3, entriesOnDisk: 3 } }).bytes],
+    // A torn size field: over maxDirectoryBytes, and past the end of the file. Damage, not a zip too big to read.
+    ['an end record whose directory size is over the cap and runs past the end record', (): Uint8Array => buildArchive([{ name: 'a.txt' }, { name: 'b.txt' }], { end: { directorySize: 0x7fffffff } }).bytes],
   ] as const) {
     it(`HK-72: does not mark the broken error of ${label} as over the read limits`, async () => {
       const error = await rejectsWithKind(parse(damaged()), 'broken');

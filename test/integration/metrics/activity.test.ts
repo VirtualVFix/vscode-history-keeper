@@ -307,6 +307,9 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     await fixture.hooks.idle();
 
     assert.deepEqual({ superseded: skipped('superseded'), total: skippedTotal() }, { superseded: before.superseded + 1, total: before.total + 1 });
+    // Nothing was kept, and the other program's bytes are what the file holds.
+    assert.equal((await versionsOf(fixture.store, file)).length, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'written by another program while the hooks read the save, a longer text ✓\n');
   });
 
   it('HK-70: counts nothing in a new session for a save that started before metrics went off and on, its file gone meanwhile', async () => {
@@ -342,6 +345,11 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
 
     assert.equal((await versionsOf(fixture.store, file)).length, 0, 'setup: the save of the excluded file was kept');
     assert.deepEqual({ exclude: skipped('exclude'), total: skippedTotal() }, { exclude: 0, total: 0 });
+
+    // A save that starts in the new session counts there: the hooks use that session's recorder.
+    await editAndSaveHeld(file, 'saved in the new session ✓\n');
+    await fixture.hooks.idle();
+    assert.deepEqual({ exclude: skipped('exclude'), total: skippedTotal() }, { exclude: 1, total: 1 });
   });
 
   it("HK-69: counts no skip for Restore's own save of the file it restored", async () => {

@@ -469,6 +469,9 @@ describe('HistoryCore census: cancelling the zip listing (HK-67)', () => {
       .map((call) => `${call.op} ${call.path}`);
     assert.deepEqual(started, [], 'a read started after the cancel');
     assert.deepEqual(yielded, [], 'the listing yielded a zip after the cancel');
+    // The zip whose read was held is closed all the same: a cancel never leaks a handle.
+    const closed = r.kit.files.calls.slice(mark).filter((call) => call.op === 'close' && call.path.startsWith(`${ALPHA_ROOT}/history-`));
+    assert.equal(closed.length, 1, 'the held zip was not closed after the cancel');
   });
 });
 

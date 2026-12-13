@@ -258,16 +258,18 @@ async function locateDirectory(handle: ArchiveHandle, fileSize: number, caps: Re
   const end = await findEndRecord(handle, fileSize);
   const location = directoryLocation(end, await findZip64EndRecord(handle, end));
   const { count, size, offset } = location;
-  if (count > caps.maxEntries || size > caps.maxDirectoryBytes) {
-    const error = broken(handle, `A directory of ${count} records and ${size} bytes is over the limits`);
-    OVER_READ_LIMITS.add(error);
-    throw error;
-  }
+  // The structure first: an end record whose numbers don't fit the file is damage, whatever size it claims, so only a
+  // directory that is otherwise consistent is marked as over the read limits.
   if (count * CENTRAL_HEADER_LENGTH > size) {
     throw broken(handle, `A directory of ${count} records can't fit in ${size} bytes`);
   }
   if (!(offset + size <= location.end)) {
     throw broken(handle, 'The directory runs past the end record');
+  }
+  if (count > caps.maxEntries || size > caps.maxDirectoryBytes) {
+    const error = broken(handle, `A directory of ${count} records and ${size} bytes is over the limits`);
+    OVER_READ_LIMITS.add(error);
+    throw error;
   }
   return location;
 }
