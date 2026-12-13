@@ -332,7 +332,7 @@ The page has three groups:
 - Storage "Zips that couldn't be read" shows only when above 0. It counts zips whose directory couldn't be read, because of no permission, a failing disk, a refused path, or a directory larger than History Keeper reads. It says nothing about the zip itself.
 - Storage "Zips that need repair" counts only zips whose directory was read and found broken. A read error is not counted there.
 - Activity "Saves skipped, file changed again before it was read" counts saves whose bytes changed on disk, by a later save or by another program, before History Keeper read them.
-- Activity "Saves skipped, kept an existing checkpoint, note or original" counts writes held for the merge window that found a version in their second that isn't a plain save (a checkpoint, a note, an original, a copy kept before a restore, or an agent's version) and left it alone.
+- Activity "Saves skipped, kept a protected version" counts writes held for the merge window that found a protected version in their second and left it alone. Protected is any version that isn't a plain save: checkpoints, notes, originals, copies kept before a restore, and agents' versions.
 - Activity "Saves skipped, file missing" also counts saves whose file was gone when they were read.
 - Activity "Saves skipped, settings changed" counts a save whose settings changed while it waited, only when the change maps to no other row. A file that became excluded, became a dot file or had history turned off counts under that setting's row.
 - "Content written" is the size of the content before it is compressed into a zip.

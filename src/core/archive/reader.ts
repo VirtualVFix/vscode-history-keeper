@@ -406,13 +406,16 @@ function indicesByOffset(records: readonly CentralRecord[]): number[] | undefine
  * a header, the name and the compressed bytes, without any extra field or descriptor. Records at the same offset don't
  * overlap each other here; only the one whose local header names it can read (readEntryData checks the name).
  */
-function overlappingRecords(records: readonly CentralRecord[], directoryOffset: number): boolean[] {
+async function overlappingRecords(records: readonly CentralRecord[], directoryOffset: number): Promise<boolean[]> {
   const overlaps: boolean[] = new Array<boolean>(records.length).fill(false);
   const order = indicesByOffset(records);
   let limit = directoryOffset;
   let groupOffset = Infinity;
   // Highest offset first.
   for (let k = records.length - 1; k >= 0; k -= 1) {
+    if ((records.length - k) % RECORDS_PER_TURN === 0) {
+      await nextTurn();
+    }
     const index = order === undefined ? k : (order[k] ?? k);
     const record = records[index];
     if (record === undefined) {
@@ -434,10 +437,13 @@ interface Classified {
 }
 
 /** The index of the last record of each name, or undefined when no name repeats (the usual case, which then needs no lookups). */
-function lastIndexOfRepeatedNames(records: readonly CentralRecord[]): Map<string, number> | undefined {
+async function lastIndexOfRepeatedNames(records: readonly CentralRecord[]): Promise<Map<string, number> | undefined> {
   const seen = new Set<string>();
   let repeats = false;
-  for (const { name } of records) {
+  for (const [index, { name }] of records.entries()) {
+    if ((index + 1) % RECORDS_PER_TURN === 0) {
+      await nextTurn();
+    }
     if (name !== undefined) {
       const before = seen.size;
       seen.add(name);
@@ -451,11 +457,14 @@ function lastIndexOfRepeatedNames(records: readonly CentralRecord[]): Map<string
     return undefined;
   }
   const lastOfName = new Map<string, number>();
-  records.forEach((record, index) => {
+  for (const [index, record] of records.entries()) {
+    if ((index + 1) % RECORDS_PER_TURN === 0) {
+      await nextTurn();
+    }
     if (record.name !== undefined) {
       lastOfName.set(record.name, index);
     }
-  });
+  }
   return lastOfName;
 }
 
@@ -464,8 +473,8 @@ function lastIndexOfRepeatedNames(records: readonly CentralRecord[]): Map<string
  * is not an entry, whatever an earlier record of it looks like.
  */
 async function classify(records: readonly CentralRecord[], directoryOffset: number, caps: ReadCaps): Promise<Classified> {
-  const overlaps = overlappingRecords(records, directoryOffset);
-  const lastOfName = lastIndexOfRepeatedNames(records);
+  const overlaps = await overlappingRecords(records, directoryOffset);
+  const lastOfName = await lastIndexOfRepeatedNames(records);
   const entries: ArchiveEntry[] = [];
   const skipped: SkippedEntry[] = [];
   for (const [index, record] of records.entries()) {

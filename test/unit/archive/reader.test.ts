@@ -1009,6 +1009,24 @@ describe('archive reader: other work runs while a large directory is decoded (HK
   it('HK-67: resolves the read of a 1,023-record directory with no macrotask turn, as before', async () => {
     assert.deepEqual(await macrotaskRanDuringRead(manyEntries(1023)), { ran: false, records: 1023 });
   });
+
+  it('HK-67: yields in every pass over the records, not only while parsing: 4 passes of 5 turns for 5,120 records', async () => {
+    const handle = await openBytes(manyEntries(5 * 1024));
+    let turns = 0;
+    let reading = true;
+    // One count per turn of the event loop the read gives: the in-memory port never leaves the microtask queue.
+    const tick = (): void => {
+      if (reading) {
+        turns += 1;
+        setImmediate(tick);
+      }
+    };
+    setImmediate(tick);
+    await readArchive(handle, DEFAULT_CAPS);
+    reading = false;
+    // Parsing, classifying, the overlap check and the scan for repeated names each yield after every 1,024 records.
+    assert.ok(turns >= 20, `${turns} turns`);
+  });
 });
 
 /**

@@ -147,10 +147,10 @@ describe('buildView', () => {
     assert.equal(row(doneView(recorder), 'activity.skipped.superseded').label, 'Saves skipped, file changed again before it was read');
   });
 
-  it('HK-69: labels the keptMarked row as a save skipped that kept an existing checkpoint, note or original', () => {
+  it('HK-69: labels the keptMarked row as a save skipped that kept a protected version', () => {
     const recorder = aggregate();
     recorder.saveSkipped('keptMarked', true);
-    assert.equal(row(doneView(recorder), 'activity.skipped.keptMarked').label, 'Saves skipped, kept an existing checkpoint, note or original');
+    assert.equal(row(doneView(recorder), 'activity.skipped.keptMarked').label, 'Saves skipped, kept a protected version');
   });
 
   it('says the percentiles come from the last 1,024 writes', () => {

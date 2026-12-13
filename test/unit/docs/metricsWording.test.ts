@@ -75,7 +75,7 @@ describe('HK-74: the rows of the metrics page, as the README names them', () => 
     "Zips that couldn't be read",
     'Zips that need repair',
     'Saves skipped, file changed again before it was read',
-    'Saves skipped, kept an existing checkpoint, note or original',
+    'Saves skipped, kept a protected version',
     'Saves skipped, file missing',
     'Saves skipped, settings changed',
   ];
@@ -104,10 +104,13 @@ describe('HK-74: the rows of the metrics page, as the README names them', () => 
     );
   });
 
-  it('HK-69: says "Saves skipped, kept an existing checkpoint, note or original" covers every version that is not a plain save', () => {
+  it('HK-69: says "Saves skipped, kept a protected version" and lists every kind of protected version', () => {
     assert.ok(
-      mentions('Saves skipped, kept an existing checkpoint, note or original').some(
-        (text) => /\bheld\b/i.test(text) && /\bnot a plain save\b|\bisn't a plain save\b/i.test(text) && /\boriginal\b/i.test(text) && /\bagent's\b/i.test(text),
+      mentions('Saves skipped, kept a protected version').some(
+        (text) =>
+          /\bheld\b/i.test(text) &&
+          /\bisn't a plain save\b/i.test(text) &&
+          ['checkpoints', 'notes', 'originals', 'copies kept before a restore', "agents' versions"].every((kind) => text.includes(kind)),
       ),
     );
   });
