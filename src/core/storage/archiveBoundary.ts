@@ -17,6 +17,8 @@ export interface ArchiveGuardDeps {
   readonly log: Log;
   /** The storage roots the file guard allows, as lexical paths. Read on every call. */
   roots(): readonly string[];
+  /** The paths already warned about, when the guard shares them with another (a storage count warns once per session, as the store does). */
+  readonly warned?: Set<string>;
 }
 
 /** What a call does, for the refusal's words: the same ones the file guard uses. */
@@ -27,10 +29,12 @@ type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
  * `ArchiveError` of kind `io`, and logs the same kind of line as the file guard, once per path.
  */
 export class GuardedArchiveFiles implements ArchiveFiles {
-  private readonly warned = new Set<string>();
+  private readonly warned: Set<string>;
   private resolved = new Map<string, Promise<boolean>>();
 
-  constructor(private readonly deps: ArchiveGuardDeps) {}
+  constructor(private readonly deps: ArchiveGuardDeps) {
+    this.warned = deps.warned ?? new Set();
+  }
 
   /** Starts an operation: forgets which roots resolved, because links may have changed since. */
   begin(): void {

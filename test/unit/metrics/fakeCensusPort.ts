@@ -1,5 +1,6 @@
-// A storage tree in memory behind the census port: folders, files with sizes, links, and the archives each storage
-// root holds. It records every call and can run a step before a call, to cancel a count part way.
+// A storage tree in memory behind the census port: folders, files with sizes, links, the archives each storage root
+// holds, and how the volume of each root names folders. It records every call and can run a step before a call, to
+// cancel a count part way.
 import * as path from 'node:path';
 import type { CensusArchive, CensusOwner, CensusPort } from '../../../src/contracts';
 import type { EntryStat, ListedEntryType } from '../../../src/core/storage/fileSystem';
@@ -11,9 +12,18 @@ function errnoError(code: string, syscall: string, entryPath: string): Error {
 
 /** One call the census made on the port. */
 export interface PortCall {
-  readonly op: 'owners' | 'readDirectory' | 'stat' | 'archiveIndexes' | 'archive';
+  readonly op: 'owners' | 'readDirectory' | 'stat' | 'archiveIndexes' | 'archive' | 'folderKey';
   readonly path: string;
 }
+
+/** How the volume of a root names folders: the fake's own stand-in for the store's volume rules. */
+export interface FakeVolume {
+  readonly foldsCase: boolean;
+  readonly foldsUnicode: boolean;
+}
+
+/** A volume that keeps case and normalization: every spelling is a folder of its own. */
+const EXACT_VOLUME: FakeVolume = { foldsCase: false, foldsUnicode: false };
 
 /** A storage tree with the census port over it. */
 export class FakeCensusTree {
@@ -38,6 +48,7 @@ export class FakeCensusTree {
   private readonly failingArchiveRoots = new Set<string>();
   private readonly archives = new Map<string, CensusArchive[]>();
   private readonly ownerList: CensusOwner[] = [];
+  private readonly volumes = new Map<string, FakeVolume>();
 
   /** An owner (a project's name or `_external`) and every root that holds its history now. */
   owner(name: string, ...roots: string[]): this {
@@ -99,17 +110,44 @@ export class FakeCensusTree {
 
   /** A month's archive directly in `root`: a file of `size` bytes, and its entry names as the port yields them. */
   archive(root: string, name: string, entryNames: readonly string[], size = 1000): this {
+    return this.archiveEntries(
+      root,
+      name,
+      entryNames.map((entryName) => ({ name: entryName })),
+      size,
+    );
+  }
+
+  /**
+   * A month's archive directly in `root` whose directory is `entries`, yielded as is (the port gives the directory's own
+   * array, not a copy), so a test can watch when each entry's name is read.
+   */
+  archiveEntries(root: string, name: string, entries: readonly { readonly name: string }[], size = 1000): this {
     const archivePath = path.posix.join(root, name);
     this.file(archivePath, size);
-    this.archivesOf(root).push({ archivePath, entryNames });
+    this.archivesOf(root).push({ archivePath, entries });
     return this;
   }
 
-  /** An archive directly in `root` whose directory can't be read: the port yields it as needing repair. */
+  /** An archive directly in `root` whose directory was read and is broken: the port yields it as damaged. */
   brokenArchive(root: string, name: string, size = 1000): this {
     const archivePath = path.posix.join(root, name);
     this.file(archivePath, size);
-    this.archivesOf(root).push({ archivePath, needsRepair: true });
+    this.archivesOf(root).push({ archivePath, problem: 'damaged' });
+    return this;
+  }
+
+  /** An archive directly in `root` that couldn't be read at all (no permission, a failing disk): the port yields it as unreadable. */
+  unreadableArchive(root: string, name: string, size = 1000): this {
+    const archivePath = path.posix.join(root, name);
+    this.file(archivePath, size);
+    this.archivesOf(root).push({ archivePath, problem: 'unreadable' });
+    return this;
+  }
+
+  /** The volume `root` is on. Without one, a root keeps case and normalization. */
+  volume(root: string, rules: FakeVolume): this {
+    this.volumes.set(root, rules);
     return this;
   }
 
@@ -146,6 +184,14 @@ export class FakeCensusTree {
         }
       },
       archiveIndexes: (root: string) => this.archiveGenerator(root),
+      folderKey: (root: string) => {
+        this.record({ op: 'folderKey', path: root });
+        const rules = this.volumes.get(root) ?? EXACT_VOLUME;
+        return Promise.resolve((folder: string): string => {
+          const normalized = rules.foldsUnicode ? folder.normalize('NFC') : folder;
+          return rules.foldsCase ? normalized.toLowerCase() : normalized;
+        });
+      },
     };
   }
 
@@ -156,6 +202,11 @@ export class FakeCensusTree {
 
   private async *archiveGenerator(root: string): AsyncGenerator<CensusArchive> {
     this.record({ op: 'archiveIndexes', path: root });
+    // As the port says: the archives of a root that can't be listed can't be found either.
+    const code = this.unlistable.get(root);
+    if (code !== undefined) {
+      throw errnoError(code, 'scandir', root);
+    }
     for (const archive of this.archives.get(root) ?? []) {
       this.record({ op: 'archive', path: archive.archivePath });
       yield archive;

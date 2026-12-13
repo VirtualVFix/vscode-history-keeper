@@ -75,7 +75,8 @@ function plantedHarness(zip: PlantedZip): ArchiveHarness {
 /** Counts the history through the store's census port, after clearing the archive port's call record. */
 async function count(h: ArchiveHarness): Promise<NonNullable<Awaited<ReturnType<typeof countHistory>>>> {
   h.archive.files.clearCalls();
-  const result = await countHistory(h.core.censusPort(), { cancel: { cancelled: false } });
+  const cancel = { cancelled: false };
+  const result = await countHistory(h.core.censusSource().open(cancel), { cancel });
   assert.ok(result, 'the count was cancelled');
   return result;
 }

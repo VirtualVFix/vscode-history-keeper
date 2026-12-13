@@ -1,6 +1,6 @@
 // A wrapper of the census port for the integration tests: it counts every call made on the port, and can hold directory
 // listings and stats until released, so a test can stop a count part way and look at what happens after a cancel.
-import type { CensusPort } from '../contracts';
+import type { CensusPort, CensusSource } from '../contracts';
 
 /** A hold on the census port's reads, as the integration tests see it. */
 export interface CensusHold {
@@ -46,6 +46,11 @@ export class CensusProbe {
     };
   }
 
+  /** `source`, each port it opens wrapped by `wrap`. */
+  wrapSource(source: CensusSource): CensusSource {
+    return { open: (cancel) => this.wrap(source.open(cancel)) };
+  }
+
   /** `port`, with its calls counted and its reads held while a hold is on. */
   wrap(port: CensusPort): CensusPort {
     return {
@@ -66,6 +71,10 @@ export class CensusProbe {
       archiveIndexes: (root) => {
         this.calls++;
         return port.archiveIndexes(root);
+      },
+      folderKey: (root) => {
+        this.calls++;
+        return port.folderKey(root);
       },
     };
   }

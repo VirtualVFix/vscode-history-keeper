@@ -14,6 +14,8 @@ export interface BoundaryDeps {
   readonly log: Log;
   /** The storage roots in use, as lexical paths. Read once per operation (see `begin`). */
   roots(): readonly string[];
+  /** The paths already warned about, when the guard shares them with another (a storage count warns once per session, as the store does). */
+  readonly warned?: Set<string>;
 }
 
 /** A path that can't be used: the folder or file at fault, the root it is in, and where it really is (undefined when it can't be resolved). */
@@ -34,14 +36,16 @@ type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
  * every operation: a save lists, reads, writes and purges in one folder and resolves it once.
  */
 export class BoundaryFileSystem implements HistoryFileSystem {
-  private readonly warned = new Set<string>();
+  private readonly warned: Set<string>;
   private folderVerdicts = new Map<string, Promise<Refusal | undefined>>();
   private rootPaths = new Map<string, Promise<string>>();
   private rootList: readonly string[] | undefined;
   /** Paths that a listing showed as plain files since `begin`. */
   private plainFiles = new Set<string>();
 
-  constructor(private readonly deps: BoundaryDeps) {}
+  constructor(private readonly deps: BoundaryDeps) {
+    this.warned = deps.warned ?? new Set();
+  }
 
   /** Starts an operation: forgets what was resolved before, because links may have changed since. */
   begin(): void {

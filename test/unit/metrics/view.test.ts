@@ -6,16 +6,25 @@ import type { CensusCounts, CensusResult } from '../../../src/core/metrics/censu
 import { buildView, type MetricsView } from '../../../src/core/metrics/view';
 
 const STARTED_AT = new Date(2026, 11, 12, 9, 5, 0).getTime();
+/** When the count of `doneView` finished: 14:03:07 local time. */
+const COUNTED_AT = new Date(2026, 11, 12, 14, 3, 7).getTime();
 
 function emptyCounts(): CensusCounts {
   return { files: 0, versions: 0, plainVersions: 0, zippedVersions: 0, bytes: 0, oldest: undefined, newest: undefined };
 }
 
-function census(total: Partial<CensusCounts> = {}, zipsNeedingRepair = 0, ownerNames: readonly string[] = ['app', '_external'], foldersUnreadable = 0): CensusResult {
+function census(
+  total: Partial<CensusCounts> = {},
+  zipsNeedingRepair = 0,
+  ownerNames: readonly string[] = ['app', '_external'],
+  foldersUnreadable = 0,
+  zipsUnreadable = 0,
+): CensusResult {
   return {
     owners: ownerNames.map((name) => ({ name, ...emptyCounts() })),
     total: { ...emptyCounts(), ...total },
     zipsNeedingRepair,
+    zipsUnreadable,
     foldersUnreadable,
   };
 }
@@ -24,8 +33,8 @@ function aggregate(): MetricsAggregate {
   return new MetricsAggregate({ now: () => 0, startedAt: STARTED_AT });
 }
 
-function doneView(activity = aggregate(), result = census()): MetricsView {
-  return buildView({ activity: activity.snapshot(), census: { state: 'done', result } });
+function doneView(activity = aggregate(), result = census(), countedAt = COUNTED_AT): MetricsView {
+  return buildView({ activity: activity.snapshot(), census: { state: 'done', result, countedAt } });
 }
 
 function group(view: MetricsView, title: string): MetricsView['groups'][number] {
@@ -225,5 +234,63 @@ describe('buildView: a count that could not read everything', () => {
 
   it('shows no NaN, undefined or Infinity when the count failed', () => {
     assert.doesNotMatch(JSON.stringify(failedView()), /NaN|undefined|Infinity/);
+  });
+
+  it("HK-72: shows Zips that couldn't be read with their number when the count met any", () => {
+    const unreadable = row(doneView(aggregate(), census({}, 0, ['app'], 0, 2)), 'storage.zipsUnreadable');
+    assert.equal(unreadable.label, "Zips that couldn't be read");
+    assert.equal(numberIn(unreadable.value), 2);
+  });
+
+  it("HK-72: has no Zips that couldn't be read row when every zip was read", () => {
+    assert.ok(!storageIds(doneView()).includes('storage.zipsUnreadable'), storageIds(doneView()).join(', '));
+  });
+
+  it('HK-72: keeps unreadable zips out of Zips that need repair', () => {
+    const view = doneView(aggregate(), census({}, 1, ['app'], 0, 3));
+    assert.equal(numberIn(row(view, 'storage.zipsNeedingRepair').value), 1);
+    assert.equal(numberIn(row(view, 'storage.zipsUnreadable').value), 3);
+  });
+
+  it('HK-72: shows the unreadable zips of the running totals while counting', () => {
+    const view = buildView({ activity: aggregate().snapshot(), census: { state: 'counting', running: census({}, 0, ['app'], 0, 1) } });
+    assert.equal(numberIn(row(view, 'storage.zipsUnreadable').value), 1);
+  });
+});
+
+// HK-71: the page says when the count it shows finished, so a Refresh that finds nothing new still gives a visible
+// answer.
+describe('buildView: when the count finished (HK-71)', () => {
+  function ids(view: MetricsView): string[] {
+    return view.groups.flatMap((candidate) => candidate.rows.map((r) => r.id));
+  }
+
+  it('HK-71: shows Counted at once a count finished', () => {
+    assert.equal(row(doneView(), 'storage.countedAt').label, 'Counted at');
+  });
+
+  it('HK-71: gives the local time the count finished as HH:MM:SS', () => {
+    assert.equal(row(doneView(), 'storage.countedAt').value, '14:03:07');
+  });
+
+  it('HK-71: pads every part of Counted at to two digits', () => {
+    const early = new Date(2026, 11, 12, 7, 4, 9).getTime();
+    assert.equal(row(doneView(aggregate(), census(), early), 'storage.countedAt').value, '07:04:09');
+  });
+
+  it('HK-71: tells two counts a second apart by their Counted at', () => {
+    const first = row(doneView(aggregate(), census(), COUNTED_AT), 'storage.countedAt').value;
+    const second = row(doneView(aggregate(), census(), COUNTED_AT + 1000), 'storage.countedAt').value;
+    assert.notEqual(first, second);
+  });
+
+  it('HK-71: has no Counted at before the first count finished', () => {
+    const view = buildView({ activity: aggregate().snapshot(), census: { state: 'counting' } });
+    assert.ok(!ids(view).includes('storage.countedAt'), ids(view).join(', '));
+  });
+
+  it('HK-71: has no Counted at when the count failed', () => {
+    const view = buildView({ activity: aggregate().snapshot(), census: { state: 'failed' } });
+    assert.ok(!ids(view).includes('storage.countedAt'), ids(view).join(', '));
   });
 });

@@ -27,7 +27,13 @@ export class MetricsSwitch {
       this.current = undefined;
     } else if (this.current === undefined) {
       const aggregate = new MetricsAggregate({ now: this.clocks.now, startedAt: this.clocks.wallClock() });
-      this.current = { aggregate, recorder: this.counting(aggregate) };
+      const session: { readonly aggregate: MetricsAggregate; readonly recorder: MetricsRecorder } = {
+        aggregate,
+        // A recorder is live only while its own session is the current one: work paused across an off (and an on again)
+        // must neither count nor read the clock, and must leave the new session at zero.
+        recorder: this.counting(aggregate, () => this.current?.aggregate === aggregate),
+      };
+      this.current = session;
     }
   }
 
@@ -41,51 +47,63 @@ export class MetricsSwitch {
     return this.callCount;
   }
 
-  /** The aggregate behind a recorder that counts each call it gets. */
-  private counting(inner: MetricsRecorder): MetricsRecorder {
-    const count = (): void => {
+  /** The aggregate behind a recorder that counts each call it gets while `live` says its session is the current one, and does nothing after. */
+  private counting(inner: MetricsRecorder, live: () => boolean): MetricsRecorder {
+    /** Counts the call and says whether to pass it on. */
+    const accept = (): boolean => {
+      if (!live()) {
+        return false;
+      }
       this.callCount++;
+      return true;
     };
     return {
-      now: () => {
-        count();
-        return inner.now();
-      },
+      // 0 without a clock read: the caller only subtracts two answers, and a stale session reports nothing anyway.
+      now: () => (accept() ? inner.now() : 0),
       versionWritten: (event) => {
-        count();
-        inner.versionWritten(event);
+        if (accept()) {
+          inner.versionWritten(event);
+        }
       },
       saveSkipped: (reason, held) => {
-        count();
-        inner.saveSkipped(reason, held);
+        if (accept()) {
+          inner.saveSkipped(reason, held);
+        }
       },
       saveBlocked: (block) => {
-        count();
-        inner.saveBlocked(block);
+        if (accept()) {
+          inner.saveBlocked(block);
+        }
       },
       saveFailed: (held) => {
-        count();
-        inner.saveFailed(held);
+        if (accept()) {
+          inner.saveFailed(held);
+        }
       },
       lockWaited: (ms) => {
-        count();
-        inner.lockWaited(ms);
+        if (accept()) {
+          inner.lockWaited(ms);
+        }
       },
       archiveRewritten: (ms) => {
-        count();
-        inner.archiveRewritten(ms);
+        if (accept()) {
+          inner.archiveRewritten(ms);
+        }
       },
       purgeRan: (ms, deleted) => {
-        count();
-        inner.purgeRan(ms, deleted);
+        if (accept()) {
+          inner.purgeRan(ms, deleted);
+        }
       },
       sweepRan: (ms) => {
-        count();
-        inner.sweepRan(ms);
+        if (accept()) {
+          inner.sweepRan(ms);
+        }
       },
       errorLogged: () => {
-        count();
-        inner.errorLogged();
+        if (accept()) {
+          inner.errorLogged();
+        }
       },
     };
   }

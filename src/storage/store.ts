@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
 import type {
-  CensusPort,
+  CensusSource,
   ContentIdentity,
   HistoryChange,
   HistoryStore,
@@ -17,6 +17,7 @@ import type {
   StorageTarget,
   UnpackReport,
 } from '../contracts';
+import { countEligibilityChange } from '../core/metrics/eligibilityCount';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot, type PlainChangeKind } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
@@ -163,7 +164,13 @@ export class VscodeHistoryStore implements HistoryStore {
     }
     // The writes the core makes report themselves; this reports what the request itself was answered.
     return answer.then((outcome) => {
-      if (!outcome.saved) {
+      if (outcome.saved) {
+        return outcome;
+      }
+      if (outcome.reason === 'eligibilityChanged') {
+        // Counted under the setting that blocks the file now, as the hooks count a block they see themselves.
+        countEligibilityChange(recorder, this.core.currentEligibility(sourcePath), false);
+      } else {
         recorder.saveSkipped(outcome.reason, false);
       }
       return outcome;
@@ -232,12 +239,24 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   sweep(): Promise<void> {
-    return this.timed(() => this.core.sweep(), (recorder, ms) => recorder.sweepRan(ms));
+    // Off: the core's own promise, with no clock read and no wrapper of the store's.
+    if (this.metrics() === undefined) {
+      return this.core.sweep();
+    }
+    // A sweep that skipped every root (archives off) is no sample: its duration would be the time of doing nothing.
+    return this.timed(
+      () => this.core.sweepInspected(),
+      (recorder, ms, inspected) => {
+        if (inspected) {
+          recorder.sweepRan(ms);
+        }
+      },
+    ).then(() => undefined);
   }
 
-  /** The read-only port the storage count walks. */
-  censusPort(): CensusPort {
-    return this.core.censusPort();
+  /** Opens the read-only port each storage count walks. */
+  censusSource(): CensusSource {
+    return this.core.censusSource();
   }
 
   /** `work`'s promise, its duration passed to `report` once it resolves while metrics are on. Off: `work`'s own promise, unwrapped. */

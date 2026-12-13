@@ -28,10 +28,13 @@ export interface MetricsView {
   readonly groups: readonly MetricsViewGroup[];
 }
 
-/** Where the storage count is: running (with its totals so far, once it has any), done, or failed with no numbers to show. */
+/**
+ * Where the storage count is: running (with its totals so far, once it has any), done (`countedAt`, epoch milliseconds,
+ * is when it finished), or failed with no numbers to show.
+ */
 export type CensusState =
   | { readonly state: 'counting'; readonly running?: CensusResult }
-  | { readonly state: 'done'; readonly result: CensusResult }
+  | { readonly state: 'done'; readonly result: CensusResult; readonly countedAt: number }
   | { readonly state: 'failed' };
 
 /** What the view is built from. */
@@ -56,6 +59,8 @@ const KIND_LABELS: Readonly<Record<VersionKind, string>> = {
  */
 const SKIP_LABELS: Record<SkipKey, string> = {
   unchanged: 'Saves skipped, unchanged',
+  superseded: 'Saves skipped, replaced by a newer save',
+  keptMarked: 'Saves skipped, checkpoint kept',
   exclude: 'Saves skipped, excluded',
   excludeDotFiles: 'Saves skipped, dot file',
   enabled: 'Saves skipped, history off',
@@ -106,6 +111,10 @@ function storageRows(census: CensusState): MetricsViewRow[] {
     { id: 'storage.newest', label: 'Newest version', value: formatDate(total.newest) },
     { id: 'storage.zipsNeedingRepair', label: 'Zips that need repair', value: formatCount(result.zipsNeedingRepair) },
   );
+  // Only when a zip couldn't be read: that says nothing about the zip, so it is told apart from one that needs repair.
+  if (result.zipsUnreadable > 0) {
+    rows.push({ id: 'storage.zipsUnreadable', label: "Zips that couldn't be read", value: formatCount(result.zipsUnreadable) });
+  }
   // Only when the count had to leave folders out: the other numbers are then short by what those folders held.
   if (result.foldersUnreadable > 0) {
     rows.push({ id: 'storage.foldersUnreadable', label: "Folders that couldn't be read", value: formatCount(result.foldersUnreadable) });
@@ -113,6 +122,10 @@ function storageRows(census: CensusState): MetricsViewRow[] {
   result.owners.forEach((owner, index) => {
     rows.push({ id: `storage.owner.${index}`, label: owner.name, value: ownerValue(owner) });
   });
+  // The time a finished count ends, so a Refresh that finds nothing new still shows that it ran.
+  if (census.state === 'done') {
+    rows.push({ id: 'storage.countedAt', label: 'Counted at', value: formatTime(new Date(census.countedAt)) });
+  }
   return rows;
 }
 
@@ -195,6 +208,11 @@ function formatDate(time: number | undefined): string {
   }
   const date = new Date(time);
   return `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
+}
+
+/** The local time of day as `HH:MM:SS`. */
+function formatTime(date: Date): string {
+  return `${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:${twoDigits(date.getSeconds())}`;
 }
 
 function twoDigits(value: number): string {

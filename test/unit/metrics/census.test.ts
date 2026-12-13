@@ -211,7 +211,7 @@ describe('countHistory', () => {
     assert.equal(result.total.bytes, 40);
   });
 
-  it('touches nothing on the port but owners, readDirectory, stat and archiveIndexes', async () => {
+  it('touches nothing on the port but owners, readDirectory, stat, archiveIndexes and folderKey', async () => {
     const tree = new FakeCensusTree()
       .owner('app', APP)
       .file(`${APP}/src/a_${T1}.ts`)
@@ -225,7 +225,7 @@ describe('countHistory', () => {
     });
     const result = await countHistory(port, { cancel: { cancelled: false } });
     assert.equal(result?.total.versions, 2);
-    const allowed = ['owners', 'readDirectory', 'stat', 'archiveIndexes'];
+    const allowed = ['owners', 'readDirectory', 'stat', 'archiveIndexes', 'folderKey'];
     assert.deepEqual(
       [...touched].filter((key) => !allowed.includes(key)),
       [],
@@ -447,8 +447,221 @@ describe('countHistory: what it can not read', () => {
     assert.equal(result.total.bytes, 40);
   });
 
-  it('rejects when the zips of a root can not be listed, so the page can show the count failed', async () => {
+  it('HK-66: counts the root as one unreadable folder and finishes when the zips of a root can not be listed', async () => {
     const tree = new FakeCensusTree().owner('app', APP).file(`${APP}/src/a_${T1}.ts`).archive(APP, 'history-2026-10.zip', [`src/a_${T0}.ts`]).failingArchives(APP);
-    await assert.rejects(countHistory(tree.port(), { cancel: { cancelled: false } }), /EIO/);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 1);
+    assert.equal(result.total.plainVersions, 1);
+  });
+});
+
+// HK-66: a storage root that can't be listed is one unreadable folder, whether its owner comes before or after the
+// healthy ones. The port rejects the archive listing of such a root too, and that must not fail the whole count.
+describe('countHistory: a storage root that can not be listed (HK-66)', () => {
+  /** `app` and `_external` with plain and zipped history each, the root of `denied` unreadable. */
+  function deniedTree(denied: 'app' | '_external', first: 'app' | '_external'): FakeCensusTree {
+    const roots = { app: APP, _external: EXTERNAL };
+    const order: ('app' | '_external')[] = first === 'app' ? ['app', '_external'] : ['_external', 'app'];
+    const tree = new FakeCensusTree();
+    for (const name of order) {
+      tree.owner(name, roots[name]);
+    }
+    return tree
+      .file(`${APP}/src/a_${T1}.ts`, 10)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T0}.ts`, `src/b_${T0}.ts`], 100)
+      .file(`${EXTERNAL}/home/x_${T3}.md`, 10)
+      .archive(EXTERNAL, 'history-2026-11.zip', [`home/x_${T2}.md`, `home/y_${T2}.md`], 100)
+      .unreadableFolder(roots[denied]);
+  }
+
+  it('HK-66: finishes with one unreadable folder when the denied root is the first owner', async () => {
+    const result = await counted(deniedTree('app', 'app'));
+    assert.equal(result.foldersUnreadable, 1);
+  });
+
+  it('HK-66: finishes with one unreadable folder when the denied root is the last owner', async () => {
+    const result = await counted(deniedTree('app', '_external'));
+    assert.equal(result.foldersUnreadable, 1);
+  });
+
+  it('HK-66: keeps the plain and zipped totals of the owner after the denied one', async () => {
+    const result = await counted(deniedTree('app', 'app'));
+    const healthy = ownerOf(result, '_external');
+    assert.deepEqual([healthy.plainVersions, healthy.zippedVersions, healthy.files], [1, 2, 2]);
+  });
+
+  it('HK-66: keeps the plain and zipped totals of the owner before the denied one', async () => {
+    const result = await counted(deniedTree('_external', 'app'));
+    const healthy = ownerOf(result, 'app');
+    assert.deepEqual([healthy.plainVersions, healthy.zippedVersions, healthy.files], [1, 2, 2]);
+    assert.equal(result.foldersUnreadable, 1);
+  });
+});
+
+// HK-67: a large zip index is read in bounded batches, with a turn for the event loop and a look at the cancel between
+// them, so one index never holds the extension host and a cancelled count stops inside it.
+describe('countHistory: a large zip index (HK-67)', () => {
+  const ENTRIES = 10_000;
+
+  /** Entries whose `name` getter runs `onRead(index)` each time the census reads a name. */
+  function watchedEntries(onRead: (index: number) => void): { readonly name: string }[] {
+    return Array.from({ length: ENTRIES }, (_, index) => {
+      const name = `src/f${index}_${T1}.ts`;
+      return {
+        get name(): string {
+          onRead(index);
+          return name;
+        },
+      };
+    });
+  }
+
+  it('HK-67: lets a callback queued when the index starts run before the index is done', async () => {
+    let queued = false;
+    let ran = false;
+    let ranBeforeLast: boolean | undefined;
+    const entries = watchedEntries((index) => {
+      if (index === 0 && !queued) {
+        queued = true;
+        setImmediate(() => {
+          ran = true;
+        });
+      }
+      if (index === ENTRIES - 1 && ranBeforeLast === undefined) {
+        ranBeforeLast = ran;
+      }
+    });
+    const tree = new FakeCensusTree().owner('app', APP).archiveEntries(APP, 'history-2026-10.zip', entries);
+    const result = await counted(tree);
+    assert.equal(result.total.zippedVersions, ENTRIES);
+    assert.equal(ranBeforeLast, true, 'the whole index was read without a turn for the event loop');
+  });
+
+  it('HK-67: makes no further port call once cancelled inside an index', async () => {
+    const cancel = { cancelled: false };
+    let cancelledAt = -1;
+    const tree = new FakeCensusTree().owner('app', APP).owner('_external', EXTERNAL).file(`${EXTERNAL}/home/x_${T3}.md`);
+    const entries = watchedEntries((index) => {
+      if (index === 100 && !cancel.cancelled) {
+        cancel.cancelled = true;
+        cancelledAt = tree.calls.length;
+      }
+    });
+    tree.archiveEntries(APP, 'history-2026-10.zip', entries).archive(APP, 'history-2026-11.zip', [`src/g_${T2}.ts`]);
+    const result = await countHistory(tree.port(), { cancel });
+    assert.equal(result, undefined);
+    assert.ok(cancelledAt >= 0, 'the count never read the index');
+    assert.deepEqual(
+      tree.calls.slice(cancelledAt).filter((call) => call.op !== 'owners'),
+      [],
+      'calls after the cancel',
+    );
+  });
+
+  it('HK-67: stops reading the index part way once cancelled inside it', async () => {
+    const cancel = { cancelled: false };
+    let lastRead = -1;
+    const entries = watchedEntries((index) => {
+      lastRead = Math.max(lastRead, index);
+      if (index === 0) {
+        cancel.cancelled = true;
+      }
+    });
+    const tree = new FakeCensusTree().owner('app', APP).archiveEntries(APP, 'history-2026-10.zip', entries);
+    assert.equal(await countHistory(tree.port(), { cancel }), undefined);
+    assert.ok(lastRead < ENTRIES - 1, `the census read all ${ENTRIES} entries after the cancel`);
+  });
+});
+
+// HK-68: files are told apart by folder as the volume of their root names folders (the port's `folderKey`), and by
+// their exact file name. A plain version and an archived one of one source file are one file.
+describe('countHistory: folder names as the volume folds them (HK-68)', () => {
+  const FOLDS_CASE = { foldsCase: true, foldsUnicode: false };
+  const FOLDS_UNICODE = { foldsCase: false, foldsUnicode: true };
+  // `résumé` twice: NFD (e followed by U+0301), as some disks store it, then NFC (U+00E9), as an entry may spell it.
+  const NFD = 'résumé';
+  const NFC = 'résumé';
+
+  it('HK-68: counts a plain version in Src and an archived one in src as one file on a case-folding volume', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .volume(APP, FOLDS_CASE)
+      .file(`${APP}/Src/a_${T2}.ts`)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T1}.ts`]);
+    const result = await counted(tree);
+    assert.equal(result.total.versions, 2);
+    assert.equal(result.total.files, 1);
+  });
+
+  it('HK-68: counts NFD and NFC spellings of one folder as one file on a Unicode-folding volume', async () => {
+    assert.notEqual(NFD, NFC, 'setup: the two spellings are different strings');
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .volume(APP, FOLDS_UNICODE)
+      .file(`${APP}/${NFD}/cv_${T2}.md`)
+      .archive(APP, 'history-2026-10.zip', [`${NFC}/cv_${T1}.md`]);
+    const result = await counted(tree);
+    assert.equal(result.total.versions, 2);
+    assert.equal(result.total.files, 1);
+  });
+
+  it('HK-68: keeps Src and src two files on a case-sensitive volume', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .volume(APP, { foldsCase: false, foldsUnicode: false })
+      .file(`${APP}/Src/a_${T2}.ts`)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T1}.ts`]);
+    assert.equal((await counted(tree)).total.files, 2);
+  });
+
+  it('HK-68: never folds file names: A.txt and a.txt stay two files on a case-folding volume', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .volume(APP, { foldsCase: true, foldsUnicode: true })
+      .file(`${APP}/src/A_${T2}.txt`)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T1}.txt`]);
+    assert.equal((await counted(tree)).total.files, 2);
+  });
+
+  it('HK-68: asks the port for the folder rules of each root it counts', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).owner('_external', EXTERNAL).file(`${APP}/src/a_${T1}.ts`).file(`${EXTERNAL}/home/x_${T3}.md`);
+    await counted(tree);
+    assert.deepEqual([...new Set(tree.pathsOf('folderKey'))].sort(), [EXTERNAL, APP].sort());
+  });
+});
+
+// HK-72: a zip that couldn't be read says nothing about the zip itself, so it is counted apart from one whose directory
+// was read and is broken.
+describe('countHistory: zips that could not be read (HK-72)', () => {
+  it('HK-72: counts an unreadable zip under zipsUnreadable', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).unreadableArchive(APP, 'history-2026-10.zip', 300);
+    const result = await counted(tree);
+    assert.equal(result.zipsUnreadable, 1);
+  });
+
+  it('HK-72: does not count an unreadable zip as one that needs repair', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).unreadableArchive(APP, 'history-2026-10.zip', 300);
+    assert.equal((await counted(tree)).zipsNeedingRepair, 0);
+  });
+
+  it('HK-72: counts a damaged zip under zipsNeedingRepair and not under zipsUnreadable', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).brokenArchive(APP, 'history-2026-10.zip', 300);
+    const result = await counted(tree);
+    assert.deepEqual([result.zipsNeedingRepair, result.zipsUnreadable], [1, 0]);
+  });
+
+  it('HK-72: keeps the size of an unreadable zip and counts the zips beside it', async () => {
+    const tree = new FakeCensusTree()
+      .owner('app', APP)
+      .unreadableArchive(APP, 'history-2026-09.zip', 300)
+      .archive(APP, 'history-2026-10.zip', [`src/a_${T1}.ts`], 200);
+    const result = await counted(tree);
+    assert.equal(result.total.zippedVersions, 1);
+    assert.equal(result.total.bytes, 500);
+  });
+
+  it('HK-72: reports no unreadable zip when every zip was read', async () => {
+    const tree = new FakeCensusTree().owner('app', APP).archive(APP, 'history-2026-10.zip', [`src/a_${T1}.ts`]);
+    assert.equal((await counted(tree)).zipsUnreadable, 0);
   });
 });

@@ -4,8 +4,10 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { commands, ConfigurationTarget, Range, TabInputWebview, Uri, window, workspace } from 'vscode';
+import { commands, ConfigurationTarget, Range, TabInputWebview, Uri, ViewColumn, window, workspace } from 'vscode';
+import type { HistoryStore } from '../../../src/contracts';
 import { formatTimestamp } from '../../../src/core/storage/names';
+import type { MetricsPanelTestHooks } from '../../../src/metrics';
 import { Cleanup, closeAllEditors, editAndSave, sleep, versionsOf } from '../hooks/helpers';
 import { hooksFile } from '../hooks/scenario';
 import { archivedAt } from '../storage/archiveHelpers';
@@ -18,6 +20,7 @@ import {
   metricsFixture,
   openPanel,
   recount,
+  rowOf,
   setMetrics,
   SHOW_METRICS,
   storageCounts,
@@ -366,5 +369,91 @@ describe('metrics page', () => {
     await editAndSave(hooks, newFile('metrics-on', 'on disk\n'), 'saved\n');
 
     assert.ok(metrics.recorderCalls() > before, `recorder calls stayed at ${before}`);
+  });
+
+  // HK-71: Refresh always gets a visible answer, also when the count finds nothing new and ends between two ticks, and
+  // the page still gets at most one update a second while visible, across hide and reveal.
+  describe('Refresh and the rate of posts (HK-71)', () => {
+    /** Waits until a whole tick passes with no post, so later posts come from what the test does. */
+    async function quiet(panel: MetricsPanelTestHooks): Promise<void> {
+      await waitUntil(
+        async () => {
+          const before = panel.posts();
+          await sleep(1200);
+          return panel.posts() === before;
+        },
+        'the page to stop posting',
+        10000,
+      );
+    }
+
+    /** Hides the page: opens `file` in the editor group the page is in. */
+    async function hidePanelBehind(panel: MetricsPanelTestHooks, file: string): Promise<void> {
+      await window.showTextDocument(await workspace.openTextDocument(Uri.file(file)), { viewColumn: ViewColumn.Active, preview: false });
+      await waitUntil(() => !panel.visible, 'the page to hide');
+    }
+
+    /** Keeps the activity changing until `deadline` (epoch ms): a checkpoint of `file` every 150 ms, each a version written. */
+    async function keepWriting(store: HistoryStore, file: string, deadline: number): Promise<void> {
+      for (let n = 0; Date.now() < deadline; n++) {
+        await store.saveVersion(file, { kind: 'checkpoint', force: true, content: new TextEncoder().encode(`checkpoint ${n}\n`) });
+        const left = deadline - Date.now();
+        if (left > 0) {
+          await sleep(Math.min(150, left));
+        }
+      }
+    }
+
+    it('HK-71: answers Refresh on an unchanged storage with a post of the finished count within 2 seconds', async () => {
+      const { metrics } = fixture;
+      await withoutDiskCapture();
+      await setMetrics(cleanup, true);
+      const panel = await openPanel(metrics);
+      await firstCount(panel);
+      await quiet(panel);
+      const before = panel.posts();
+
+      panel.refresh();
+
+      await waitUntil(
+        () => panel.posts() > before && panel.snapshot()?.counting === false && rowOf(panel.snapshot(), 'storage.countedAt') !== undefined,
+        `a post of the finished count after Refresh (posts ${before} -> ${panel.posts()})`,
+        2000,
+      );
+    });
+
+    it('HK-71: posts nothing while the page is hidden, though the activity changes', async () => {
+      const { store, metrics } = fixture;
+      await withoutDiskCapture();
+      await setMetrics(cleanup, true);
+      const file = newFile('metrics-hidden', 'on disk\n');
+      const panel = await openPanel(metrics);
+      await firstCount(panel);
+      await hidePanelBehind(panel, file);
+      const before = panel.posts();
+
+      await keepWriting(store, file, Date.now() + 2500);
+
+      assert.equal(panel.posts(), before, 'posts to the hidden page');
+    });
+
+    it('HK-71: keeps at most one post a second after a reveal, plus the one the reveal forces', async () => {
+      const { store, metrics } = fixture;
+      await withoutDiskCapture();
+      await setMetrics(cleanup, true);
+      const file = newFile('metrics-reveal', 'on disk\n');
+      const panel = await openPanel(metrics);
+      await firstCount(panel);
+      await hidePanelBehind(panel, file);
+      const before = panel.posts();
+      const deadline = Date.now() + 3000;
+
+      await openPanel(metrics);
+      await keepWriting(store, file, deadline);
+
+      const posted = panel.posts() - before;
+      assert.ok(posted >= 1, 'the reveal posted nothing');
+      assert.ok(posted <= 4, `${posted} posts in the 3 seconds after the reveal`);
+    });
   });
 });

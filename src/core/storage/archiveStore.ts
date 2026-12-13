@@ -2,7 +2,7 @@
 // leaves them. It wraps the layer's port in the boundary guard, finds the rules of each volume once, and keeps the
 // baselines that tell a watcher event what changed in an archive since the store last looked.
 import type { PlatformPath } from 'node:path';
-import type { CensusArchive, ContentIdentity, Log, RecorderSource } from '../../contracts';
+import type { CensusArchive, CensusCancel, ContentIdentity, Log, RecorderSource } from '../../contracts';
 import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '../../model';
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
@@ -250,9 +250,32 @@ function signaturesOf(entries: readonly ArchiveEntry[]): Map<string, string> {
   return new Map(entries.map((entry) => [entry.name, `${entry.crc32}:${entry.size}`]));
 }
 
+/** What a storage count's archive port and retry wait throw once the count is cancelled: no archive read starts after it. */
+class CensusCancelled extends Error {
+  constructor() {
+    super('The storage count was cancelled');
+    this.name = 'CensusCancelled';
+  }
+}
+
+/** `files` with every call refused once `cancel` is set, so a cancelled count starts no read, whatever layer asks for it. */
+function stoppedBy(files: ArchiveFiles, cancel: CensusCancel): ArchiveFiles {
+  return new Proxy(files, {
+    get(target, property) {
+      const member: unknown = Reflect.get(target, property, target);
+      if (typeof member !== 'function') {
+        return member;
+      }
+      return (...args: unknown[]): Promise<unknown> => (cancel.cancelled ? Promise.reject(new CensusCancelled()) : (Reflect.apply(member, target, args) as Promise<unknown>));
+    },
+  });
+}
+
 /** The archives of the store's storage roots, read and written through the archive layer. */
 export class ArchiveStore {
   private readonly guard: GuardedArchiveFiles;
+  /** The paths the archive guards warned about, the store's and every count's: a refused path warns once per session. */
+  private readonly guardWarned = new Set<string>();
   private readonly archives: Archives;
   private shuttingDown = false;
   /** The archives whose lock timed out after `beginShutdown`: no more waits on them in the drain. */
@@ -271,7 +294,7 @@ export class ArchiveStore {
   constructor(private readonly deps: ArchiveStoreDeps) {
     const { config } = deps;
     this.tunables = { ...ARCHIVE_TUNABLES, ...config.tunables };
-    this.guard = new GuardedArchiveFiles({ files: config.files, fs: deps.rawFs, path: deps.path, log: deps.log, roots: deps.roots });
+    this.guard = new GuardedArchiveFiles({ files: config.files, fs: deps.rawFs, path: deps.path, log: deps.log, roots: deps.roots, warned: this.guardWarned });
     this.archives = new Archives({
       files: this.guard,
       host: config.host,
@@ -318,10 +341,10 @@ export class ArchiveStore {
   // Reading
 
   /** The archive files of `storageRoot` and the folders there that are named like one. */
-  private async layoutOf(storageRoot: string): Promise<RootLayout> {
+  private async layoutOf(storageRoot: string, listing: HistoryFileSystem = this.deps.fs): Promise<RootLayout> {
     const archives: ArchiveRef[] = [];
     const folders = new Set<string>();
-    for (const [name, type] of await this.deps.fs.readDirectory(storageRoot)) {
+    for (const [name, type] of await listing.readDirectory(storageRoot)) {
       const parsed = parseArchiveFileName(name);
       if (parsed === undefined) {
         continue;
@@ -342,22 +365,57 @@ export class ArchiveStore {
   }
 
   /**
-   * The archives directly in `storageRoot` for the storage count, one at a time as entry names. Read-only: each
-   * directory is read lock-free, never rebuilt or recovered, and nothing is logged. An archive whose directory can't be
-   * read is yielded as needing repair. One that went missing since the listing is left out.
+   * The archives of one storage count: `archiveIndexes(root)` lists the archives directly in a root, one at a time, with
+   * each directory's own entry array. Everything is the count's own, so it shares no decision with the store's
+   * operations: a new archive guard (its refusals are logged once per session through the store's shared set), a new
+   * read-only `Archives` with its own directory cache and no metrics, and `listing` to find the archives of a root. Each
+   * directory is read lock-free, never rebuilt or recovered. An archive whose read failed is yielded as `damaged` (its
+   * directory was read and is broken) or `unreadable` (the file couldn't be read, or the guard refused it). One that went
+   * missing since the listing is left out. A root that can't be listed rejects. Once `cancel` is set the generator ends
+   * without a further read: the guard and the retry wait of the host both stop at it.
    */
-  async *archiveIndexes(storageRoot: string): AsyncGenerator<CensusArchive> {
-    for (const { archivePath } of await this.archivesIn(storageRoot)) {
+  censusArchives(listing: HistoryFileSystem, cancel: CensusCancel): (storageRoot: string) => AsyncGenerator<CensusArchive> {
+    const { config, rawFs, path, log } = this.deps;
+    const guard = new GuardedArchiveFiles({ files: config.files, fs: rawFs, path, log, roots: this.deps.roots, warned: this.guardWarned });
+    const host: ArchiveHost = {
+      pid: config.host.pid,
+      host: config.host.host,
+      isAlive: (pid) => config.host.isAlive(pid),
+      now: () => config.host.now(),
+      every: (ms, tick) => config.host.every(ms, tick),
+      token: () => config.host.token(),
+      sleep: async (ms) => {
+        await config.host.sleep(ms);
+        if (cancel.cancelled) {
+          throw new CensusCancelled();
+        }
+      },
+    };
+    const reader = new Archives({ files: stoppedBy(guard, cancel), host, log, ...(config.tunables === undefined ? {} : { tunables: config.tunables }) });
+    return (storageRoot) => this.censusIndexes(reader, listing, cancel, storageRoot);
+  }
+
+  /** The archives of `storageRoot` as one count reads them with `reader`: see `censusArchives`. */
+  private async *censusIndexes(reader: Archives, listing: HistoryFileSystem, cancel: CensusCancel, storageRoot: string): AsyncGenerator<CensusArchive> {
+    const { archives } = await this.layoutOf(storageRoot, listing);
+    for (const { archivePath } of archives) {
+      if (cancel.cancelled) {
+        return;
+      }
+      let found: CensusArchive | undefined;
       try {
-        const directory = await this.archives.read(archivePath);
-        if (directory !== undefined) {
-          yield { archivePath, entryNames: directory.entries.map((entry) => entry.name) };
-        }
+        const directory = await reader.read(archivePath);
+        found = directory === undefined ? undefined : { archivePath, entries: directory.entries };
       } catch (error) {
-        if (!(error instanceof ArchiveError)) {
-          throw error;
+        // A cancel surfaces as any error of the port or the retry wait: it ends the count's listing quietly.
+        if (cancel.cancelled) {
+          return;
         }
-        yield { archivePath, needsRepair: true };
+        // A refusal of the guard is an `io` error too: nothing says the zip itself is broken.
+        found = { archivePath, problem: error instanceof ArchiveError && error.kind !== 'io' ? 'damaged' : 'unreadable' };
+      }
+      if (found !== undefined) {
+        yield found;
       }
     }
   }
