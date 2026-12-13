@@ -274,6 +274,33 @@ function runReleaseScript(text: string): ScriptRelease | undefined {
   }
 }
 
+/** The settings of the release that brought the dot rule, the new default excludes and the metrics page. */
+const FEATURE_SETTINGS = ['`historyKeeper.exclude`', '`historyKeeper.excludeDotFiles`', '`historyKeeper.includeDotFiles`', '`historyKeeper.metrics.enabled`'];
+
+/**
+ * Whether the release that carries the dot-file settings and the metrics page is in `text`, one line per problem
+ * (HK-60). It is the first section after Links, `## Unreleased` or a version, that names all four settings. While it is
+ * `## Unreleased`, the notes the release script writes for it must name them too; `release` is that run, made here when
+ * left out. Once it is a version section, a later `## Unreleased` holds other work and isn't asked about them.
+ */
+function featureReleaseProblems(text: string, release: ScriptRelease | undefined = undefined): string[] {
+  const home = sectionsAfterLinks(text).find(
+    (section) =>
+      (section.name === 'Unreleased' || versionParts(section.name) !== undefined) && FEATURE_SETTINGS.every((setting) => section.body.includes(setting)),
+  );
+  if (home === undefined) {
+    return [`no ## Unreleased or version section names all of ${FEATURE_SETTINGS.join(', ')}`];
+  }
+  if (home.name !== 'Unreleased') {
+    return [];
+  }
+  const run = release ?? runReleaseScript(text);
+  if (run === undefined) {
+    return ['the release script did not run on ## Unreleased'];
+  }
+  return FEATURE_SETTINGS.filter((setting) => !run.notes.includes(setting)).map((setting) => `the release notes don't name ${setting}`);
+}
+
 /**
  * What the release got wrong when it promoted `before`'s `## Unreleased`, one line per problem (HK-60). The new version
  * section must be the first after Links and hold the whole Unreleased body, the notes must be that body, and every
@@ -341,14 +368,8 @@ describe('CHANGELOG: dot files and the default excludes', () => {
     assert.deepEqual(promotionProblems(before, release), []);
   });
 
-  it('HK-60: the release notes carry both unreleased features, the dot-file settings and the metrics page (skipped without ## Unreleased)', function () {
-    const release = runReleaseScript(changelog());
-    if (release === undefined) {
-      this.skip();
-    }
-    for (const setting of ['`historyKeeper.exclude`', '`historyKeeper.excludeDotFiles`', '`historyKeeper.includeDotFiles`', '`historyKeeper.metrics.enabled`']) {
-      assert.ok(release.notes.includes(setting), `the release notes don't name ${setting}`);
-    }
+  it('HK-60: the release that carries the dot-file settings and the metrics page names all four, and its notes keep them while it is ## Unreleased', () => {
+    assert.deepEqual(featureReleaseProblems(changelog()), []);
   });
 
   it('HK-60: finds the dot-file entries in ## 0.3.0 right after the release, with no ## Unreleased', () => {
@@ -434,6 +455,40 @@ describe('HK-60: what the release script promotes', () => {
     const release = runReleaseScript(BEFORE);
     assert.ok(release, 'setup: the sample has ## Unreleased');
     assert.match(promotionProblems(BEFORE, { ...release, changelog: BEFORE }).join('\n'), /the first section after Links is ## Unreleased, not ## 0\.3\.0/);
+  });
+});
+
+describe('HK-60: the release that carries the dot-file settings and the metrics page', () => {
+  const FEATURES = [
+    '- Changed the default of `historyKeeper.exclude`.',
+    '- Added `historyKeeper.excludeDotFiles` and `historyKeeper.includeDotFiles`.',
+    '- Added a metrics page behind `historyKeeper.metrics.enabled`.',
+  ];
+
+  it('HK-60: accepts the features in ## Unreleased, before their release', () => {
+    assert.deepEqual(featureReleaseProblems(sample('## Unreleased', ...FEATURES, '', '## 0.2.1', '- Fixed.')), []);
+  });
+
+  it('HK-60: accepts the features in ## 0.3.0 right after their release, with no ## Unreleased', () => {
+    assert.deepEqual(featureReleaseProblems(sample('## 0.3.0', ...FEATURES, '', '## 0.2.1', '- Fixed.')), []);
+  });
+
+  it('HK-60 control: accepts a next ## Unreleased with unrelated entries above the ## 0.3.0 that carries the features', () => {
+    const text = sample('## Unreleased', '- Fixed something else.', '', '## 0.3.0', ...FEATURES, '', '## 0.2.1', '- Fixed.');
+    assert.deepEqual(featureReleaseProblems(text), []);
+  });
+
+  it('HK-60 control: rejects a CHANGELOG where no section names all four settings', () => {
+    const text = sample('## Unreleased', FEATURES[0] ?? '', FEATURES[1] ?? '', '', '## 0.2.1', '- Fixed.');
+    assert.match(featureReleaseProblems(text).join('\n'), /no ## Unreleased or version section names all of/);
+  });
+
+  it('HK-60 control: rejects release notes of ## Unreleased that lost the metrics setting', () => {
+    const text = sample('## Unreleased', ...FEATURES, '', '## 0.2.1', '- Fixed.');
+    const release = runReleaseScript(text);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const notes = release.notes.replace('`historyKeeper.metrics.enabled`', 'the setting');
+    assert.match(featureReleaseProblems(text, { ...release, notes }).join('\n'), /the release notes don't name `historyKeeper\.metrics\.enabled`/);
   });
 });
 
