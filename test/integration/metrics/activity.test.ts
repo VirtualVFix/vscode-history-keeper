@@ -1,11 +1,12 @@
 // The Activity numbers of the metrics page for saves that keep nothing (HK-69) and for Refresh's sweep (HK-73). Each
 // save that ends without a version counts once, under the reason that ended it: a file gone before the hooks looked
-// at it, a file excluded while its save waited, or bytes a later save replaced before they were read. Restore's own
-// save of the file it restored stays uncounted. Refresh adds a sweep sample only when the sweep looked at a root.
+// at it, a file excluded while its save waited, or bytes a later save or another program replaced before they were
+// read. Restore's own save of the file it restored stays uncounted. A save that began before metrics went off and on
+// again counts nothing in the new session (HK-70). Refresh adds a sweep sample only when the sweep looked at a root.
 //
 // The races are made deterministic by holding one step until the test lets it go: the hooks' first `workspace.fs.stat`
-// of the saved file (through `replaceWorkspaceFs`, which the hooks' file access reads at each call), or the store's
-// `saveVersion` for the file (through `cleanup.store`). No sleep waits for an order.
+// or `workspace.fs.readFile` of the saved file (through `replaceWorkspaceFs`, which the hooks' file access reads at
+// each call), or the store's `saveVersion` for the file (through `cleanup.store`). No sleep waits for an order.
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { commands, Range, Uri, window, workspace, type FileStat } from 'vscode';
@@ -117,8 +118,18 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
   }
 
   /**
-   * Holds the first `workspace.fs.stat` of `path` made while the file holds `text`: the look the hooks start in the
-   * save event of that text. A stat of the file before VS Code wrote `text`, or after it changed again, passes.
+   * Whether the `workspace.fs` call running now comes from the hooks' read of a saved file. The replacement serves every
+   * caller: the History view stats the active file after a save too (whether it is gone), and once that view exists it
+   * can get there first, take a one-shot hold, and leave the hooks' own look unheld (seen in grouped runs).
+   */
+  function fromHooksRead(): boolean {
+    return (new Error().stack ?? '').includes('readSavedRevision');
+  }
+
+  /**
+   * Holds the first `workspace.fs.stat` of `path` that the hooks make while the file holds `text`: the look they start in
+   * the save event of that text. Any other caller's stat, and a stat before VS Code wrote `text` or after it changed
+   * again, passes.
    */
   function holdStatOfSaved(path: string, text: string): Hold {
     let release: () => void = () => undefined;
@@ -132,7 +143,7 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     let used = false;
     replaceWorkspaceFs(cleanup, (real) => ({
       stat: async (uri: Uri): Promise<FileStat> => {
-        if (!used && uri.scheme === 'file' && uri.fsPath === path && holdsText(path, text)) {
+        if (!used && uri.scheme === 'file' && uri.fsPath === path && fromHooksRead() && holdsText(path, text)) {
           used = true;
           reach();
           await released;
@@ -142,6 +153,42 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     }));
     openGate = () => release();
     return { reached, release: () => release() };
+  }
+
+  /**
+   * Holds the first `workspace.fs.readFile` of `path` that the hooks make while the file holds `text`: their read of the
+   * bytes of that save, after their first stat and before their second. Any other caller's read passes.
+   */
+  function holdReadOfSaved(path: string, text: string): Hold {
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reach: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => {
+      reach = resolve;
+    });
+    let used = false;
+    replaceWorkspaceFs(cleanup, (real) => ({
+      readFile: async (uri: Uri): Promise<Uint8Array> => {
+        if (!used && uri.scheme === 'file' && uri.fsPath === path && fromHooksRead() && holdsText(path, text)) {
+          used = true;
+          reach();
+          await released;
+        }
+        return real.readFile(uri);
+      },
+    }));
+    openGate = () => release();
+    return { reached, release: () => release() };
+  }
+
+  /** Turns metrics off and on again, and waits until the page's numbers are a new session's. */
+  async function restartMetrics(): Promise<void> {
+    await setMetrics(cleanup, false);
+    await waitFor(() => fixture.metrics.activity() === undefined, 'metrics to go off', REACH_MS);
+    await setMetrics(cleanup, true);
+    await waitFor(() => fixture.metrics.activity() !== undefined, 'metrics to come back on', REACH_MS);
   }
 
   /** Holds the store's saves of `path` until opened, recording the requests and the answers. */
@@ -243,6 +290,66 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     const kept = await Promise.all((await versionsOf(fixture.store, file)).map((version) => versionText(fixture.store, version)));
     assert.deepEqual(kept, [second], 'setup: the saves did not keep the second save alone');
     assert.deepEqual({ superseded: skipped('superseded'), total: skippedTotal() }, { superseded: before.superseded + 1, total: before.total + 1 });
+  });
+
+  it('HK-69: counts a save whose file another program wrote while the hooks read it under superseded', async () => {
+    await onlyTestSaves();
+    const text = 'saved, then overwritten during the read ✓\n';
+    const file = newFile('hk69-outside', 'on disk\n');
+    const hold = holdReadOfSaved(file, text);
+    const before = { superseded: skipped('superseded'), total: skippedTotal() };
+
+    await editAndSaveHeld(file, text);
+    await within(hold.reached, REACH_MS, "setup not reached: the hooks' read of the saved file");
+    // Another length, so the hooks' second stat tells the change apart whatever the mtime resolution.
+    fs.writeFileSync(file, 'written by another program while the hooks read the save, a longer text ✓\n');
+    hold.release();
+    await fixture.hooks.idle();
+
+    assert.deepEqual({ superseded: skipped('superseded'), total: skippedTotal() }, { superseded: before.superseded + 1, total: before.total + 1 });
+    // Nothing was kept, and the other program's bytes are what the file holds.
+    assert.equal((await versionsOf(fixture.store, file)).length, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'written by another program while the hooks read the save, a longer text ✓\n');
+  });
+
+  it('HK-70: counts nothing in a new session for a save that started before metrics went off and on, its file gone meanwhile', async () => {
+    await onlyTestSaves();
+    const text = 'saved in the old session ✓\n';
+    const file = newFile('hk70-missing', 'on disk\n');
+    const hold = holdStatOfSaved(file, text);
+
+    await editAndSaveHeld(file, text);
+    await within(hold.reached, REACH_MS, "setup not reached: the hooks' look at the saved file");
+    await restartMetrics();
+    fs.rmSync(file);
+    const calls = fixture.metrics.recorderCalls();
+    hold.release();
+    await fixture.hooks.idle();
+
+    assert.deepEqual({ missing: skipped('missing'), total: skippedTotal(), calls: fixture.metrics.recorderCalls() }, { missing: 0, total: 0, calls });
+  });
+
+  it('HK-70: counts nothing in a new session for a save that started before metrics went off and on, its file excluded meanwhile', async () => {
+    await onlyTestSaves();
+    const prefix = 'hk70-excluded';
+    const text = 'saved in the old session ✓\n';
+    const file = newFile(prefix, 'on disk\n');
+    const hold = holdStatOfSaved(file, text);
+
+    await editAndSaveHeld(file, text);
+    await within(hold.reached, REACH_MS, "setup not reached: the hooks' look at the saved file");
+    await restartMetrics();
+    await excludeByPrefix(prefix);
+    hold.release();
+    await fixture.hooks.idle();
+
+    assert.equal((await versionsOf(fixture.store, file)).length, 0, 'setup: the save of the excluded file was kept');
+    assert.deepEqual({ exclude: skipped('exclude'), total: skippedTotal() }, { exclude: 0, total: 0 });
+
+    // A save that starts in the new session counts there: the hooks use that session's recorder.
+    await editAndSaveHeld(file, 'saved in the new session ✓\n');
+    await fixture.hooks.idle();
+    assert.deepEqual({ exclude: skipped('exclude'), total: skippedTotal() }, { exclude: 1, total: 1 });
   });
 
   it("HK-69: counts no skip for Restore's own save of the file it restored", async () => {

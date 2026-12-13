@@ -59,8 +59,10 @@ const KIND_LABELS: Readonly<Record<VersionKind, string>> = {
  */
 const SKIP_LABELS: Record<SkipKey, string> = {
   unchanged: 'Saves skipped, unchanged',
-  superseded: 'Saves skipped, replaced by a newer save',
-  keptMarked: 'Saves skipped, checkpoint kept',
+  // A later save or any other write during the read: the bytes read may not be the save's own.
+  superseded: 'Saves skipped, file changed again before it was read',
+  // A held write whose second holds a version that is not plain: a checkpoint, note, original, before-restore or an agent's.
+  keptMarked: 'Saves skipped, kept a protected version',
   exclude: 'Saves skipped, excluded',
   excludeDotFiles: 'Saves skipped, dot file',
   enabled: 'Saves skipped, history off',

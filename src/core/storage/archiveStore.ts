@@ -7,7 +7,8 @@ import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
 import { parseArchiveFileName } from '../archive/names';
-import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
+import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHandle, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
+import { exceedsReadLimits } from '../archive/reader';
 import { readCapsOf } from '../archive/writeSupport';
 import { isPlainRequest } from '../rules/versionWindow';
 import { GuardedArchiveFiles } from './archiveBoundary';
@@ -258,17 +259,40 @@ class CensusCancelled extends Error {
   }
 }
 
-/** `files` with every call refused once `cancel` is set, so a cancelled count starts no read, whatever layer asks for it. */
+/**
+ * `files` with every call refused once `cancel` is set, so a cancelled count starts no read, whatever layer asks for it.
+ * The handles its calls return are stopped the same way, except `close`: a handle that was opened is always released.
+ */
 function stoppedBy(files: ArchiveFiles, cancel: CensusCancel): ArchiveFiles {
-  return new Proxy(files, {
-    get(target, property) {
-      const member: unknown = Reflect.get(target, property, target);
-      if (typeof member !== 'function') {
-        return member;
-      }
-      return (...args: unknown[]): Promise<unknown> => (cancel.cancelled ? Promise.reject(new CensusCancelled()) : (Reflect.apply(member, target, args) as Promise<unknown>));
-    },
+  const guarded = <Args extends unknown[], Result>(call: (...args: Args) => Promise<Result>): ((...args: Args) => Promise<Result>) => {
+    return (...args) => (cancel.cancelled ? Promise.reject(new CensusCancelled()) : call(...args));
+  };
+  const handleOf = (handle: ArchiveHandle): ArchiveHandle => ({
+    path: handle.path,
+    stamp: guarded(() => handle.stamp()),
+    read: guarded((position: number, length: number) => handle.read(position, length)),
+    write: guarded((position: number, data: Uint8Array) => handle.write(position, data)),
+    truncate: guarded((length: number) => handle.truncate(length)),
+    sync: guarded(() => handle.sync()),
+    close: () => handle.close(),
   });
+  const opened = async (open: Promise<ArchiveHandle>): Promise<ArchiveHandle> => handleOf(await open);
+  return {
+    openRead: guarded(async (path: string) => {
+      const handle = await files.openRead(path);
+      return handle === undefined ? undefined : handleOf(handle);
+    }),
+    openWrite: guarded((path: string) => opened(files.openWrite(path))),
+    createExclusive: guarded((path: string, data?: Uint8Array) => opened(files.createExclusive(path, data))),
+    stamp: guarded((path: string) => files.stamp(path)),
+    readSmall: guarded((path: string, max: number) => files.readSmall(path, max)),
+    rename: guarded((from: string, to: string) => files.rename(from, to)),
+    link: guarded((existing: string, newPath: string) => files.link(existing, newPath)),
+    unlink: guarded((path: string) => files.unlink(path)),
+    touch: guarded((path: string, timeMs: number) => files.touch(path, timeMs)),
+    list: guarded((folder: string) => files.list(folder)),
+    syncFolder: guarded((folder: string) => files.syncFolder(folder)),
+  };
 }
 
 /** The archives of the store's storage roots, read and written through the archive layer. */
@@ -411,8 +435,10 @@ export class ArchiveStore {
         if (cancel.cancelled) {
           return;
         }
-        // A refusal of the guard is an `io` error too: nothing says the zip itself is broken.
-        found = { archivePath, problem: error instanceof ArchiveError && error.kind !== 'io' ? 'damaged' : 'unreadable' };
+        // A refusal of the guard is an `io` error too: nothing says the zip itself is broken. A directory over the read caps
+        // is `broken` to the store, but it may be a whole zip we only won't take in.
+        const damaged = error instanceof ArchiveError && error.kind !== 'io' && !exceedsReadLimits(error);
+        found = { archivePath, problem: damaged ? 'damaged' : 'unreadable' };
       }
       if (found !== undefined) {
         yield found;

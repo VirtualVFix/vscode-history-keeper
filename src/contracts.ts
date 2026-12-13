@@ -80,8 +80,9 @@ export type SkipReason =
 
 /**
  * Why a save kept nothing, as the metrics page counts it: the store's answers, and two decisions that never reach one.
- * `superseded`: the hooks dropped a save whose bytes a newer save (or another change) replaced before they were read.
- * `keptMarked`: a held write found a version of its second that is not plain (a checkpoint, a note) and kept it.
+ * `superseded`: the hooks dropped a save whose bytes changed on disk before they were read, by a later save or another write.
+ * `keptMarked`: a held write found a version of its second that is not a plain save (a checkpoint, a note, an original, a
+ * copy kept before a restore, an agent's version) and kept it.
  */
 export type MetricsSkipReason = SkipReason | 'superseded' | 'keptMarked';
 

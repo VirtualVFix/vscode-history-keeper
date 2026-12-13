@@ -141,6 +141,18 @@ describe('buildView', () => {
     assert.equal(numberIn(row(view, 'activity.skipped.exclude').value), 1);
   });
 
+  it('HK-69: labels the superseded row as a save skipped because the file changed again before it was read', () => {
+    const recorder = aggregate();
+    recorder.saveSkipped('superseded', false);
+    assert.equal(row(doneView(recorder), 'activity.skipped.superseded').label, 'Saves skipped, file changed again before it was read');
+  });
+
+  it('HK-69: labels the keptMarked row as a save skipped that kept a protected version', () => {
+    const recorder = aggregate();
+    recorder.saveSkipped('keptMarked', true);
+    assert.equal(row(doneView(recorder), 'activity.skipped.keptMarked').label, 'Saves skipped, kept a protected version');
+  });
+
   it('says the percentiles come from the last 1,024 writes', () => {
     assert.match(JSON.stringify(group(doneView(), 'Write speed')), /last 1,024/);
   });
