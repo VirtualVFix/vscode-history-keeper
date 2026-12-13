@@ -78,6 +78,13 @@ export type SkipReason =
   /** Held until the end of `mergeWindow`, then written. */
   | 'deferred';
 
+/**
+ * Why a save kept nothing, as the metrics page counts it: the store's answers, and two decisions that never reach one.
+ * `superseded`: the hooks dropped a save whose bytes a newer save (or another change) replaced before they were read.
+ * `keptMarked`: a held write found a version of its second that is not plain (a checkpoint, a note) and kept it.
+ */
+export type MetricsSkipReason = SkipReason | 'superseded' | 'keptMarked';
+
 /** Where the store and the hooks report their work for the metrics page. Exists only while `historyKeeper.metrics.enabled` is on. */
 export interface MetricsRecorder {
   /** Monotonic milliseconds (`performance.now`), for the durations reported below. */
@@ -85,7 +92,7 @@ export interface MetricsRecorder {
   /** A version was written, by a request or by a held request at the end of its window. `bytes` is the version's size. */
   versionWritten(event: { kind: VersionKind; held: boolean; archived: boolean; ms: number; bytes: number; purged: number }): void;
   /** A save kept nothing: `deferred` for a request held for its window, `held` for a held request whose write kept nothing. */
-  saveSkipped(reason: SkipReason, held: boolean): void;
+  saveSkipped(reason: MetricsSkipReason, held: boolean): void;
   /** The hooks stopped a save before it reached the store. */
   saveBlocked(block: Exclude<HistoryEligibility, 'allowed'>): void;
   /** A version write threw. */
@@ -267,21 +274,43 @@ export interface CensusOwner {
   readonly roots: readonly string[];
 }
 
-/** One archive as the storage count reads it: the names of its entries, or that its directory can't be read. */
+/**
+ * One archive as the storage count reads it: its entries (the directory's own list, not a copy), or why they can't be
+ * counted. `damaged`: the directory was read and is broken, so the zip needs repair. `unreadable`: it couldn't be read at
+ * all (no permission, a failing disk, a refused path), which says nothing about the zip itself.
+ */
 export type CensusArchive =
-  | { readonly archivePath: string; readonly needsRepair?: false; readonly entryNames: readonly string[] }
-  | { readonly archivePath: string; readonly needsRepair: true };
+  | { readonly archivePath: string; readonly problem?: undefined; readonly entries: readonly { readonly name: string }[] }
+  | { readonly archivePath: string; readonly problem: 'damaged' | 'unreadable' };
 
-/** What the storage count may use: read-only, so counting never changes what is stored. */
+/** Set `cancelled` to stop a storage count: no read of the census port starts after it. */
+export interface CensusCancel {
+  readonly cancelled: boolean;
+}
+
+/**
+ * What one storage count may use: read-only, so counting never changes what is stored. Each port has its own boundary
+ * decisions, made fresh for its count and never shared with the store's operations.
+ */
 export interface CensusPort {
   /** Every open project and `_external`, with the roots that hold their history now. */
   owners(): readonly CensusOwner[];
-  /** Names and types of the entries directly in `path`, through the same boundary guard as the store's reads. */
+  /** Names and types of the entries directly in `path`, through this count's own boundary guard. */
   readDirectory: HistoryFileSystem['readDirectory'];
   /** What is at `path`, or undefined. */
   stat: HistoryFileSystem['stat'];
-  /** The archives directly in `root`, one at a time, as entry names only. Never writes, repairs or logs. */
+  /**
+   * The archives directly in `root`, one at a time. Never writes, repairs or logs. Rejects when `root` can't be listed;
+   * stops, with no further read, once the count's cancel is set.
+   */
   archiveIndexes(root: string): AsyncIterable<CensusArchive>;
+  /** How the volume of `root` names one source folder: the key two spellings of the same folder share. */
+  folderKey(root: string): Promise<(folder: string) => string>;
+}
+
+/** Opens a census port for one storage count. */
+export interface CensusSource {
+  open(cancel: CensusCancel): CensusPort;
 }
 
 /** The History view's selection, which Compare Selected reads when it runs from the palette. */
@@ -330,8 +359,8 @@ export interface SectionActivation {
 /** What the storage section's activate function returns. */
 export interface StorageActivation extends SectionActivation {
   readonly store: HistoryStore;
-  /** The read-only port the storage count walks. */
-  readonly census: CensusPort;
+  /** Opens the read-only port each storage count walks. */
+  readonly census: CensusSource;
 }
 
 /** What the tree section's activate function returns. */
