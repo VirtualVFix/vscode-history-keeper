@@ -1,6 +1,6 @@
 // Save hooks: keep the original before the first save and a version after each save, for text files and notebooks.
 import { workspace, type Disposable, type TextEdit, type Uri } from 'vscode';
-import type { HistoryStore, Log, RecorderSource } from '../contracts';
+import type { HistoryStore, Log, MetricsRecorder, RecorderSource } from '../contracts';
 import type { ExpectedWrites } from '../core/rules/expectedWrites';
 import { exceedsSizeLimit } from '../core/storage/rules';
 import type { Settings } from '../model';
@@ -152,14 +152,17 @@ export class SaveHooks implements Disposable {
     // The number is taken here, in the event, before any await: it orders the saves of a path as they happened.
     this.saveCount += 1;
     const sequence = this.saveCount;
-    const revision = this.deps.track(this.readSavedRevision(path));
+    // The recorder is taken once with the number: a save that began before metrics went off must not count into the
+    // session that starts after, and the recorder of the earlier session does nothing once it is off.
+    const recorder = this.deps.metrics?.();
+    const revision = this.deps.track(this.readSavedRevision(path, recorder));
     const pending = this.pendingRevisions.get(path) ?? [];
     pending.push({ sequence, revision });
     this.pendingRevisions.set(path, pending);
     void this.deps.track(
       this.enqueue(path, 'keep a version', async () => {
         try {
-          await this.keepVersion(path, await revision, sequence);
+          await this.keepVersion(path, await revision, sequence, recorder);
         } finally {
           this.settle(path, sequence);
         }
@@ -201,9 +204,10 @@ export class SaveHooks implements Disposable {
 
   /**
    * Reads what the save just wrote, as bytes (an encoded file keeps its encoding), and notes the time. Undefined when
-   * no version is wanted, the file is gone or it is over the size limit. Never rejects.
+   * no version is wanted, the file is gone or it is over the size limit. Never rejects. Skips are counted on `recorder`,
+   * the one the save event took, however long the reads take.
    */
-  private async readSavedRevision(path: string): Promise<SavedRevision | undefined> {
+  private async readSavedRevision(path: string, recorder: MetricsRecorder | undefined): Promise<SavedRevision | undefined> {
     const time = Date.now();
     const settings = readSettings();
     // `wants` split in two, so a save the rules stopped is counted: this method runs once per save.
@@ -212,19 +216,19 @@ export class SaveHooks implements Disposable {
     }
     const block = historyBlock(this.deps.store, path, settings);
     if (block !== undefined) {
-      this.deps.metrics?.()?.saveBlocked(block);
+      recorder?.saveBlocked(block);
       return undefined;
     }
     try {
       const stat = await statPath(path);
       if (!isFileStat(stat)) {
         // The file is gone (or is a folder) by the time the hook looks: the save kept nothing.
-        this.deps.metrics?.()?.saveSkipped('missing', false);
+        recorder?.saveSkipped('missing', false);
         return undefined;
       }
       if (exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
         this.deps.log.info(`${path} is bigger than the size limit, so no version was kept.`);
-        this.deps.metrics?.()?.saveSkipped('tooLarge', false);
+        recorder?.saveSkipped('tooLarge', false);
         return undefined;
       }
       const content = await readBytes(path);
@@ -324,8 +328,8 @@ export class SaveHooks implements Disposable {
     }
   }
 
-  /** After VS Code wrote: keeps the saved file as a version. */
-  private async keepVersion(path: string, revision: SavedRevision | undefined, sequence: number): Promise<void> {
+  /** After VS Code wrote: keeps the saved file as a version. Skips are counted on `recorder`, the one the save event took. */
+  private async keepVersion(path: string, revision: SavedRevision | undefined, sequence: number, recorder: MetricsRecorder | undefined): Promise<void> {
     const { store, log } = this.deps;
     // Gone, blocked or unwanted at the read: that was reported there, and a restore's own save is never reported.
     if (revision === undefined || this.unrecorded.has(path)) {
@@ -334,12 +338,13 @@ export class SaveHooks implements Disposable {
     // The rules may have changed while this job waited its turn: the save is counted under the setting that blocks it now.
     const block = historyBlock(store, path, readSettings());
     if (block !== undefined) {
-      this.deps.metrics?.()?.saveBlocked(block);
+      recorder?.saveBlocked(block);
       return;
     }
     // Bytes of a later save under this save's time would be a version that never was on disk, so it is dropped.
     if (!(await this.ownsItsBytes(path, sequence, revision))) {
-      this.deps.metrics?.()?.saveSkipped('superseded', false);
+      // Counted as superseded whether a later save or some other write changed the file before it was read.
+      recorder?.saveSkipped('superseded', false);
       // Without a later save pending, the file was changed by something else while it was read.
       if (this.savesAfter(path, sequence).length > 0) {
         log.info(`Kept no version for an earlier save of ${path}: a later save changed the file before its bytes were read.`);

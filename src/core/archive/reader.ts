@@ -112,6 +112,25 @@ function unreadable(handle: ArchiveHandle, message: string, cause?: unknown): Ar
   return new ArchiveError('unreadable', handle.path, message, cause);
 }
 
+/** The errors the directory cap check threw. A set of the objects, so a lookalike error from anywhere else is not one. */
+const OVER_READ_LIMITS = new WeakSet<object>();
+
+/**
+ * Whether `error` is the one `readArchive` threw because a directory has more records or bytes than the read caps allow.
+ * It is kind `broken` like a torn directory, so the store treats both the same; a count can tell them apart with this.
+ */
+export function exceedsReadLimits(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && OVER_READ_LIMITS.has(error);
+}
+
+/** How many records the directory decoding handles before it gives other work a turn. */
+const RECORDS_PER_TURN = 1024;
+
+/** Lets the event loop run its other callbacks: a directory of tens of thousands of records takes long enough to be felt. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /** Exactly `length` bytes from `position`; a shorter file throws an ArchiveError of `kind`. */
 async function readExactly(handle: ArchiveHandle, position: number, length: number, kind: 'broken' | 'unreadable'): Promise<Uint8Array> {
   if (length === 0) {
@@ -239,8 +258,13 @@ async function locateDirectory(handle: ArchiveHandle, fileSize: number, caps: Re
   const end = await findEndRecord(handle, fileSize);
   const location = directoryLocation(end, await findZip64EndRecord(handle, end));
   const { count, size, offset } = location;
-  if (count > caps.maxEntries || size > caps.maxDirectoryBytes || count * CENTRAL_HEADER_LENGTH > size) {
-    throw broken(handle, `A directory of ${count} records and ${size} bytes is over the limits`);
+  if (count > caps.maxEntries || size > caps.maxDirectoryBytes) {
+    const error = broken(handle, `A directory of ${count} records and ${size} bytes is over the limits`);
+    OVER_READ_LIMITS.add(error);
+    throw error;
+  }
+  if (count * CENTRAL_HEADER_LENGTH > size) {
+    throw broken(handle, `A directory of ${count} records can't fit in ${size} bytes`);
   }
   if (!(offset + size <= location.end)) {
     throw broken(handle, 'The directory runs past the end record');
@@ -297,7 +321,7 @@ function parseRecord(bytes: Buffer, view: DataView, at: number, nameLength: numb
 }
 
 /** Parses `count` records that fill `bytes` to the last byte. */
-function parseDirectory(handle: ArchiveHandle, directory: Uint8Array, count: number): ParsedDirectory {
+async function parseDirectory(handle: ArchiveHandle, directory: Uint8Array, count: number): Promise<ParsedDirectory> {
   const bytes = Buffer.from(directory.buffer, directory.byteOffset, directory.length);
   const view = viewOf(bytes);
   const records: CentralRecord[] = [];
@@ -315,6 +339,9 @@ function parseDirectory(handle: ArchiveHandle, directory: Uint8Array, count: num
     }
     records.push(parseRecord(bytes, view, at, nameLength, extraLength, zip64Records));
     at += length;
+    if ((i + 1) % RECORDS_PER_TURN === 0) {
+      await nextTurn();
+    }
   }
   if (at !== bytes.length) {
     throw broken(handle, `The directory has ${bytes.length - at} bytes after its ${count} records`);
@@ -434,12 +461,12 @@ function lastIndexOfRepeatedNames(records: readonly CentralRecord[]): Map<string
  * Sorts the records into usable entries and skipped ones. The last record of a name decides: when it is unusable the name
  * is not an entry, whatever an earlier record of it looks like.
  */
-function classify(records: readonly CentralRecord[], directoryOffset: number, caps: ReadCaps): Classified {
+async function classify(records: readonly CentralRecord[], directoryOffset: number, caps: ReadCaps): Promise<Classified> {
   const overlaps = overlappingRecords(records, directoryOffset);
   const lastOfName = lastIndexOfRepeatedNames(records);
   const entries: ArchiveEntry[] = [];
   const skipped: SkippedEntry[] = [];
-  records.forEach((record, index) => {
+  for (const [index, record] of records.entries()) {
     const reason = skipReasonOf(record, caps) ?? (overlaps[index] === true ? 'overlap' : undefined);
     if (reason !== undefined) {
       skipped.push({ rawName: escapeName(record.rawName), reason });
@@ -454,7 +481,10 @@ function classify(records: readonly CentralRecord[], directoryOffset: number, ca
         mtimeMs: record.mtimeMs,
       });
     }
-  });
+    if ((index + 1) % RECORDS_PER_TURN === 0) {
+      await nextTurn();
+    }
+  }
   return { entries, skipped };
 }
 
@@ -560,14 +590,14 @@ export async function readArchive(handle: ArchiveHandle, caps: ReadCaps): Promis
   }
   const where = await locateDirectory(handle, fileSize, caps);
   const bytes = await readExactly(handle, where.offset, where.size, 'broken');
-  const { records, zip64Records } = parseDirectory(handle, bytes, where.count);
+  const { records, zip64Records } = await parseDirectory(handle, bytes, where.count);
   const zip64Extra = zip64Records.length > 0;
   const dataStart = await findDataStart(handle, records, where.offset);
   const gap = where.end - (where.offset + where.size);
   if (gap !== 0 && dataStart === 0) {
     throw broken(handle, `The directory ends ${gap} bytes before the end record`);
   }
-  const { entries, skipped } = classify(records, where.offset, caps);
+  const { entries, skipped } = await classify(records, where.offset, caps);
   const directoryRegion = await readDirectoryRegion(handle, where, bytes, caps);
   const liveBytes = liveBytesOf(records);
   const descriptor = records.some((r) => (r.flags & FLAG_DESCRIPTOR) !== 0);
