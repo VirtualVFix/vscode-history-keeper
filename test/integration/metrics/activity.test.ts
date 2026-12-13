@@ -118,8 +118,18 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
   }
 
   /**
-   * Holds the first `workspace.fs.stat` of `path` made while the file holds `text`: the look the hooks start in the
-   * save event of that text. A stat of the file before VS Code wrote `text`, or after it changed again, passes.
+   * Whether the `workspace.fs` call running now comes from the hooks' read of a saved file. The replacement serves every
+   * caller: the History view stats the active file after a save too (whether it is gone), and once that view exists it
+   * can get there first, take a one-shot hold, and leave the hooks' own look unheld (seen in grouped runs).
+   */
+  function fromHooksRead(): boolean {
+    return (new Error().stack ?? '').includes('readSavedRevision');
+  }
+
+  /**
+   * Holds the first `workspace.fs.stat` of `path` that the hooks make while the file holds `text`: the look they start in
+   * the save event of that text. Any other caller's stat, and a stat before VS Code wrote `text` or after it changed
+   * again, passes.
    */
   function holdStatOfSaved(path: string, text: string): Hold {
     let release: () => void = () => undefined;
@@ -133,7 +143,7 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     let used = false;
     replaceWorkspaceFs(cleanup, (real) => ({
       stat: async (uri: Uri): Promise<FileStat> => {
-        if (!used && uri.scheme === 'file' && uri.fsPath === path && holdsText(path, text)) {
+        if (!used && uri.scheme === 'file' && uri.fsPath === path && fromHooksRead() && holdsText(path, text)) {
           used = true;
           reach();
           await released;
@@ -146,8 +156,8 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
   }
 
   /**
-   * Holds the first `workspace.fs.readFile` of `path` made while the file holds `text`: the hooks' read of the bytes of
-   * that save, after their first stat and before their second.
+   * Holds the first `workspace.fs.readFile` of `path` that the hooks make while the file holds `text`: their read of the
+   * bytes of that save, after their first stat and before their second. Any other caller's read passes.
    */
   function holdReadOfSaved(path: string, text: string): Hold {
     let release: () => void = () => undefined;
@@ -161,7 +171,7 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     let used = false;
     replaceWorkspaceFs(cleanup, (real) => ({
       readFile: async (uri: Uri): Promise<Uint8Array> => {
-        if (!used && uri.scheme === 'file' && uri.fsPath === path && holdsText(path, text)) {
+        if (!used && uri.scheme === 'file' && uri.fsPath === path && fromHooksRead() && holdsText(path, text)) {
           used = true;
           reach();
           await released;
