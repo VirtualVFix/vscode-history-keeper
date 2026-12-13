@@ -48,5 +48,5 @@ export const activateStorage: ActivateStorage = (context, log, metrics) => {
       return store.whenIdle();
     },
   };
-  return { store, census: store.censusPort(), ...(inTest ? { testHooks } : {}) };
+  return { store, census: store.censusSource(), ...(inTest ? { testHooks } : {}) };
 };

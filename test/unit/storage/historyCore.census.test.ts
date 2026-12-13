@@ -25,7 +25,8 @@ const SRC = '/w/alpha/src/main.ts';
 const SRC_DIR = `${ALPHA_ROOT}/src`;
 /** An ordinary folder of the same root, which always resolves inside it. */
 const LIB_DIR = `${ALPHA_ROOT}/lib`;
-const T1 = '20261101090000';
+/** A plain version's time within `daysLimit` of the rig's clock (NOW), so a save's purge keeps it. */
+const T1 = '20261201090000';
 const T2 = '20261102090000';
 const NOVEMBER = `${ALPHA_ROOT}/history-2026-11.zip`;
 const DECEMBER = `${ALPHA_ROOT}/history-2026-12.zip`;

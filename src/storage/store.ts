@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type ExtensionContext, type Uri as UriType } from 'vscode';
 import type {
-  CensusPort,
+  CensusSource,
   ContentIdentity,
   HistoryChange,
   HistoryStore,
@@ -235,9 +235,9 @@ export class VscodeHistoryStore implements HistoryStore {
     return this.timed(() => this.core.sweep(), (recorder, ms) => recorder.sweepRan(ms));
   }
 
-  /** The read-only port the storage count walks. */
-  censusPort(): CensusPort {
-    return this.core.censusPort();
+  /** Opens the read-only port each storage count walks. */
+  censusSource(): CensusSource {
+    return this.core.censusSource();
   }
 
   /** `work`'s promise, its duration passed to `report` once it resolves while metrics are on. Off: `work`'s own promise, unwrapped. */

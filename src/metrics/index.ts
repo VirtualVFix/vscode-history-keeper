@@ -1,7 +1,7 @@
 // The metrics section: follows `historyKeeper.metrics.enabled`, registers Show Metrics and keeps the one metrics page.
 import { commands, ExtensionMode, window, workspace, type ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
-import type { CensusPort, Log, SectionActivation } from '../contracts';
+import type { CensusSource, Log, SectionActivation } from '../contracts';
 import type { MetricsSwitch } from '../core/metrics/switch';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { CensusProbe, type CensusHold } from './censusProbe';
@@ -26,7 +26,7 @@ export interface MetricsTestHooks {
 export interface MetricsDeps {
   /** Holds the aggregate and gives the recorder source the rest of the extension reports to. */
   readonly metrics: MetricsSwitch;
-  readonly census: CensusPort;
+  readonly census: CensusSource;
   readonly log: Log;
 }
 
@@ -34,9 +34,9 @@ export interface MetricsDeps {
 export function activateMetrics(context: ExtensionContext, deps: MetricsDeps): SectionActivation {
   const { metrics, log } = deps;
   const inTest = context.extensionMode === ExtensionMode.Test;
-  // Only test mode wraps the port, to count its calls and to hold its reads.
+  // Only test mode wraps the ports, to count their calls and to hold their reads.
   const probe = new CensusProbe();
-  const census = inTest ? probe.wrap(deps.census) : deps.census;
+  const census = inTest ? probe.wrapSource(deps.census) : deps.census;
   let panel: MetricsPanel | undefined;
 
   /** Reads the setting into the switch. Turning metrics off closes the page, which cancels its count. */

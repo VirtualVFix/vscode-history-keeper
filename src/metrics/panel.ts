@@ -2,7 +2,7 @@
 // its own: the extension builds the rows and posts them, at most once a second, only while the page is visible.
 import { randomBytes } from 'node:crypto';
 import { ViewColumn, window, type Disposable, type WebviewPanel } from 'vscode';
-import type { CensusPort, Log } from '../contracts';
+import type { CensusSource, Log } from '../contracts';
 import type { MetricsAggregate } from '../core/metrics/aggregate';
 import { countHistory } from '../core/metrics/census';
 import { buildView, type CensusState, type MetricsView } from '../core/metrics/view';
@@ -22,13 +22,16 @@ export interface MetricsPanelTestHooks {
   snapshot(): MetricsView | undefined;
   /** Starts a new storage count, as the Refresh button does. */
   refresh(): void;
+  /** How many messages were posted to the page so far, of any type. */
+  posts(): number;
   /** Settles when the storage count that runs now ends, or is cancelled. */
   whenCounted(): Promise<void>;
 }
 
 /** What the panel reads from the rest of the extension. */
 export interface MetricsPanelDeps {
-  readonly census: CensusPort;
+  /** Opens the port of each storage count. */
+  readonly census: CensusSource;
   /** The activity counts while metrics are on, undefined while off. */
   readonly aggregate: () => MetricsAggregate | undefined;
   readonly log: Log;
@@ -54,6 +57,9 @@ export class MetricsPanel implements Disposable {
   private counted: Promise<void> = Promise.resolve();
   private lastView: MetricsView | undefined;
   private lastText = '';
+  /** When the last message went to the page (epoch ms), and how many did so far. */
+  private lastPostAt = Number.NEGATIVE_INFINITY;
+  private postCount = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
 
@@ -74,7 +80,8 @@ export class MetricsPanel implements Disposable {
         return isVisible();
       },
       snapshot: () => this.lastView,
-      refresh: () => this.startCount(),
+      refresh: () => this.refresh(),
+      posts: () => this.postCount,
       whenCounted: () => this.counted,
     };
     this.panel.webview.html = renderPage(randomBytes(16).toString('hex'));
@@ -83,8 +90,7 @@ export class MetricsPanel implements Disposable {
       this.panel.onDidChangeViewState(() => this.syncTimer()),
       this.panel.onDidDispose(() => this.dispose()),
     );
-    this.startCount();
-    this.post(true);
+    this.refresh();
     this.syncTimer();
   }
 
@@ -113,11 +119,17 @@ export class MetricsPanel implements Disposable {
       // A page that was hidden loads again from nothing, so it gets the whole view.
       this.post(true);
     } else if (type === 'refresh') {
-      this.startCount();
+      this.refresh();
     }
   }
 
-  /** Starts a count of the storage and cancels the one that runs. The page shows it from the next post. */
+  /** Starts a new count and tells the page at once that it runs: the answer to a Refresh never waits for a timer tick. */
+  private refresh(): void {
+    this.startCount();
+    this.post(true);
+  }
+
+  /** Starts a count of the storage and cancels the one that runs. */
   private startCount(): void {
     if (this.disposed) {
       return;
@@ -126,7 +138,7 @@ export class MetricsPanel implements Disposable {
     const token = { cancelled: false };
     this.cancel = token;
     this.censusState = { state: 'counting' };
-    this.counted = countHistory(this.deps.census, {
+    this.counted = countHistory(this.deps.census.open(token), {
       cancel: token,
       onProgress: (running) => {
         if (!token.cancelled) {
@@ -136,15 +148,28 @@ export class MetricsPanel implements Disposable {
     })
       .then((result) => {
         if (result !== undefined && !token.cancelled) {
-          this.censusState = { state: 'done', result };
+          this.censusState = { state: 'done', result, countedAt: Date.now() };
+          this.postFinished();
         }
       })
       .catch((error: unknown) => {
         if (!token.cancelled) {
           this.deps.log.warn(`Couldn't count the history storage: ${error instanceof Error ? error.message : String(error)}`);
           this.censusState = { state: 'failed' };
+          this.postFinished();
         }
       });
+  }
+
+  /**
+   * Tells a visible page that the count ended, at once when the last post is a second old, else at the next timer tick
+   * (the end changes the view, so that tick posts it). A count that is quicker than a tick is never lost, and the page
+   * still gets at most one post a second.
+   */
+  private postFinished(): void {
+    if (this.panel.visible && Date.now() - this.lastPostAt >= POST_INTERVAL_MS) {
+      this.post(false);
+    }
   }
 
   /** Sends the view to the page: always with `force`, otherwise only when it differs from the one sent last. */
@@ -160,6 +185,8 @@ export class MetricsPanel implements Disposable {
     }
     this.lastText = text;
     this.lastView = view;
+    this.lastPostAt = Date.now();
+    this.postCount++;
     void this.panel.webview.postMessage({ type: 'snapshot', view });
   }
 

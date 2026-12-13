@@ -14,6 +14,7 @@ const STYLE = `
   #since { color: var(--vscode-descriptionForeground); }
   button { margin-left: auto; padding: 4px 12px; line-height: 18px; border-radius: 2px; font-family: inherit; font-size: inherit; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid var(--vscode-button-border, transparent); cursor: pointer; }
   button:hover { background: var(--vscode-button-hoverBackground); }
+  button:disabled { opacity: 0.6; cursor: default; background: var(--vscode-button-background); }
   button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   /* One label column for every group, so the values line up down the page; it gives way to the value when narrow. */
   dl { display: grid; grid-template-columns: min(22em, 50%) minmax(0, 1fr); gap: 4px 24px; margin: 0; }
@@ -30,6 +31,13 @@ const SCRIPT = `
   const vscode = acquireVsCodeApi();
   const groupsElement = document.getElementById('groups');
   const sinceElement = document.getElementById('since');
+  const refreshButton = document.getElementById('refresh');
+
+  // The button answers at once, on the page: a count that ends between two posts would otherwise show nothing.
+  function showCounting(counting) {
+    refreshButton.disabled = counting;
+    refreshButton.textContent = counting ? 'Counting...' : 'Refresh';
+  }
 
   function element(tag, text) {
     const created = document.createElement(tag);
@@ -39,6 +47,7 @@ const SCRIPT = `
 
   function render(view) {
     sinceElement.textContent = view.since;
+    showCounting(view.counting === true);
     const sections = view.groups.map((group) => {
       const section = document.createElement('section');
       section.appendChild(element('h2', group.title));
@@ -66,7 +75,13 @@ const SCRIPT = `
       render(event.data.view);
     }
   });
-  document.getElementById('refresh').addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
+  refreshButton.addEventListener('click', () => {
+    if (refreshButton.disabled) {
+      return;
+    }
+    showCounting(true);
+    vscode.postMessage({ type: 'refresh' });
+  });
   vscode.postMessage({ type: 'ready' });
 `;
 

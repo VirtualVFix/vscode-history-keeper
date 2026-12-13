@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { PlatformPath } from 'node:path';
 import type {
-  CensusPort,
+  CensusSource,
   ContentIdentity,
   HistoryChange,
   HistoryEligibility,
@@ -269,6 +269,8 @@ export class HistoryCore {
   /** The port behind the boundary guard: every path in a storage root is checked by real path. */
   private readonly fs: HistoryFileSystem;
   private readonly boundary: BoundaryFileSystem;
+  /** The paths the file guards warned about, the store's and every count's: a refused path warns once per session. */
+  private readonly boundaryWarned = new Set<string>();
   /** The monthly archives, when the host gave the core a port for them. */
   private readonly archiveStore: ArchiveStore | undefined;
   private readonly folderDeps: FolderDeps;
@@ -337,7 +339,7 @@ export class HistoryCore {
 
   constructor(private readonly deps: HistoryCoreDeps) {
     this.path = deps.path ?? nodePath;
-    this.boundary = new BoundaryFileSystem({ fs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots() });
+    this.boundary = new BoundaryFileSystem({ fs: deps.fs, path: this.path, log: deps.log, roots: () => this.authorizedRoots(), warned: this.boundaryWarned });
     this.fs = this.boundary;
     this.folderDeps = { fs: this.fs, path: this.path, log: deps.log };
     this.archiveStore =
@@ -2650,19 +2652,31 @@ export class HistoryCore {
   }
 
   /**
-   * The read-only door of the storage count: the open projects and `_external` with every place their roots hold
-   * history now, the boundary-guarded directory reader and stat, and the entry names of each archive. It never writes,
-   * and it runs outside the write queue.
+   * The read-only door of the storage count: each `open` gives a port for one count, with the open projects and
+   * `_external` with every place their roots hold history now, a directory reader and stat behind a boundary guard of its
+   * own, the archives each root holds, and the folder rules of each root's volume. A port never writes, runs outside the
+   * write queue, and makes its boundary decisions fresh: it never uses or `begin`s the guards of the store's operations,
+   * and the store never sees what it resolved.
    */
-  censusPort(): CensusPort {
+  censusSource(): CensusSource {
     return {
-      owners: () => [
-        ...this.projects().map((project) => ({ name: project.name, roots: this.rootsOf(project) })),
-        { name: EXTERNAL_FOLDER, roots: this.rootsOf(undefined) },
-      ],
-      readDirectory: (folder) => this.fs.readDirectory(folder),
-      stat: (entryPath) => this.fs.stat(entryPath),
-      archiveIndexes: (root) => this.archiveStore?.archiveIndexes(root) ?? NO_ARCHIVES,
+      open: (cancel) => {
+        const listing = new BoundaryFileSystem({ fs: this.deps.fs, path: this.path, log: this.deps.log, roots: () => this.authorizedRoots(), warned: this.boundaryWarned });
+        const archiveIndexes = this.archiveStore?.censusArchives(listing, cancel);
+        return {
+          owners: () => [
+            ...this.projects().map((project) => ({ name: project.name, roots: this.rootsOf(project) })),
+            { name: EXTERNAL_FOLDER, roots: this.rootsOf(undefined) },
+          ],
+          readDirectory: (folder) => listing.readDirectory(folder),
+          stat: (entryPath) => listing.stat(entryPath),
+          archiveIndexes: (root) => archiveIndexes?.(root) ?? NO_ARCHIVES,
+          folderKey: async (root) => {
+            const rules = await this.archiveStore?.rulesOf(root);
+            return rules === undefined ? (folder) => folder : (folder) => foldFolder(folder, rules);
+          },
+        };
+      },
     };
   }
 }

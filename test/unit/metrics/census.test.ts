@@ -447,9 +447,11 @@ describe('countHistory: what it can not read', () => {
     assert.equal(result.total.bytes, 40);
   });
 
-  it('rejects when the zips of a root can not be listed, so the page can show the count failed', async () => {
+  it('HK-66: counts the root as one unreadable folder and finishes when the zips of a root can not be listed', async () => {
     const tree = new FakeCensusTree().owner('app', APP).file(`${APP}/src/a_${T1}.ts`).archive(APP, 'history-2026-10.zip', [`src/a_${T0}.ts`]).failingArchives(APP);
-    await assert.rejects(countHistory(tree.port(), { cancel: { cancelled: false } }), /EIO/);
+    const result = await counted(tree);
+    assert.equal(result.foldersUnreadable, 1);
+    assert.equal(result.total.plainVersions, 1);
   });
 });
 
