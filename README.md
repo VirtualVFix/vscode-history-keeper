@@ -450,7 +450,7 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 - An exception covers every file under it, dot files too. `.github/.env` gets history under the default `**/.github/**` exception.
 - `.env` is not in the exceptions, so it stays out. `.env.example` is, so it gets history.
 - The rule applies wherever `exclude` does: saves, changes on disk, files outside the workspace, and the question Restore asks. Save Checkpoint still keeps a version on purpose. Versions that exist already stay.
-- To turn the rule off, set `historyKeeper.excludeDotFiles` to `false`. Only `historyKeeper.exclude` then keeps files out.
+- To turn the rule off, set `historyKeeper.excludeDotFiles` to `false`. Dot files then follow the same rules as any other file: `historyKeeper.enabled` and `historyKeeper.exclude` still apply, a file in a storage folder still gets no history, and changes made outside VS Code still follow `historyKeeper.captureExternalChanges`.
 
 | File | History | Why |
 |------|---------|-----|
@@ -458,7 +458,7 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 | `.github/workflows/ci.yml` | Yes | An exception lists `**/.github/**` |
 | `.github/.env` | Yes | The exception `**/.github/**` covers every file under `.github`, dot files too |
 | `.env` | No | A dot file that no exception lists |
-| `.env` with `historyKeeper.excludeDotFiles` set to `false` | Yes | With the rule off, only `historyKeeper.exclude` keeps files out |
+| `.env` with `historyKeeper.excludeDotFiles` set to `false` | Yes | With the rule off, a dot file follows the same rules as any other file |
 | `.vscode/settings.json` | No | `exclude` matches `**/.vscode/**` |
 | `.env.example` with `**/.env.example` added to `historyKeeper.exclude` | No | `exclude` is checked first and wins over an exception |
 | `src/main.ts` in the project `~/.dotfiles/app` | Yes | Only the path inside the project counts |

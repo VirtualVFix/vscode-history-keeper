@@ -97,6 +97,9 @@ function wrongExamples(rows: readonly (readonly string[])[]): string[] {
   return wrong;
 }
 
+/** A sentence that says `exclude` alone keeps files out, which leaves out `enabled`, the storage folders and capture. */
+const ONLY_EXCLUDE = /\bonly (what )?`(historyKeeper\.)?exclude`/i;
+
 /** The sentences of the guide's scenario 4. Fails the test when there is none. */
 function scenarioFour(): string[] {
   const heading = docHeadings(guide()).find((h) => /^4\. /.test(h.text));
@@ -166,6 +169,41 @@ describe('HK-75: the dot rule in each case, in the README and the agents guide',
     assert.ok(item, 'no rule says to skip a dot file');
     const off = sentences(item).filter((sentence) => sentence.includes('`historyKeeper.excludeDotFiles`') && /`false`|\boff\b/.test(sentence));
     assert.ok(off.length > 0, 'the rule on dot files never says what to do with `historyKeeper.excludeDotFiles` off');
+  });
+
+  // Recheck: with the dot rule off, `enabled`, the storage folders and the disk capture rules still apply, not only
+  // `exclude`.
+  it('HK-75: neither the README nor the guide says only historyKeeper.exclude keeps files out', () => {
+    const found = [readme(), guide()].flatMap((text) => sentences(withoutCodeBlocks(text)).filter((sentence) => ONLY_EXCLUDE.test(sentence)));
+    assert.deepEqual(found, []);
+  });
+
+  it('HK-75: the README Dot files part says that with the rule off, enabled, exclude and the storage folders still apply', () => {
+    const off = proseBlocks(withoutCodeBlocks(dotFilesPart())).filter(
+      (block) => block.includes('`historyKeeper.excludeDotFiles`') && /`false`|\boff\b/.test(block) && /^- /.test(block),
+    );
+    assert.ok(
+      off.some((block) => block.includes('`historyKeeper.enabled`') && block.includes('`historyKeeper.exclude`') && /\bstorage folders?\b/i.test(block)),
+      `no item of the Dot files part says enabled, exclude and the storage folders still apply with the rule off: ${JSON.stringify(off)}`,
+    );
+  });
+
+  it('HK-75: guide scenario 4 says that with historyKeeper.excludeDotFiles off, enabled, exclude, captureExternalChanges and the storage folders still apply', () => {
+    const off = scenarioFour().filter((sentence) => sentence.includes('`historyKeeper.excludeDotFiles`') && /`false`|\boff\b/.test(sentence));
+    assert.ok(
+      off.some(
+        (sentence) =>
+          sentence.includes('`historyKeeper.enabled`') &&
+          sentence.includes('`historyKeeper.exclude`') &&
+          sentence.includes('`historyKeeper.captureExternalChanges`') &&
+          /\bstorage folders?\b/i.test(sentence),
+      ),
+      `no sentence of scenario 4 lists the rules that still apply with the dot rule off: ${JSON.stringify(off)}`,
+    );
+  });
+
+  it('HK-75 control: the "only exclude" check catches the old README wording', () => {
+    assert.equal(ONLY_EXCLUDE.test('To turn the rule off, set `historyKeeper.excludeDotFiles` to `false`. Only `historyKeeper.exclude` then keeps files out.'), true);
   });
 
   it('HK-75: the guide says .github/.env gets history under the default exception', () => {
