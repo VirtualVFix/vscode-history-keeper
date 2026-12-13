@@ -47,6 +47,16 @@ describe('HK-74: what the README says the storage count reads', () => {
     assert.ok(found.length > 0, 'no paragraph or item says the count reads the central directory and extracts nothing');
   });
 
+  it('HK-74: says the count reads the first 4 bytes of a zip whose entries start past its beginning', () => {
+    const found = blocks().filter((block) => /\bfirst 4 bytes\b/i.test(block) && /\bcentral director(y|ies)\b/i.test(block));
+    assert.ok(found.length > 0, 'the paragraph on what the count reads does not name the first 4 bytes');
+  });
+
+  it('HK-74: says the count also covers the old place of a storage move that is not finished', () => {
+    const found = blocks().filter((block) => /\bcount\b/i.test(block) && /\bmove\b/i.test(block) && /\b(unfinished|not finished|isn't finished)\b/i.test(block));
+    assert.ok(found.length > 0, 'no paragraph or item says the count covers the old place of an unfinished move');
+  });
+
   it('HK-74: no longer says the count reads the directories of zips only', () => {
     assert.equal(/\bdirectories of zips only\b/i.test(metrics()), false);
   });

@@ -326,13 +326,13 @@ The page has three groups:
 
 - The storage numbers are counted when the page opens and when you click Refresh on it. The count runs in the background and shows its totals as it goes.
 - The Refresh button reads "Counting..." and is disabled from the click until the count ends.
-- The count covers the open projects and the shared `_external` folder, nothing else. It reads folder listings and, for each zip, its end record: up to 65,557 bytes from the end of the zip. In a small zip those bytes can include stored version data. It then reads the central directory, the zip's list of entries. The count extracts nothing, and it never writes or repairs anything.
+- The count covers the open projects and the shared `_external` folder, in every place that holds their history, the old place of a storage move that is not finished included. It reads folder listings and, for each zip, its end record: up to 65,557 bytes from the end of the zip. In a small zip those bytes can include stored version data. It then reads the central directory, the zip's list of entries, and, when the first entry it lists doesn't start the file, the first 4 bytes of the zip, to see whether an entry starts there. The count extracts nothing, and it never writes or repairs anything.
 - When the count fails, the page says so and the Output channel gives the reason.
 - Storage "Counted at" is the local time (HH:MM:SS) that the last count finished. It shows once a count has finished.
 - Storage "Zips that couldn't be read" shows only when above 0. It counts zips whose directory couldn't be read, because of no permission, a failing disk or a refused path. It says nothing about the zip itself.
 - Storage "Zips that need repair" counts only zips whose directory was read and found broken. A read error is not counted there.
 - Activity "Saves skipped, replaced by a newer save" counts saves whose bytes were replaced on disk before History Keeper read them.
-- Activity "Saves skipped, checkpoint kept" counts writes held for the merge window that found a checkpoint or note in their slot and left it alone. These used to count as unchanged.
+- Activity "Saves skipped, checkpoint kept" counts writes held for the merge window that found a checkpoint or note in their slot and left it alone.
 - Activity "Saves skipped, file missing" also counts saves whose file was gone when they were read.
 - Activity "Saves skipped, settings changed" counts a save whose settings changed while it waited, only when the change maps to no other row. A file that became excluded, became a dot file or had history turned off counts under that setting's row.
 - "Content written" is the size of the content before it is compressed into a zip.
