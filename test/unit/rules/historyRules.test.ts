@@ -2,6 +2,7 @@
 import * as assert from 'node:assert/strict';
 import * as os from 'node:os';
 import { posix, win32 } from 'node:path';
+import picomatch from 'picomatch';
 import { historyVerdict, matchesExclude, type HistoryRuleInput } from '../../../src/core/rules/historyRules';
 import { DEFAULT_SETTINGS } from '../../../src/model';
 
@@ -24,6 +25,33 @@ function input(overrides: Partial<HistoryRuleInput> = {}): HistoryRuleInput {
 }
 
 /** `matchesExclude` for a path from a POSIX host. */
+/**
+ * `run`'s result while the host reads as Windows: `process.platform` is `win32`, and so is `navigator.platform` where
+ * the runtime has a `navigator`. Both are put back afterwards, even when `run` throws.
+ */
+function asWindowsHost<T>(run: () => T): T {
+  const nav: object | undefined = (globalThis as { navigator?: object }).navigator;
+  const processPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  assert.ok(processPlatform, 'setup: process.platform has no descriptor');
+  const ownNavPlatform = nav === undefined ? undefined : Object.getOwnPropertyDescriptor(nav, 'platform');
+  Object.defineProperty(process, 'platform', { ...processPlatform, value: 'win32' });
+  if (nav !== undefined) {
+    Object.defineProperty(nav, 'platform', { value: 'Win32', configurable: true });
+  }
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, 'platform', processPlatform);
+    if (nav !== undefined) {
+      if (ownNavPlatform === undefined) {
+        Reflect.deleteProperty(nav, 'platform');
+      } else {
+        Object.defineProperty(nav, 'platform', ownNavPlatform);
+      }
+    }
+  }
+}
+
 function matchesPosix(path: string, exclude: readonly string[], projectRoot?: string): boolean {
   return matchesExclude(path, exclude, projectRoot, posix);
 }
@@ -277,6 +305,23 @@ describe('historyVerdict: names split by the source platform (HK-63)', () => {
 
   it('HK-63: an exclude folder pattern does not split a POSIX backslash name into folders', () => {
     assert.equal(matchesPosix('/w/app/out\\x.js', ['**/out/**'], '/w/app'), false);
+  });
+
+  // The glob library takes its own Windows mode from the host unless told (`navigator.platform` first, then
+  // `process.platform`), and in that mode it turns every backslash of the path into a slash. Both are faked as Windows
+  // for one fresh list, so its matchers are built and run under a Windows host.
+  it('HK-63: a POSIX backslash name stays one name on a Windows host too: the platform, not the host, decides', () => {
+    assert.equal(
+      asWindowsHost(() => matchesPosix('/w/app/out\\x.js', ['**/out/**', '**/hk63-windows-host/**'], '/w/app')),
+      false,
+    );
+  });
+
+  it('HK-63 control: the faked Windows host is what the glob library sees', () => {
+    assert.equal(
+      asWindowsHost(() => picomatch('**/out/**', { dot: true })('/w/app/out\\x.js')),
+      true,
+    );
   });
 
   it('HK-63: an exception still lifts the dot rule for a POSIX file in a hidden folder', () => {

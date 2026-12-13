@@ -85,13 +85,17 @@ function matchersFor(role: ListRole, patterns: readonly string[], pathApi: Platf
   const usable = patterns.filter((pattern) => pattern !== '');
   const absolute = usable.filter((pattern) => ABSOLUTE_PATTERN.test(pattern)).map((pattern) => expandAbsolute(pattern, pathApi));
   const relative = usable.filter((pattern) => !ABSOLUTE_PATTERN.test(pattern));
-  const matchers = { absolute: compile(absolute), relative: compile(relative) };
+  const matchers = { absolute: compile(absolute, pathApi), relative: compile(relative, pathApi) };
   cached[role] = { key, matchers };
   return matchers;
 }
 
-function compile(patterns: readonly string[]): (path: string) => boolean {
-  return patterns.length === 0 ? NEVER : picomatch([...patterns], { dot: true });
+/**
+ * One matcher for `patterns`. Its Windows mode follows `pathApi`: left out, picomatch takes the host's, and on a Windows
+ * host it would turn the backslash of a POSIX name into a separator.
+ */
+function compile(patterns: readonly string[], pathApi: PlatformPath): (path: string) => boolean {
+  return patterns.length === 0 ? NEVER : picomatch([...patterns], { dot: true, windows: isWindows(pathApi) });
 }
 
 /** `~` becomes the home folder, and on Windows a drive letter pattern takes the form of `absoluteForm` paths. */

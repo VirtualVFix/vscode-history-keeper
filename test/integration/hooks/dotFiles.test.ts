@@ -219,6 +219,21 @@ describe('dot files and the default excludes', function () {
       await settle(hooks, 3000);
       assert.deepEqual(kindsOf(await versionsOf(store, env)), [], 'the change on disk of the open .env got a version');
     });
+
+    // The limit on backslash names is for files outside the workspace: the workspace folders' own watcher reports them.
+    it('HK-63: keeps a disk version of a project file report\\.draft.txt changed on disk, a POSIX name with a backslash before a dot', async function () {
+      if (process.platform === 'win32') {
+        this.skip();
+      }
+      const { store, hooks } = fixture;
+      await cleanup.setting('captureExternalChanges', 'all');
+      const report = fileAt('report\\.draft.txt', 'draft 1\n');
+      await settle(hooks, 3500);
+
+      fs.writeFileSync(report, 'draft 2 from another program\n');
+
+      await waitForDiskVersion(store, report, 'draft 2 from another program\n');
+    });
   });
 
   describe('Restore Version... of a dot file', () => {
