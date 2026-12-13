@@ -149,6 +149,30 @@ describe('dot files and the default excludes', function () {
       assert.ok(kindsOf(await versionsOf(fixture.store, env)).includes('save'), 'no save version of the excepted .env');
     });
 
+    // On POSIX a backslash is part of a name, so `report\.draft.txt` is one plain file with no dot at the start.
+    it('HK-63: keeps a save version of report\\.draft.txt, a POSIX name with a backslash before a dot', async function () {
+      if (process.platform === 'win32') {
+        this.skip();
+      }
+      await withoutDiskCapture();
+      const report = fileAt('report\\.draft.txt', 'draft 1\n');
+
+      await editAndSave(fixture.hooks, report, 'draft 2\n');
+
+      const save = only((await versionsOf(fixture.store, report)).filter((version) => version.kind === 'save'), 'save version of report\\.draft.txt');
+      assert.equal(await versionText(fixture.store, save), 'draft 2\n');
+    });
+
+    it('HK-63: keeps no version of a saved file in a real hidden folder, .hidden/a.txt', async () => {
+      await withoutDiskCapture();
+      await controlSave();
+      const hidden = fileAt('.hidden/a.txt', 'before\n');
+
+      await editAndSave(fixture.hooks, hidden, 'after\n');
+
+      assert.deepEqual(kindsOf(await versionsOf(fixture.store, hidden)), []);
+    });
+
     it('keeps a checkpoint of .env from Save Checkpoint', async () => {
       const env = fileAt('.env', 'KEY=value\n');
       await window.showTextDocument(await workspace.openTextDocument(Uri.file(env)));
@@ -319,6 +343,26 @@ describe('dot files and the default excludes', function () {
       await cleanup.setting('excludeDotFiles', false);
 
       await untilWatched(fixture.hooks, dot);
+    });
+
+    // The rule lets the backslash name into the watched set. VS Code's own watcher doesn't report a change to it (an
+    // accepted limit, in the README and the agents guide), so the test checks the rule's decision, and a plain sibling
+    // in the same folder shows the watcher itself works.
+    it('HK-63: watches an outside report\\.draft.txt open in a tab, a POSIX name with a backslash before a dot, next to a plain sibling that gets a disk version', async function () {
+      if (process.platform === 'win32') {
+        this.skip();
+      }
+      const report = outsideFileAt('report\\.draft.txt', 'draft 1\n');
+      const sibling = outsideFileAt('report.txt', 'report 1\n');
+      await window.showTextDocument(await workspace.openTextDocument(Uri.file(report)), { preview: false });
+      await window.showTextDocument(await workspace.openTextDocument(Uri.file(sibling)), { preview: false });
+      await untilWatched(fixture.hooks, report);
+      await untilWatched(fixture.hooks, sibling);
+
+      fs.writeFileSync(report, 'draft 2 from another program\n');
+      fs.writeFileSync(sibling, 'report 2 from another program\n');
+
+      await waitForDiskVersion(fixture.store, sibling, 'report 2 from another program\n');
     });
   });
 });

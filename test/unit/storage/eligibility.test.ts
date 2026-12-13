@@ -2,6 +2,7 @@
 // hooks' `historyBlock` map every rules verdict alike, so a Restore that asked by the block and the store that checks it
 // again inside its queue never disagree about a file whose settings did not change.
 import * as assert from 'node:assert/strict';
+import { posix } from 'node:path';
 import type { HistoryStore } from '../../../src/contracts';
 import { eligibilityOfVerdict } from '../../../src/core/storage/eligibility';
 import { historyVerdict, type HistoryVerdict } from '../../../src/core/rules/historyRules';
@@ -74,6 +75,7 @@ describe('The eligibility the store checks and the block Restore asks by (HK-11)
         includeDotFiles: input.includeDotFiles,
         projectRoot: input.project?.root,
         isHistoryPath: input.isHistoryPath,
+        pathApi: posix,
       });
       assert.equal(verdict, input.verdict, 'setup: the inputs give another verdict');
 

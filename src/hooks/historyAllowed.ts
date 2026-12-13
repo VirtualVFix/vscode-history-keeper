@@ -1,4 +1,5 @@
 // The history rules applied to a path with what the store knows about it, shared by the save hooks and disk capture.
+import * as nodePath from 'node:path';
 import type { HistoryStore } from '../contracts';
 import { historyVerdict } from '../core/rules/historyRules';
 import type { Settings } from '../model';
@@ -16,6 +17,8 @@ export function historyBlock(store: HistoryStore, path: string, settings: Settin
     includeDotFiles: settings.includeDotFiles,
     projectRoot: store.projectFor(path)?.root,
     isHistoryPath: store.isHistoryPath(path),
+    // Saves and disk changes come from this host's file system, so its own path rules split the names.
+    pathApi: nodePath,
   });
   switch (verdict) {
     case 'keep':
