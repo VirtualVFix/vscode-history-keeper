@@ -59,6 +59,8 @@ const KIND_LABELS: Readonly<Record<VersionKind, string>> = {
  */
 const SKIP_LABELS: Record<SkipKey, string> = {
   unchanged: 'Saves skipped, unchanged',
+  superseded: 'Saves skipped, replaced by a newer save',
+  keptMarked: 'Saves skipped, checkpoint kept',
   exclude: 'Saves skipped, excluded',
   excludeDotFiles: 'Saves skipped, dot file',
   enabled: 'Saves skipped, history off',

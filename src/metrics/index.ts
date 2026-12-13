@@ -2,6 +2,7 @@
 import { commands, ExtensionMode, window, workspace, type ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
 import type { CensusSource, Log, SectionActivation } from '../contracts';
+import type { ActivitySnapshot } from '../core/metrics/aggregate';
 import type { MetricsSwitch } from '../core/metrics/switch';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { CensusProbe, type CensusHold } from './censusProbe';
@@ -20,6 +21,8 @@ export interface MetricsTestHooks {
   censusCalls(): number;
   /** Holds the census port's listings and stats until released, so a test can stop a count part way. */
   holdCensus(): CensusHold;
+  /** The activity numbers so far, or undefined while metrics are off. */
+  activity(): ActivitySnapshot | undefined;
 }
 
 /** What the metrics section is built from. */
@@ -81,6 +84,7 @@ export function activateMetrics(context: ExtensionContext, deps: MetricsDeps): S
     panel: () => panel?.hooks,
     censusCalls: () => probe.callCount(),
     holdCensus: () => probe.hold(),
+    activity: () => metrics.aggregate()?.snapshot(),
   };
   return inTest ? { testHooks } : {};
 }

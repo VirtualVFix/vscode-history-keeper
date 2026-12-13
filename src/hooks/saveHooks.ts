@@ -218,6 +218,8 @@ export class SaveHooks implements Disposable {
     try {
       const stat = await statPath(path);
       if (!isFileStat(stat)) {
+        // The file is gone (or is a folder) by the time the hook looks: the save kept nothing.
+        this.deps.metrics?.()?.saveSkipped('missing', false);
         return undefined;
       }
       if (exceedsSizeLimit(stat.size, settings.maxFileSizeMB)) {
@@ -324,11 +326,19 @@ export class SaveHooks implements Disposable {
   /** After VS Code wrote: keeps the saved file as a version. */
   private async keepVersion(path: string, revision: SavedRevision | undefined, sequence: number): Promise<void> {
     const { store, log } = this.deps;
-    if (revision === undefined || !this.wants(path, readSettings())) {
+    // Gone, blocked or unwanted at the read: that was reported there, and a restore's own save is never reported.
+    if (revision === undefined || this.unrecorded.has(path)) {
+      return;
+    }
+    // The rules may have changed while this job waited its turn: the save is counted under the setting that blocks it now.
+    const block = historyBlock(store, path, readSettings());
+    if (block !== undefined) {
+      this.deps.metrics?.()?.saveBlocked(block);
       return;
     }
     // Bytes of a later save under this save's time would be a version that never was on disk, so it is dropped.
     if (!(await this.ownsItsBytes(path, sequence, revision))) {
+      this.deps.metrics?.()?.saveSkipped('superseded', false);
       // Without a later save pending, the file was changed by something else while it was read.
       if (this.savesAfter(path, sequence).length > 0) {
         log.info(`Kept no version for an earlier save of ${path}: a later save changed the file before its bytes were read.`);

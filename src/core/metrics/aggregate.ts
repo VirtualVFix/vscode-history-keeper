@@ -1,11 +1,11 @@
 // The recorder while metrics are on: counts what the store and the hooks report and keeps the durations, in memory
 // that does not grow with the length of the session.
-import type { HistoryEligibility, MetricsRecorder, SkipReason } from '../../contracts';
+import type { HistoryEligibility, MetricsRecorder, MetricsSkipReason } from '../../contracts';
 import { VERSION_KINDS, type VersionKind } from '../../model';
 import { Durations, type DurationSummary } from './durations';
 
-/** Why a save kept nothing: the store's reasons, and the settings that stopped it in the hooks. */
-export type SkipKey = SkipReason | Exclude<HistoryEligibility, 'allowed'>;
+/** Why a save kept nothing: the store's reasons, the two only metrics tell apart, and the settings that stopped it. */
+export type SkipKey = MetricsSkipReason | Exclude<HistoryEligibility, 'allowed'>;
 
 /** The numbers of a session so far. A copy: later reports leave it alone. */
 export interface ActivitySnapshot {
@@ -79,7 +79,7 @@ export class MetricsAggregate implements MetricsRecorder {
     this.write.add(event.ms);
   }
 
-  saveSkipped(reason: SkipReason, _held: boolean): void {
+  saveSkipped(reason: MetricsSkipReason, _held: boolean): void {
     // A held request's skip counts under its reason like any other: the page doesn't tell them apart.
     this.skip(reason);
   }

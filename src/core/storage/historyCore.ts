@@ -38,6 +38,7 @@ import { ArchiveMover, fileRenamer, folderRenamer, type EntryFile, type Renamer,
 import { entryFileName, entryFolderOf, isArchiveRelatedName, joinEntry, monthOf, versionPathOfEntry } from './archivePaths';
 import { ArchiveStore, type ArchivedVersion, type ArchiveSaveRequest, type ArchiveSaveResult, type PlainTwin, type RemoveMode, type StoreArchiveDeps } from './archiveStore';
 import { BoundaryFileSystem } from './boundary';
+import { countEligibilityChange } from '../metrics/eligibilityCount';
 import { eligibilityOfVerdict } from './eligibility';
 import { fileHolds, fileMatchesIdentity } from './fileBytes';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
@@ -782,7 +783,15 @@ export class HistoryCore {
   }
 
   /** See `HistoryStore.sweep`. */
-  sweep(): Promise<void> {
+  async sweep(): Promise<void> {
+    await this.sweepInspected();
+  }
+
+  /**
+   * The full sweep, as `sweep`, that also says whether it looked at a root: true when at least one root passed `mayIntake`
+   * and its intake ran. With archives off, or no root writable, nothing was inspected and the metrics don't count a sweep.
+   */
+  sweepInspected(): Promise<boolean> {
     return this.tracked(() => this.intakeRoots('agent'));
   }
 
@@ -978,20 +987,26 @@ export class HistoryCore {
     return !this.disposed && this.flushing === 0 && this.archiveStore?.writable(root) === true && this.deps.settings().storageArchive === 'monthly';
   }
 
-  /** One pass of `kind` over every root of this window, a root at a time. A root that fails is logged and the others go on. */
-  private async intakeRoots(kind: IntakeKind): Promise<void> {
+  /**
+   * One pass of `kind` over every root of this window, a root at a time. A root that fails is logged and the others go on.
+   * True when at least one root was taken in hand (it passed `mayIntake` and its intake started), failed or not.
+   */
+  private async intakeRoots(kind: IntakeKind): Promise<boolean> {
     this.intakeRuns += 1;
+    let inspected = false;
     try {
       for (const root of this.archiveRoots()) {
         if (!this.mayIntake(root)) {
           continue;
         }
+        inspected = true;
         try {
           await this.intakeRoot(root, kind);
         } catch (error) {
           this.deps.log.warn(`Couldn't move plain versions in ${root} into archives: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      return inspected;
     } finally {
       this.intakeRuns -= 1;
       wakeAll(this.intakeEnded);
@@ -1781,6 +1796,11 @@ export class HistoryCore {
     return this.deps.now?.() ?? Date.now();
   }
 
+  /** Whether `sourcePath` gets history under the settings now. The store uses it to count a request answered `eligibilityChanged` under the setting that blocks the file. */
+  currentEligibility(sourcePath: string): HistoryEligibility {
+    return this.eligibilityOf(sourcePath, this.deps.settings());
+  }
+
   /** Whether `sourcePath` gets history under `settings` now, by the same inputs the hooks' `historyBlock` uses. */
   private eligibilityOf(sourcePath: string, settings: StoreSettings): HistoryEligibility {
     return eligibilityOfVerdict(
@@ -1995,8 +2015,10 @@ export class HistoryCore {
    * Writes a version. With `isHeld` (a request that waited for its window's end) a version of the same second that is
    * not plain, such as a checkpoint, an original, a note or an agent's version, is never replaced: nothing is written and
    * the debug log names that version. A request that was made at once keeps the same second rule it always had.
+   * `observer`, given only by the measuring, hears what the outcome alone doesn't say: the bytes persisted, and a held
+   * write that kept a marked version. It never changes what is read, written or returned.
    */
-  private async save(sourcePath: string, request: SaveRequest, isHeld = false): Promise<SaveOutcome> {
+  private async save(sourcePath: string, request: SaveRequest, isHeld = false, observer?: SaveObserver): Promise<SaveOutcome> {
     const settings = this.deps.settings();
     const rejected = this.rejection(sourcePath, request, settings);
     if (rejected !== undefined) {
@@ -2008,6 +2030,8 @@ export class HistoryCore {
     if (typeof content === 'string') {
       return { saved: false, reason: content };
     }
+    // The length of what is persisted, known here without a look at the disk once the version is written.
+    observer?.persisted(content.byteLength);
 
     const time = Math.floor((request.time ?? this.now()) / 1000) * 1000;
     const timestamp = formatTimestamp(time);
@@ -2041,14 +2065,14 @@ export class HistoryCore {
     );
     const notPlain = sameSecond.find((version) => !isPlainRequest(version));
     if (isHeld && notPlain !== undefined) {
-      return this.skippedHeld(sourcePath, notPlain.versionPath);
+      return this.skippedHeld(sourcePath, notPlain.versionPath, observer);
     }
 
     // A held save looks again under the archive's lock: another window may have committed a checkpoint of this second since
     // the listing above, and a refusal there is no reason for a plain file.
     const saved = await this.saveToArchive(settings, { sourcePath, storageRoot: loc.storageRoot, entryName, timestamp, time, content, refuseProtected: isHeld }, meta);
     if (saved.outcome === 'refused') {
-      return this.skippedHeld(sourcePath, saved.versionPath);
+      return this.skippedHeld(sourcePath, saved.versionPath, observer);
     }
     const archivePath = saved.outcome === 'archived' ? saved.archivePath : undefined;
     let writtenPath = versionPath;
@@ -2084,11 +2108,12 @@ export class HistoryCore {
 
   /**
    * The answer to a held save that found a version of its second that is not plain: nothing is written, and the debug log
-   * names that version. The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this;
-   * `measuredSave` reports it to the metrics recorder as `unchanged` too.
+   * names that version. The reason is only read as "nothing written" by `writeHeld`, the one caller that asks for this.
+   * The bytes may well differ, so the metrics recorder hears `keptMarked` through `observer`, not `unchanged`.
    */
-  private skippedHeld(sourcePath: string, versionPath: string): SaveOutcome {
+  private skippedHeld(sourcePath: string, versionPath: string, observer: SaveObserver | undefined): SaveOutcome {
     this.deps.log.debug(`Skipped the held version of ${sourcePath}: ${versionPath} is not a plain version and the held one would have replaced it.`);
+    observer?.keptMarked();
     return { saved: false, reason: 'unchanged' };
   }
 
@@ -2604,9 +2629,20 @@ export class HistoryCore {
   /** `save` with its duration and outcome reported to `recorder`. */
   private async recordSave(recorder: Recorder, sourcePath: string, request: SaveRequest, isHeld: boolean): Promise<SaveOutcome> {
     const started = recorder.now();
+    // What the save itself saw: the length of the content it persisted, so no stat runs inside the write queue.
+    let bytes = 0;
+    let keptMarked = false;
+    const observer: SaveObserver = {
+      persisted: (length) => {
+        bytes = length;
+      },
+      keptMarked: () => {
+        keptMarked = true;
+      },
+    };
     let outcome: SaveOutcome;
     try {
-      outcome = await this.save(sourcePath, request, isHeld);
+      outcome = await this.save(sourcePath, request, isHeld, observer);
     } catch (error) {
       recorder.saveFailed(isHeld);
       throw error;
@@ -2614,23 +2650,17 @@ export class HistoryCore {
     const ms = recorder.now() - started;
     if (outcome.saved) {
       const { version } = outcome;
-      // The content the request carried, so no stat runs inside the write queue; a request without content (the file as it
-      // is on disk) is measured by the file that was kept, and an archived version carries its size.
-      const bytes = request.content?.byteLength ?? version.size ?? (await this.sizeOnDisk(version.versionPath));
       recorder.versionWritten({ kind: version.kind, held: isHeld, archived: version.size !== undefined, ms, bytes, purged: outcome.purged });
     } else if (isHeld) {
-      recorder.saveSkipped(outcome.reason, true);
+      if (keptMarked) {
+        recorder.saveSkipped('keptMarked', true);
+      } else if (outcome.reason === 'eligibilityChanged') {
+        countEligibilityChange(recorder, this.currentEligibility(sourcePath), true);
+      } else {
+        recorder.saveSkipped(outcome.reason, true);
+      }
     }
     return outcome;
-  }
-
-  /** The size of the file at `filePath`, 0 when it can't be read: a number for the page must never fail a save. */
-  private async sizeOnDisk(filePath: string): Promise<number> {
-    try {
-      return (await this.fs.stat(filePath))?.size ?? 0;
-    } catch {
-      return 0;
-    }
   }
 
   /**
@@ -2683,6 +2713,14 @@ export class HistoryCore {
 
 /** The recorder a `RecorderSource` gives while metrics are on. */
 type Recorder = NonNullable<ReturnType<RecorderSource>>;
+
+/** What a save tells the measuring beyond its outcome: only `recordSave` passes one. */
+interface SaveObserver {
+  /** The length of the content the save persists. */
+  persisted(bytes: number): void;
+  /** A held write kept a version of its second that is not plain, and wrote nothing. */
+  keptMarked(): void;
+}
 
 /** The archives of a store that has none. */
 const NO_ARCHIVES: AsyncIterable<never> = {

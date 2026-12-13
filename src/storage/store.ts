@@ -17,6 +17,7 @@ import type {
   StorageTarget,
   UnpackReport,
 } from '../contracts';
+import { countEligibilityChange } from '../core/metrics/eligibilityCount';
 import { ChangeBatcher } from '../core/storage/changeBatcher';
 import { HistoryCore, type OrphanRoot, type PlainChangeKind } from '../core/storage/historyCore';
 import { isInside, withoutTrailingSeparator } from '../core/storage/layout';
@@ -163,7 +164,13 @@ export class VscodeHistoryStore implements HistoryStore {
     }
     // The writes the core makes report themselves; this reports what the request itself was answered.
     return answer.then((outcome) => {
-      if (!outcome.saved) {
+      if (outcome.saved) {
+        return outcome;
+      }
+      if (outcome.reason === 'eligibilityChanged') {
+        // Counted under the setting that blocks the file now, as the hooks count a block they see themselves.
+        countEligibilityChange(recorder, this.core.currentEligibility(sourcePath), false);
+      } else {
         recorder.saveSkipped(outcome.reason, false);
       }
       return outcome;
@@ -232,7 +239,19 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   sweep(): Promise<void> {
-    return this.timed(() => this.core.sweep(), (recorder, ms) => recorder.sweepRan(ms));
+    // Off: the core's own promise, with no extra turn of the event loop.
+    if (this.metrics() === undefined) {
+      return this.core.sweep();
+    }
+    // A sweep that skipped every root (archives off) is no sample: its duration would be the time of doing nothing.
+    return this.timed(
+      () => this.core.sweepInspected(),
+      (recorder, ms, inspected) => {
+        if (inspected) {
+          recorder.sweepRan(ms);
+        }
+      },
+    ).then(() => undefined);
   }
 
   /** Opens the read-only port each storage count walks. */
