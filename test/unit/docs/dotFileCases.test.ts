@@ -151,6 +151,23 @@ describe('HK-75: the dot rule in each case, in the README and the agents guide',
     assert.ok(wins.length > 0, 'no sentence of scenario 4 says `historyKeeper.exclude` wins over an exception');
   });
 
+  it('HK-75: guide scenario 4 step 2 says the checkpoint fails for an unlisted dot file only while historyKeeper.excludeDotFiles is on', () => {
+    const heading = docHeadings(guide()).find((h) => /^4\. /.test(h.text));
+    assert.ok(heading, 'the guide has no scenario 4');
+    const step = sectionText(guide(), heading.text)
+      .split('\n')
+      .find((line) => line.startsWith('2. '));
+    assert.ok(step, 'scenario 4 has no step 2');
+    assert.ok(step.includes('`historyKeeper.excludeDotFiles`'), step);
+  });
+
+  it("HK-75: the guide's rule on skipping dot files says what to do with historyKeeper.excludeDotFiles off", () => {
+    const item = proseBlocks(withoutCodeBlocks(sectionText(guide(), 'Rules'))).find((block) => block.includes('Skip a dot file'));
+    assert.ok(item, 'no rule says to skip a dot file');
+    const off = sentences(item).filter((sentence) => sentence.includes('`historyKeeper.excludeDotFiles`') && /`false`|\boff\b/.test(sentence));
+    assert.ok(off.length > 0, 'the rule on dot files never says what to do with `historyKeeper.excludeDotFiles` off');
+  });
+
   it('HK-75: the guide says .github/.env gets history under the default exception', () => {
     const named = sentences(withoutCodeBlocks(guide())).filter((sentence) => sentence.includes('`.github/.env`') && /\bgets? history\b/i.test(sentence));
     assert.ok(named.length > 0, 'no sentence of the guide says `.github/.env` gets history');
