@@ -239,7 +239,7 @@ export class VscodeHistoryStore implements HistoryStore {
   }
 
   sweep(): Promise<void> {
-    // Off: the core's own promise, with no extra turn of the event loop.
+    // Off: the core's own promise, with no clock read and no wrapper of the store's.
     if (this.metrics() === undefined) {
       return this.core.sweep();
     }

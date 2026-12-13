@@ -300,7 +300,8 @@ export interface CensusPort {
   /** What is at `path`, or undefined. */
   stat: HistoryFileSystem['stat'];
   /**
-   * The archives directly in `root`, one at a time. Never writes, repairs or logs. Rejects when `root` can't be listed;
+   * The archives directly in `root`, one at a time. Never writes or repairs; a refused path is logged once per session,
+   * as the store's own reads log it. Rejects when `root` can't be listed;
    * stops, with no further read, once the count's cancel is set.
    */
   archiveIndexes(root: string): AsyncIterable<CensusArchive>;

@@ -163,8 +163,8 @@ export class MetricsPanel implements Disposable {
 
   /**
    * Tells a visible page that the count ended, at once when the last post is a second old, else at the next timer tick
-   * (the end changes the view, so that tick posts it). A count that is quicker than a tick is never lost, and the page
-   * still gets at most one post a second.
+   * (the end changes the view, so that tick posts it). A count that is quicker than a tick is never lost, and the timer
+   * skips a tick that comes right after another post, so the page stays near one post a second.
    */
   private postFinished(): void {
     if (this.panel.visible && Date.now() - this.lastPostAt >= POST_INTERVAL_MS) {
@@ -195,7 +195,17 @@ export class MetricsPanel implements Disposable {
     if (this.disposed || !this.panel.visible) {
       this.stopTimer();
     } else if (this.timer === undefined) {
-      this.timer = setInterval(() => this.post(false), POST_INTERVAL_MS);
+      this.timer = setInterval(() => this.tick(), POST_INTERVAL_MS);
+    }
+  }
+
+  /**
+   * The timer's post. A forced post (Refresh, a reveal) or a finished count less than half an interval ago takes this
+   * tick's place, so the two don't reach the page a few milliseconds apart. Half, because a timer may fire a little early.
+   */
+  private tick(): void {
+    if (Date.now() - this.lastPostAt >= POST_INTERVAL_MS / 2) {
+      this.post(false);
     }
   }
 

@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS } from '../../../src/model';
 import { addVersions, commandFile, stubConfirm, uniqueName, userSetting, versionTarget } from '../commands/helpers';
 import { Cleanup, closeAllEditors, recordMessages, replaceWorkspaceFs, versionsOf, versionText, waitFor } from '../hooks/helpers';
 import { hooksFile, recordAsk } from '../hooks/scenario';
+import { untilStoreIdle } from '../storage/archiveHelpers';
 import { metricsFixture, setMetrics, within, type MetricsFixture } from './helpers';
 
 /** How long a held step may take to be reached before the test says its setup failed. */
@@ -271,6 +272,8 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     recordAsk(cleanup, hooks, undefined);
     await userSetting(cleanup, 'storage.archive', 'off');
     await hooks.idle();
+    // A sweep check an earlier test armed would add its own sample during the Refresh.
+    await untilStoreIdle(fixture.api);
     const before = activity().sweep.count;
 
     await commands.executeCommand(COMMANDS.refresh);
@@ -283,6 +286,8 @@ describe('metrics activity: saves that keep nothing (HK-69) and the sweep of Ref
     await setMetrics(cleanup, true);
     assert.equal(workspace.getConfiguration(CONFIG_SECTION).get<string>('storage.archive'), 'monthly', 'setup: archives are not on in this window');
     await hooks.idle();
+    // A sweep check an earlier test armed would add its own sample during the Refresh.
+    await untilStoreIdle(fixture.api);
     const before = activity().sweep.count;
 
     await commands.executeCommand(COMMANDS.refresh);

@@ -233,6 +233,7 @@ export class SaveHooks implements Disposable {
       const stable = after !== undefined && after.mtime === stat.mtime && after.size === stat.size;
       return { content, time, mtime: stat.mtime, size: stat.size, stable };
     } catch (error) {
+      // Counted once, as an error logged (the log reports `error` calls to the recorder): it is no skip and no failed write.
       this.deps.log.error(`Couldn't read ${path} after the save: ${errorText(error)}`);
       return undefined;
     }

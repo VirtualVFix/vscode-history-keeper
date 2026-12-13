@@ -200,24 +200,30 @@ class Census {
     if (scope.unreadable) {
       return true;
     }
-    try {
-      for await (const archive of this.port.archiveIndexes(scope.root)) {
+    const archives = this.port.archiveIndexes(scope.root)[Symbol.asyncIterator]();
+    for (;;) {
+      // Only the port's answer is caught: a fault in the counting below fails the count rather than hiding as a folder.
+      let next: IteratorResult<CensusArchive>;
+      try {
+        next = await archives.next();
+      } catch {
         if (this.cancelled()) {
           return false;
         }
-        if (!(await this.countArchive(scope, archive))) {
-          return false;
-        }
+        // The root couldn't be listed for its archives: one unreadable folder, and the other roots are still counted.
+        scope.unreadable = true;
+        this.foldersUnreadable++;
+        return true;
       }
-    } catch {
-      if (this.cancelled()) {
+      if (next.done === true) {
+        return true;
+      }
+      if (this.cancelled() || !(await this.countArchive(scope, next.value))) {
+        // Ends the port's reading, as leaving a for-await loop would.
+        await archives.return?.();
         return false;
       }
-      // The root couldn't be listed for its archives: one unreadable folder, and the other roots are still counted.
-      scope.unreadable = true;
-      this.foldersUnreadable++;
     }
-    return true;
   }
 
   /** Counts one archive: its problem, or its entries in batches. False when cancelled. */
