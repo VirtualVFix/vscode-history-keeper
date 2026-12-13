@@ -433,6 +433,43 @@ describe('HistoryCore census: cancelling the zip listing (HK-67)', () => {
     await drained;
     assert.deepEqual(zipReads(r, mark), []);
   });
+
+  it('HK-67: makes no further read on an open zip, and opens no other, once cancelled while its first read is held', async () => {
+    const r = rig({ archive: {} });
+    plantZip(r, NOVEMBER, [`src/main_${T2}.ts`]);
+    plantZip(r, DECEMBER, [`src/main_${NOW_STAMP}.ts`]);
+    const cancel = { cancelled: false };
+    const port = r.core.censusSource().open(cancel);
+    const reading = deferred();
+    const release = deferred();
+    let held = false;
+    r.kit.files.before = async (call) => {
+      if (!held && call.op === 'read' && call.path.startsWith(`${ALPHA_ROOT}/history-`)) {
+        held = true;
+        reading.resolve();
+        await release.promise;
+      }
+    };
+    const drained = (async (): Promise<string[]> => {
+      const yielded: string[] = [];
+      for await (const archive of port.archiveIndexes(ALPHA_ROOT)) {
+        yielded.push(archive.archivePath);
+      }
+      return yielded;
+    })();
+    const waiting = await Promise.race([reading.promise.then(() => true), drained.then(() => false)]);
+    assert.ok(waiting, 'setup: the listing ended without reading a zip');
+    cancel.cancelled = true;
+    const mark = r.kit.files.calls.length;
+    release.resolve();
+    const yielded = await drained;
+    const started = r.kit.files.calls
+      .slice(mark)
+      .filter((call) => call.op === 'read' || call.op === 'readSmall' || call.op === 'fstat' || call.op === 'openRead' || call.op === 'stamp')
+      .map((call) => `${call.op} ${call.path}`);
+    assert.deepEqual(started, [], 'a read started after the cancel');
+    assert.deepEqual(yielded, [], 'the listing yielded a zip after the cancel');
+  });
 });
 
 describe('HistoryCore census: folders as the volume names them (HK-68)', () => {
@@ -511,6 +548,19 @@ describe('HistoryCore census: zips it could not read (HK-72)', () => {
     const result = await count(r.core);
     assert.deepEqual([result.zipsNeedingRepair, result.zipsUnreadable], [1, 0]);
   });
+
+  // A whole zip the reader won't take in because its directory is over the read caps: nothing says it is damaged.
+  for (const [label, tunables] of [
+    ['more records than readMaxEntries', { readMaxEntries: 1 }],
+    ['a directory over readMaxDirectoryBytes', { readMaxDirectoryBytes: 40 }],
+  ] as const) {
+    it(`HK-72: counts a valid zip with ${label} as unreadable, not as needing repair`, async () => {
+      const r = rig({ archive: { tunables } });
+      plantZip(r, NOVEMBER, [`src/main_${T2}.ts`, `src/other_${T2}.ts`]);
+      const result = await count(r.core);
+      assert.deepEqual([result.zipsNeedingRepair, result.zipsUnreadable], [0, 1]);
+    });
+  }
 
   it('HK-72: counts a zip that was read as neither unreadable nor needing repair', async () => {
     const r = rig({ archive: {} });

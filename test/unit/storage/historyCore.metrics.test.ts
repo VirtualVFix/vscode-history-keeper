@@ -627,6 +627,25 @@ describe('HistoryCore metrics: a held write that keeps a marked version of its s
     assert.deepEqual(recorder.reports().slice(before), [{ method: 'saveSkipped', reason: 'keptMarked', held: true }]);
   });
 
+  // Any version of the second that a plain save would not have written counts the same way, not just a checkpoint.
+  for (const [label, meta] of [
+    ['an original', { kind: 'original' }],
+    ['a save with a note', { kind: 'save', note: 'noted by hand ✓' }],
+    ["an agent's save", { kind: 'save', source: 'agent' }],
+  ] as const) {
+    it(`HK-69: reports a held write that kept ${label} of its second as keptMarked, held, not as unchanged`, async () => {
+      const { h, recorder } = windowed();
+      savedVersion(await request(h, NOW, 'a'));
+      assert.deepEqual(plain(await request(h, NOW + 2 * SECOND + 400, 'held text')), DEFERRED);
+      h.fs.writeOutside(mainAt(2), 'marked text');
+      h.fs.writeOutside(mainAt(2) + '.meta.json', sidecarText(meta));
+      const before = recorder.reports().length;
+      await h.timers.advanceTo(NOW + W * SECOND);
+      assert.deepEqual(recorder.reports().slice(before), [{ method: 'saveSkipped', reason: 'keptMarked', held: true }]);
+      assert.equal(h.fs.text(mainAt(2)), 'marked text', 'the held write replaced the marked version');
+    });
+  }
+
   it("HK-69: leaves the plain checkpoint's bytes and label as they were when the held write keeps it", async () => {
     const { h } = await heldOverPlainCheckpoint();
     await h.timers.advanceTo(NOW + W * SECOND);

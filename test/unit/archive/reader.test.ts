@@ -7,7 +7,7 @@ import { encodeDirectory, encodeEntry } from '../../../src/core/archive/format';
 import type { CentralRecord } from '../../../src/core/archive/format';
 import { ArchiveError } from '../../../src/core/archive/ports';
 import type { ArchiveHandle } from '../../../src/core/archive/ports';
-import { localSpan, readArchive, readEntryData } from '../../../src/core/archive/reader';
+import { exceedsReadLimits, localSpan, readArchive, readEntryData } from '../../../src/core/archive/reader';
 import type { ArchiveEntry, ParsedArchive, ReadCaps } from '../../../src/core/archive/reader';
 import { MemoryArchiveFiles } from './memoryFiles';
 import { ourArchive } from './ourArchive';
@@ -938,6 +938,39 @@ describe('archive reader: caps', () => {
     );
   });
 
+  it('HK-72: marks the broken error for one record more than maxEntries as over the read limits', async () => {
+    const error = await rejectsWithKind(parse(ourArchive(items).bytes, { ...DEFAULT_CAPS, maxEntries: 3 }), 'broken');
+    assert.equal(exceedsReadLimits(error), true);
+  });
+
+  it('HK-72: marks the broken error for a directory one byte over maxDirectoryBytes as over the read limits', async () => {
+    const our = ourArchive(items);
+    const size = our.bytes.length - 22 - our.directoryOffset;
+    const error = await rejectsWithKind(parse(our.bytes, { ...DEFAULT_CAPS, maxDirectoryBytes: size - 1 }), 'broken');
+    assert.equal(exceedsReadLimits(error), true);
+  });
+
+  const whole = (): { bytes: Uint8Array; directoryOffset: number } => ourArchive(items);
+  for (const [label, damaged] of [
+    ['a file that ends inside the directory', (): Uint8Array => whole().bytes.subarray(0, whole().directoryOffset + 10)],
+    ['a first record without the central signature', (): Uint8Array => patch(whole().bytes, whole().directoryOffset, u32(0x12345678))],
+    // Within every cap, but its count can't fit its bytes: damaged, not too big.
+    ['an end record that counts more records than the directory holds', (): Uint8Array => buildArchive([{ name: 'a.txt' }, { name: 'b.txt' }], { end: { entries: 3, entriesOnDisk: 3 } }).bytes],
+  ] as const) {
+    it(`HK-72: does not mark the broken error of ${label} as over the read limits`, async () => {
+      const error = await rejectsWithKind(parse(damaged()), 'broken');
+      assert.equal(exceedsReadLimits(error), false);
+    });
+  }
+
+  it('HK-72: says no error is over the read limits that the cap check did not throw, whatever its kind and message', () => {
+    const lookalike = new ArchiveError('broken', ARCHIVE_PATH, 'A directory of 4 records and 300 bytes is over the limits');
+    assert.deepEqual(
+      [lookalike, new Error('over the limits'), undefined, 'broken'].map((value) => exceedsReadLimits(value)),
+      [false, false, false, false],
+    );
+  });
+
   it('measures maxEntryBytes against the inflated size, not the compressed size', async () => {
     const data = textBytes(5000);
     const bytes = ourArchive([{ name: 'a.txt', data, mtimeMs: MTIME }]).bytes;
@@ -947,6 +980,32 @@ describe('archive reader: caps', () => {
       archive.skipped.map((s) => s.reason),
       ['size'],
     );
+  });
+});
+
+describe('archive reader: other work runs while a large directory is decoded (HK-67)', () => {
+  /** An archive we wrote with `count` empty entries. */
+  function manyEntries(count: number): Uint8Array {
+    return ourArchive(Array.from({ length: count }, (_, i) => ({ name: `f/${String(i).padStart(5, '0')}.txt`, data: new Uint8Array(0), mtimeMs: MTIME }))).bytes;
+  }
+
+  /** Reads `bytes` through the in-memory port, whose calls never leave the microtask queue, and says whether a macrotask queued at the start ran first. */
+  async function macrotaskRanDuringRead(bytes: Uint8Array): Promise<{ ran: boolean; records: number }> {
+    const handle = await openBytes(bytes);
+    let ran = false;
+    setImmediate(() => {
+      ran = true;
+    });
+    const archive = await readArchive(handle, DEFAULT_CAPS);
+    return { ran, records: archive.records.length };
+  }
+
+  it('HK-67: lets a macrotask queued before the read run before the read of a 5,000-record directory resolves', async () => {
+    assert.deepEqual(await macrotaskRanDuringRead(manyEntries(5000)), { ran: true, records: 5000 });
+  });
+
+  it('HK-67: resolves the read of a 1,023-record directory with no macrotask turn, as before', async () => {
+    assert.deepEqual(await macrotaskRanDuringRead(manyEntries(1023)), { ran: false, records: 1023 });
   });
 });
 

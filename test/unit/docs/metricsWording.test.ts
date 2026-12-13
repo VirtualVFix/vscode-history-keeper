@@ -74,8 +74,8 @@ describe('HK-74: the rows of the metrics page, as the README names them', () => 
     'Counted at',
     "Zips that couldn't be read",
     'Zips that need repair',
-    'Saves skipped, replaced by a newer save',
-    'Saves skipped, checkpoint kept',
+    'Saves skipped, file changed again before it was read',
+    'Saves skipped, kept an existing checkpoint, note or original',
     'Saves skipped, file missing',
     'Saves skipped, settings changed',
   ];
@@ -98,12 +98,22 @@ describe('HK-74: the rows of the metrics page, as the README names them', () => 
     assert.ok(mentions('Zips that need repair').some((text) => /\bread and found broken\b/i.test(text)));
   });
 
-  it('HK-74: says "Saves skipped, replaced by a newer save" is a save whose bytes were replaced before they were read', () => {
-    assert.ok(mentions('Saves skipped, replaced by a newer save').some((text) => /\breplaced\b/i.test(text) && /\bbefore\b/i.test(text)));
+  it('HK-69: says "Saves skipped, file changed again before it was read" covers a later save and another program', () => {
+    assert.ok(
+      mentions('Saves skipped, file changed again before it was read').some((text) => /\blater save\b/i.test(text) && /\banother program\b/i.test(text) && /\bbefore\b/i.test(text)),
+    );
   });
 
-  it('HK-74: says "Saves skipped, checkpoint kept" is a held write that left a checkpoint or note alone', () => {
-    assert.ok(mentions('Saves skipped, checkpoint kept').some((text) => /\bcheckpoint or (a )?note\b/i.test(text)));
+  it('HK-69: says "Saves skipped, kept an existing checkpoint, note or original" covers every version that is not a plain save', () => {
+    assert.ok(
+      mentions('Saves skipped, kept an existing checkpoint, note or original').some(
+        (text) => /\bheld\b/i.test(text) && /\bnot a plain save\b|\bisn't a plain save\b/i.test(text) && /\boriginal\b/i.test(text) && /\bagent's\b/i.test(text),
+      ),
+    );
+  });
+
+  it(`HK-72: says "Zips that couldn't be read" includes a directory larger than History Keeper reads`, () => {
+    assert.ok(mentions("Zips that couldn't be read").some((text) => /\blarger than\b/i.test(text)));
   });
 
   it('HK-74: says "Saves skipped, file missing" also counts a file that was gone when it was read', () => {
