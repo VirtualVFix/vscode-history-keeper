@@ -1197,12 +1197,16 @@ export class ArchiveStore {
 
   /**
    * What the archives of `storageRoot` hold, from their directories alone: `live` is each file's size less its dead bytes
-   * (what a compaction would leave), `disk` the file sizes. An archive that can't be listed counts nothing.
+   * (what a compaction would leave), `disk` the file sizes. An archive that can't be listed counts nothing. Undefined when
+   * `stopped` says so before an archive's directory is read: the measure was cancelled.
    */
-  async sizeOfArchives(storageRoot: string): Promise<{ readonly live: number; readonly disk: number }> {
+  async sizeOfArchives(storageRoot: string, stopped: () => boolean = () => false): Promise<{ readonly live: number; readonly disk: number } | undefined> {
     let live = 0;
     let disk = 0;
     for (const { archivePath } of await this.archivesIn(storageRoot)) {
+      if (stopped()) {
+        return undefined;
+      }
       const directory = await this.directoryOf(archivePath);
       if (directory !== undefined) {
         live += directory.fileSize - directory.deadBytes;

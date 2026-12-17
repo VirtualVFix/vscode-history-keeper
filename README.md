@@ -36,6 +36,8 @@ History Keeper keeps a copy of every file you save, so you can compare and resto
 - [Metrics](#metrics)
 - [VS Code's built-in history](#vs-codes-built-in-history)
 - [Settings](#settings)
+  - [Built-in excludes](#built-in-excludes)
+  - [Storage limit](#storage-limit)
   - [Dot files](#dot-files)
 - [Commands](#commands)
 - [Keybindings](#keybindings)
@@ -68,8 +70,9 @@ npm run package
 - Restores a version, and keeps the content it replaced as a version first, so a restore can be undone. Brings back a deleted file from its newest version.
 - Saves a checkpoint of a file with a note, like "Before splitting parse()".
 - Moves a file's history when you rename or move the file or its folder in VS Code.
-- Skips a save when nothing changed, and drops old versions by age, by count and by file size.
-- Keeps dot files, and common generated files like build output and caches, out of the history by default. You can list exceptions. See Dot files under Settings.
+- Skips a save when nothing changed, and drops old versions by age, by count and by the size of a project's history.
+- Keeps a project's history under 100 MB by default, and a file's versions under 100. See Storage limit under Settings.
+- Keeps dot files, and common generated files like build output, dependencies and caches, out of the history by default, with a built-in list that you can add to and take from. See Built-in excludes and Dot files under Settings.
 - While a file keeps changing, keeps its first version and then the state at the end of each time window, 5 seconds by default (`historyKeeper.mergeWindow`).
 - Waits up to 4 seconds when you close or reload a window, so versions still being written or held for the end of a window are kept.
 - Offers to keep `.history` out of git and out of search the first time a project gets one.
@@ -179,7 +182,7 @@ Next to a version there can be a sidecar, `<version file name>.meta.json`, for e
 
 A sidecar exists only for a kind other than `save`, or when there is a note or a source. Delete, purge, rename and storage moves take it along. A sidecar that can't be read is ignored and its version counts as a `save`. The Output channel says so. A sidecar larger than 64 KiB (65,536 bytes) is ignored the same way, without being read: its version gets the default label, a `save`, and the file is left as it is. One that grows past 64 KiB after its size was looked at is read no further than that, and is ignored too. A label entry in a zip is ignored the same way, without being read, when it records more than 64 KiB, or when it stores more than 128 KiB (131,072 bytes), even if it records a small size. The sweep leaves such an agent checkpoint plain. The Output channel notes it at debug level.
 
-Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for the open projects, the old places of a storage move that isn't finished, and `_external` at once. A project that isn't open is left as it is. A delete or a purge removes files one at a time, never a folder that still holds something, and never follows a link out of a storage root (see Limits).
+Old versions are dropped after each save of a file: by age (`daysLimit`) and by count (`maxVersionsPerFile`, 100 by default), never the version just written. The age comes from the timestamp in the name, not from file dates, which change when folders are copied. Purge Old Versions runs the same rules for the open projects, the old places of a storage move that isn't finished, and `_external` at once. A project that isn't open is left as it is. A delete or a purge removes files one at a time, never a folder that still holds something, and never follows a link out of a storage root (see Limits). A project whose history is over `historyKeeper.storage.maxSizeMB` is trimmed after that, see Storage limit under Settings.
 
 ### Monthly archives
 With `historyKeeper.storage.archive` at `monthly` (the default), History Keeper writes a new version into the zip of its month in the storage root, `history-YYYY-MM.zip`, for example `.history/history-2026-11.zip`. The month is the one in the version's own time, the first six digits of its name, so an older month can get a version too. `_external` has its zips too, shared by every window.
@@ -190,7 +193,7 @@ With `historyKeeper.storage.archive` at `monthly` (the default), History Keeper 
 - Plain versions are still read, and the History view shows them with the zips: the classic `.history` format, versions kept as plain files because a zip couldn't be written, and everything written while `storage.archive` was `off`. A plain file and a zip entry with the same name, the same bytes and the same label (kind, note and agent source) show as one version. With other bytes, or with another label, they show as two, and Delete Version on the zip's row leaves the plain one. A plain pair whose label file is larger than 64 KiB is never taken for a twin: it is a row of its own next to the archived one.
 - A save adds the version to the zip in place, under a lock file next to it, `history-2026-11.zip.hk-lock`, so several windows can write to one zip. When the lock isn't free for a few seconds, or the zip can't be written, the save keeps a plain version. It moves into the zip at the next migration pass: at start, once the workspace is trusted, or when you switch back to `monthly`. A lock that a crashed window left behind counts as stale after 15 seconds. When two names lead to one zip through hard links, for example after a move that stopped part way or a hard-linked backup, the zip is copied to a file of its own before the first write, so the other name keeps its bytes and its own lock. A failure to repair a zip that is only temporary, like a lock that timed out, is not remembered as damage: the next read or save tries again. A held version is checked again once it has the lock: when another window wrote a checkpoint or another version that isn't a plain save at that second, in this part or another part of the month, while it waited, the held version is skipped and the other one stays.
 - You may see more files next to a zip. A `.hk-stale` file, like `history-2026-11.zip.hk-lock.<token>.hk-stale`, is a stale lock that a window moved aside before it took over. A `.hk-tmp` file is a zip being rewritten, and a later write deletes it once it is an hour old. A `.hk-damaged` file is a copy of a zip that a crash cut in the middle of a write, kept for at least 7 days (see Limits).
-- Delete Version and Delete File History rewrite the zip at once, and the deleted bytes are gone. Retention (`daysLimit` and `maxVersionsPerFile`) and Purge Old Versions take versions out of the zip and mark them dead, so they can't be read. The bytes stay in the file until it is compacted, which happens after a quarter of the zip, and at least 1 MB, is dead. A zip with nothing left in it is deleted. An entry that is neither a version nor a version's label, like a `notes.meta.json` that another tool put there, counts as something left: it keeps its bytes, and the zip stays.
+- Delete Version and Delete File History rewrite the zip at once, and the deleted bytes are gone. Retention (`daysLimit` and `maxVersionsPerFile`) and Purge Old Versions take versions out of the zip and mark them dead, so they can't be read. The bytes stay in the file until it is compacted, which happens after a quarter of the zip, and at least 1 MB, is dead. A zip with nothing left in it is deleted. An entry that is neither a version nor a version's label, like a `notes.meta.json` that another tool put there, counts as something left: it keeps its bytes, and the zip stays. A trim for the storage limit marks versions dead the same way, and compacts the zips it touched at once when their dead bytes keep the project over the limit on disk (see Storage limit).
 - History from before the upgrade moves into the zips in the background, one storage root at a time, and the Output channel says how many versions moved in each storage root where any did. This includes a `.history` in the classic format. Each plain file is deleted once its copy in the zip is checked, and the zip and the folder that holds it have been flushed to disk, so a power loss leaves the plain file or the zip, never neither. That holds for a zip an interrupted earlier pass left too: a later pass flushes it before it deletes a plain file because of it. The pass works in batches of at most 32 MB, counting each version with its label. A version whose files alone are over that stays plain, without being read, and the Output channel names it at debug level. A pair whose size changed between the measure and the read stays plain too, until a later pass. Each file is read only up to its measured size and one byte more, so one that grew meanwhile isn't loaded whole. The pass runs at every start, when you trust a workspace, and when you switch back to `monthly`. In a workspace you haven't trusted, a project's own `.history` waits for trust. Versions kept as plain files because a zip couldn't be written move in during this pass too. A plain version whose name the zip already holds with other bytes stays plain, and the Output channel names it. Until the pass is done, the History view shows what is plain and what is in zips together.
 - A coding agent writes its checkpoints as plain files, with `"source": "agent"` in the sidecar. The sweep moves only these, as they come: once the version and its sidecar have been quiet for 2 seconds, History Keeper moves them into the zip of its month. The sweep checks each pair again right before it moves it, and leaves one that changed, or whose label is no longer an agent's, after it was chosen. The sweep runs when files change or a folder is created in a storage folder, and on Refresh, and the pass at start takes these files too. It runs only while `storage.archive` is `monthly`, so under `off` checkpoints stay plain. In a workspace you haven't trusted, it leaves a project's own `.history` alone. A checkpoint that is already in a zip can't be deleted as a file, so delete it in the History view.
 - Set `historyKeeper.storage.archive` to `off` to write new versions as plain files again. Zips are still read, so nothing is hidden. When you switch to `off` and the history holds zips, History Keeper asks "Unpack archived history into plain files?", with Unpack and Keep Archives. History: Unpack Archives does the unpacking at any time. While the setting is `monthly`, the command offers "Unpack and Turn Off" (and Cancel), which unpacks and also sets `off`, because the next migration pass would pack the plain files into zips again otherwise. When the setting is already `off`, it only unpacks. Unpacking writes every version back as a plain file, never over a file that exists, leaves the ones that clash in the zip and names them in the Output channel, and removes what it unpacked from the zip. Each file is created only where nothing is, in one step, so a file that appears at the name while Unpack runs is never replaced, and its version stays in the zip. The new files and their folders are flushed to disk before the zip is changed. When that fails, the zip stays whole and the Output channel says so. The count in the message counts a version once for each project it belongs to. Unpack covers the open projects, the old places of a storage move that isn't finished, and `_external` in the storage folder. A project that isn't open keeps its zips, so open it in VS Code and run Unpack Archives there. A version named in a `Left ...` line in the Output channel stayed in its zip because of a name clash with a different file: check that file, move or delete it, and run Unpack Archives again. Do this before you go back to a 0.1.x version of History Keeper, which doesn't read zips.
@@ -302,7 +305,7 @@ History Keeper reads the root `.gitignore` like git does: wildcards (`*`, `?`, `
 }
 ```
 
-A project's default `exclude` already keeps `.history` from getting history of its own.
+The built-in list already keeps `.history` from getting history of its own.
 
 ## Metrics
 History Keeper can show a page of numbers about its own work: what the history holds, what it did in this window and how fast it writes. It is off by default, and while it is off nothing is measured.
@@ -359,11 +362,13 @@ All settings use the `historyKeeper.` prefix.
 | `historyKeeper.storage.mode` | `project`, `folder` | `project` | Where versions of project files live: `.history` in each project, or one folder for all projects. See Storage |
 | `historyKeeper.storage.folder` | Absolute path, `~` allowed | `""` | The folder of `folder` mode, and of `_external` in both modes. Empty uses a folder in VS Code's storage for this extension. Machine-scoped |
 | `historyKeeper.storage.archive` | `monthly`, `off` | `monthly` | How new versions are stored. `monthly`: one zip per storage folder and month, `history-YYYY-MM.zip`. `off`: plain files. History in zips and in plain files is always read, so `off` still shows the versions that are already in zips. Switching to `off` asks whether to unpack them. History: Unpack Archives unpacks them, and while the setting is `monthly` it also sets `off`. See Monthly archives |
-| `historyKeeper.exclude` | Array of globs | see below | Files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `historyKeeper.excludeDotFiles` |
+| `historyKeeper.exclude` | Array of globs | `[]` | Files to keep out of the history, added to the built-in list, which always applies (see Built-in excludes). A pattern that starts with `!`, like `!**/build/**`, takes files back from the built-in list and from your own patterns. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `historyKeeper.excludeDotFiles` |
 | `historyKeeper.excludeDotFiles` | `true`, `false` | `true` | Keep a file out of the history when a folder or file name in its path starts with a dot. A file in a workspace folder is checked by its path inside that folder, a file outside the workspace by its full path. `historyKeeper.includeDotFiles` lists the exceptions, and `historyKeeper.exclude` is checked first. See Dot files |
 | `historyKeeper.includeDotFiles` | Array of globs | see below | Dot files and dot folders that still get history while `historyKeeper.excludeDotFiles` is on. They are matched like `historyKeeper.exclude`. A file that `historyKeeper.exclude` matches stays out. See Dot files |
-| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically |
-| `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `0` | Most versions kept for one file, oldest deleted first. `0` means no limit |
+| `historyKeeper.daysLimit` | Whole number, 0 or more | `30` | Delete versions older than this many days. `0` turns off deletion by age. Two separate limits still delete versions: `maxVersionsPerFile` the oldest beyond a file's count, and `storage.maxSizeMB` versions over a project's size. With all three at `0`, no version is deleted automatically |
+| `historyKeeper.maxVersionsPerFile` | Whole number, 0 or more | `100` | Most versions kept for one file, oldest deleted first. `0` means no limit. `daysLimit` and `storage.maxSizeMB` are separate limits that can still delete versions |
+| `historyKeeper.storage.maxSizeMB` | Number, 0 or more | `100` | Most megabytes of history kept for one project: all its zips and plain versions together. Over it, the next save or Purge Old Versions removes versions, in the order of `historyKeeper.storage.trimOrder`, down to a little under the limit. The version just saved stays. `0` means no limit. See Storage limit |
+| `historyKeeper.storage.trimOrder` | `oldestVersions`, `newestVersions`, `oldestFiles` | `oldestVersions` | Which versions to remove first when a project's history is over `historyKeeper.storage.maxSizeMB`. See Storage limit |
 | `historyKeeper.maxFileSizeMB` | Number, 0 or more | `5` | Files bigger than this many megabytes get no history. The size is checked before the file is read. `0` means no limit |
 | `historyKeeper.mergeWindow` | Seconds, 0 or more | `5` | While a file keeps changing, at most one version per window is kept, plus the first: the state at the end of each window. Applies to saves and to changes on disk. Checkpoints, originals, safety versions, versions with a note and agent versions are always kept. `0` keeps every change. See below |
 | `historyKeeper.skipUnchanged` | `true`, `false` | `true` | Skip a save when the file is the same as its newest version |
@@ -387,45 +392,6 @@ All settings use the `historyKeeper.` prefix.
 - Closing or reloading the window writes the held versions, within the 4 second wait. The History view shows a held version once it is written.
 - A value you set before keeps its number with the new meaning. A save within the window no longer replaces the newest version.
 
-The default of `historyKeeper.exclude`:
-
-```json
-[
-  "**/.history/**",
-  "**/.vscode/**",
-  "**/node_modules/**",
-  "**/typings/**",
-  "**/out/**",
-  "**/Code/User/**",
-  "**/.git/**",
-  "**/.playwright-mcp/**",
-  "**/__pycache__/**",
-  "**/*.pyc",
-  "**/*.pyo",
-  "**/.venv/**",
-  "**/venv/**",
-  "**/.pytest_cache/**",
-  "**/.mypy_cache/**",
-  "**/.ruff_cache/**",
-  "**/dist/**",
-  "**/target/**",
-  "**/coverage/**",
-  "**/.next/**",
-  "**/.cache/**",
-  "**/.gradle/**",
-  "**/.idea/**",
-  "**/.vscode-test/**",
-  "**/*.log",
-  "**/*.class",
-  "**/*.o",
-  "**/.DS_Store"
-]
-```
-
-Start a pattern with `**/` to match in any folder. Matching includes dotfiles. The dot folders are listed by name, so they stay out when `historyKeeper.excludeDotFiles` is off. Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
-
-When you set your own `historyKeeper.exclude`, VS Code keeps your list and none of the new defaults reach it. To get them, copy the list above into your setting and change what you want.
-
 The default of `historyKeeper.includeDotFiles`:
 
 ```json
@@ -440,13 +406,78 @@ The default of `historyKeeper.includeDotFiles`:
 ]
 ```
 
+Changing `storage.mode` or `storage.folder` asks about moving history, see Moving history.
+
+### Built-in excludes
+History Keeper keeps the files below out of the history, whatever `historyKeeper.exclude` says. The patterns start with `**/`, so they match in any folder, and matching includes dot files. The dot folders are listed by name, so they stay out when `historyKeeper.excludeDotFiles` is off.
+
+| Group | Patterns |
+|-------|----------|
+| Common | `**/.history/**`, `**/.vscode/**`, `**/Code/User/**`, `**/.git/**`, `**/.idea/**`, `**/.playwright-mcp/**`, `**/.cache/**`, `**/*.log`, `**/.DS_Store`, `**/build/**`, `**/bin/**` |
+| Python | `**/__pycache__/**`, `**/*.pyc`, `**/*.pyo`, `**/.venv/**`, `**/venv/**`, `**/.pytest_cache/**`, `**/.mypy_cache/**`, `**/.ruff_cache/**`, `**/.tox/**`, `**/.nox/**`, `**/*.egg-info/**`, `**/.ipynb_checkpoints/**`, `**/htmlcov/**` |
+| TS/JS | `**/node_modules/**`, `**/out/**`, `**/dist/**`, `**/coverage/**`, `**/typings/**`, `**/.next/**`, `**/.nuxt/**`, `**/.svelte-kit/**`, `**/.turbo/**`, `**/.parcel-cache/**`, `**/.vscode-test/**`, `**/*.tsbuildinfo`, `**/*.js.map` |
+| C/C++ | `**/*.o`, `**/*.obj`, `**/*.a`, `**/*.lib`, `**/*.so`, `**/*.dylib`, `**/*.dll`, `**/*.exe`, `**/*.pdb`, `**/*.gch`, `**/*.pch`, `**/CMakeFiles/**`, `**/cmake-build-*/**`, `**/CMakeCache.txt` |
+| Go | `**/vendor/**`, `**/*.test` |
+| Rust | `**/target/**`, `**/*.rlib`, `**/*.rmeta` |
+| JVM | `**/.gradle/**`, `**/*.class` |
+
+The patterns you set in `historyKeeper.exclude` are added on top of this list. A list you set never replaces it, so an empty `historyKeeper.exclude` still keeps these files out. The storage folders never get history, whatever the lists say. In earlier versions, a `historyKeeper.exclude` that you set replaced the default list. It no longer does, so a list you set before now keeps these files out as well. Add a `!` entry for any you want back.
+
+An entry that starts with `!` takes files back. A file that a `!` pattern matches is not kept out by `historyKeeper.exclude`, whether a built-in pattern or one of yours matched it. A `!` pattern is matched like any other pattern of the setting. An entry that is only `!`, or that starts with `!!`, matches nothing. To get history of `build/` folders back, and to keep a data folder out as well:
+
+```json
+{
+  "historyKeeper.exclude": ["**/data/**", "!**/build/**"]
+}
+```
+
+A `!` entry does not lift the dot rule. A file in a dot folder stays out until `historyKeeper.includeDotFiles` lists it, whatever a `!` entry says. See Dot files.
+
+### Storage limit
+`historyKeeper.storage.maxSizeMB` caps the history of one project, 100 MB by default. It counts every zip and every plain version of the project, with their sidecars, together. A zip counts by its live bytes: versions that retention or a trim marked dead stay in the file until it is compacted, and are not counted. Locks, temp files and `project.json` don't count either. Files outside every workspace folder are a project of their own, `_external`. A project that a storage move left in two places is not trimmed until the move ends (see below). `0` means no limit.
+
+The limit is checked after a save, once retention (`daysLimit` and `maxVersionsPerFile`) has done its work, and in Purge Old Versions, for every open project and for `_external`. The check after a save runs in the background: the save writes its version and returns, and never waits for it. A save doesn't list the whole history each time. This window keeps a size for each storage root and adds what each save leaves, the version it wrote less what retention removed. It lists the project in full when it has no size for the root yet, when the size is 5 minutes old, or when the size says the project is over the limit. Only a project that turns out to be over the limit gets a trim, which waits in line like any other write. A project has one check at a time, and a save while one is pending joins it. Changing the setting trims nothing at once: the next save or Purge Old Versions applies a lower limit. Checks stop when VS Code closes the window and when the storage mode or folder changes.
+
+When a project is over the limit, a trim removes versions until the project is a little under the limit, about 95% of it, so the next saves don't trim again at once. `historyKeeper.storage.trimOrder` says which versions go first:
+
+- `oldestVersions` (default): the oldest versions of the project, by the time in the version name, whichever file they belong to.
+- `newestVersions`: the newest versions of the project, so the early history stays. Each file keeps its newest version.
+- `oldestFiles`: the whole history of the file whose first version is the oldest, by the time it was saved and not by when the file was created. Then the next file. A file isn't cut in half.
+
+For example, `a.ts` has versions from 1, 12 and 20 March, `b.ts` has versions from 5 and 10 March, and the project is over the limit. The trim takes them in this order, and stops when it has freed enough:
+
+| Order | Removed, first to last |
+|-------|------------------------|
+| `oldestVersions` | `a.ts` 1 Mar, `b.ts` 5 Mar, `b.ts` 10 Mar, `a.ts` 12 Mar, `a.ts` 20 Mar |
+| `newestVersions` | `a.ts` 12 Mar, `b.ts` 5 Mar, `a.ts` 1 Mar. `a.ts` 20 Mar and `b.ts` 10 Mar stay |
+| `oldestFiles` | `a.ts` 1, 12 and 20 Mar, then `b.ts` 5 and 10 Mar |
+
+The version just written is never removed, in any order, and neither is a version that a save wrote while the check was pending. The trim removes versions the way retention does, and when the dead bytes of a zip it touched keep the project over the limit on disk, it compacts that zip at once. A zip with nothing left is deleted.
+
+While a storage move that stopped part way leaves a project in two places, the project gets no size trim, because both places hold the same zips. It starts again when the move finishes or is dropped.
+
+When only versions that the trim may not remove are left, and the project is still over the limit, the trim stops and warns. The warning shows once for each project in a window, and the Output channel logs it each time. A trim that ends over the limit for any reason waits too: because nothing else can go, because another window holds a zip or the workspace isn't trusted, or because it failed. A save doesn't check that project again for 5 minutes. Purge Old Versions tries at once. Raise the limit, or turn it off with `0`.
+
+The first time the limit removes versions of a project in a window, a message tells how many versions and megabytes went, like "Removed 12 versions (3.4 MB) from the history of alpha to keep it under 100 MB.", with an Open Settings button that opens `historyKeeper.storage.maxSizeMB`. It shows once for each project in a window. Every trim is in the Output channel.
+
+When you update from an earlier version, existing history that is over the limit is trimmed at the next save in that project, or at the next Purge Old Versions. A project that grew past 100 MB loses its oldest versions then, and a file with more than 100 versions loses its oldest ones at its next save, because `historyKeeper.maxVersionsPerFile` now defaults to 100. To keep more, raise the limits, or set them to `0`.
+
+To keep up to 200 MB for a project, and to drop whole files, the oldest first:
+
+```json
+{
+  "historyKeeper.storage.maxSizeMB": 200,
+  "historyKeeper.storage.trimOrder": "oldestFiles"
+}
+```
+
 ### Dot files
 With `historyKeeper.excludeDotFiles` on, the default, a file gets no history when a folder name or the file name in its path starts with a dot. `.env`, `.secrets/key.txt` and `src/.local/notes.md` stay out.
 
 - A file in a workspace folder is checked by its path inside that folder. A project under `~/.dotfiles/app` still gets history, because the dot in `.dotfiles` is not part of the path inside the project.
 - A file outside every workspace folder is checked by its full path. `~/.zshrc` and `~/.config/app/app.toml` get no history.
 - `historyKeeper.includeDotFiles` lists the exceptions: dot files and dot folders that still get history. The default is the common config files in the list above. The patterns are matched like `historyKeeper.exclude`: a file in a workspace folder by its path inside that folder, an outside file by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path.
-- `historyKeeper.exclude` is checked first and wins. An exception only lifts the dot rule, so a file that `exclude` matches stays out. `.vscode/settings.json` stays out by default for that reason.
+- `historyKeeper.exclude` and the built-in list are checked first and win. An exception only lifts the dot rule, so a file that `exclude` or the built-in list matches stays out. `.vscode/settings.json` stays out by default for that reason. A `!` entry takes a file back from the lists, but it doesn't lift the dot rule.
 - An exception covers every file under it, dot files too. `.github/.env` gets history under the default `**/.github/**` exception.
 - `.env` is not in the exceptions, so it stays out. `.env.example` is, so it gets history.
 - The rule applies wherever `exclude` does: saves, changes on disk, files outside the workspace, and the question Restore asks. Save Checkpoint still keeps a version on purpose. Versions that exist already stay.
@@ -459,7 +490,7 @@ With `historyKeeper.excludeDotFiles` on, the default, a file gets no history whe
 | `.github/.env` | Yes | The exception `**/.github/**` covers every file under `.github`, dot files too |
 | `.env` | No | A dot file that no exception lists |
 | `.env` with `historyKeeper.excludeDotFiles` set to `false` | Yes | With the rule off, a dot file follows the same rules as any other file |
-| `.vscode/settings.json` | No | `exclude` matches `**/.vscode/**` |
+| `.vscode/settings.json` | No | The built-in list matches `**/.vscode/**` |
 | `.env.example` with `**/.env.example` added to `historyKeeper.exclude` | No | `exclude` is checked first and wins over an exception |
 | `src/main.ts` in the project `~/.dotfiles/app` | Yes | Only the path inside the project counts |
 | `~/.zshrc`, outside every workspace folder | No | The full path has a dot name |
@@ -477,7 +508,7 @@ These 13 appear in the command palette, under the category History. Three of the
 | `historyKeeper.compareSelected` | History: Compare Selected Versions | Compares the two versions selected in the History view |
 | `historyKeeper.restore` | History: Restore Version... | Asks which version of the active file to bring back, then restores it. From a version row it restores that version |
 | `historyKeeper.restoreDeleted` | History: Restore Deleted File... | Lists the files that have history but no source, and writes the one you pick back from a version |
-| `historyKeeper.purge` | History: Purge Old Versions | Deletes the versions that `daysLimit` and `maxVersionsPerFile` drop, in the open projects, in the old places of a storage move that isn't finished, and in `_external` |
+| `historyKeeper.purge` | History: Purge Old Versions | Deletes the versions that `daysLimit` and `maxVersionsPerFile` drop, in the open projects, in the old places of a storage move that isn't finished, and in `_external`. Then it trims each of them to `historyKeeper.storage.maxSizeMB`, see Storage limit |
 | `historyKeeper.relocateProject` | History: Relocate Project... | Moves the history of a project whose folder moved to the open project. See Moving history |
 | `historyKeeper.unpackArchives` | History: Unpack Archives | Writes the versions in monthly archives back as plain version files and sidecars, for going back to plain storage or to an older version. It asks first and shows a progress notification. While `historyKeeper.storage.archive` is `monthly`, the next start would pack them again, so it offers Unpack and Turn Off, which also sets the setting to `off`. It covers the open projects, the old places of a storage move that isn't finished, and `_external`. A project that isn't open keeps its archives: open it in VS Code and run the command there before you go back to 0.1.x. A version whose file name is taken by a different file stays in its archive, a clash that a `Left ...` line in the Output channel names. Move or delete that file, then run the command again |
 | `historyKeeper.saveCheckpoint` | History: Save Checkpoint... | Keeps the active file's current content as a checkpoint, with an optional note |
@@ -557,6 +588,10 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Warning | `Left <archive>/<version> where it is: it can't be read from the archive (<reason>).` | Unpack Archives could not read that entry from the zip, so it stays there. The reason says why, for example a damaged entry |
 | Warning | `Left <archive>/<version> where it is: it couldn't be written as a plain file (<reason>).` | Unpack Archives could not write the plain file, for example because the disk is full or the folder can't be written to. The version stays in the zip, and no label is left behind. Fix the reason, then run Unpack Archives again |
 | Warning | `Couldn't compact <archive>: <reason>` | After deletes, History Keeper tried to shrink the zip and couldn't. The versions in it are fine, only its size stays. Check that the storage folder can be written to |
+| Warning | `Couldn't check the size of the history of <project>: <reason>` | The background check of the size limit failed in that project, for example because of a disk error, so no trim ran. `<project>` is the project's name, or `_external`. A save tries again after 5 minutes. Check that the storage folder can be read |
+| Warning | `Couldn't trim the history of <project>: <reason>` | The size limit couldn't be applied to that project, for example because of a disk error. The save or Purge Old Versions that asked for it went through, and the trim removed nothing more. A save tries again after 5 minutes, and Purge Old Versions at once. Check that the storage folder can be written to |
+| Warning | `The history of <project> is over <limit>, and only versions the trim keeps are left.` | A trim removed what it may and the project is still over `historyKeeper.storage.maxSizeMB`, because only the version just written, and under `newestVersions` the newest version of each file, are left. `<limit>` is the setting, like `100 MB`. Raise the limit, or turn it off with `0`. One message shows for each project in a window, and this line is logged for each such trim |
+| Warning | `Couldn't show the notice about the size limit: <error>` | The message that tells you the limit removed versions couldn't be shown. The trim itself went through. Nothing needs doing |
 | Warning | `Couldn't remove old versions from <archive>: <reason>` | A save or Purge Old Versions found versions in that zip past your limits and couldn't remove them, for example because of a disk error or a damaged file. The save itself went through, and the old versions stay until a later save or purge can remove them. Check that the storage folder can be written to. Once per archive and reason |
 | Warning | `Couldn't record the storage move: <error>. A reload before it finishes would lose track of it.` | The move is over, but the note that tells a reload it was moving could not be cleared. The next window may ask "Finish moving the history?" once more. Check that the storage folder can be written to. A note that can't be written while a move runs is not this warning: it stops the move with "Couldn't change the storage" below |
 | Warning | `<path> is a folder of your project's history, so the storage folder has no project.json. Relocate Project can't find this history after the project moves.` | A source folder named `project.json` took the place of the file that names the project in a storage root. Once per root. Rename that folder, or accept that Relocate Project can't find this project |
@@ -591,6 +626,7 @@ History Keeper writes to the History Keeper channel in the Output panel, a log c
 | Info | `Kept no version for an earlier save of <file>: a later save changed the file before its bytes were read.` | Two saves came close together, and the file had already changed when the first one was read. Its bytes would have gone under the earlier time, so the later save's version stands for both. Nothing needs doing |
 | Info | `Kept no version for a save of <file>: the file changed again before its bytes were read.` | Another program wrote the file right after the save, while it was being read. Its bytes would have gone under the save's time, so no version was kept. Nothing needs doing |
 | Info | `Moved <n> plain versions in <root> into archives.` | The start-up move of plain versions, in the classic format too, into monthly archives did its work in that storage folder. Nothing needs doing. The sweep of agent checkpoints says the same at debug level, which the channel shows when its level is set to Debug |
+| Info | `Trimmed the history of <project> to <limit>: removed <n> version(s), <mb> MB, <order> first.` | A size trim removed versions. `<order>` is the value of `historyKeeper.storage.trimOrder`. Nothing needs doing |
 | Info | `<n> plain versions in <root> stayed plain.` | The start-up move left some versions as plain files, for example because an archive holds another version under the name, or a program was writing to the file. They are read as before, and the next start tries again |
 | Error | `Couldn't keep the original of <file>: <error>` | Check that the storage folder can be written to |
 | Error | `Couldn't keep a version of <file>: <error>` | The same |
@@ -628,6 +664,8 @@ Two notices that follow a move point to this channel. After a storage switch, "<
 An agent reads versions that are in the monthly zips by extracting the archives it needs into a folder outside the project, then searches and compares there. It writes its checkpoints as plain files, as before, and never changes a zip. History Keeper moves the checkpoints into the zip later. With `historyKeeper.storage.folder` empty, a storage folder the agent finds by itself is for reading only: it writes there after you confirm that it is the one your VS Code uses.
 
 The versions an agent writes have `"source": "agent"` in their sidecar. They show with a purple icon, and the tooltip says "Written by an agent". They are yours to keep or delete like any other version.
+
+An agent can't count on older versions. A project's history stays under `historyKeeper.storage.maxSizeMB` (100 MB by default) and a file keeps at most `historyKeeper.maxVersionsPerFile` versions (100 by default), so the oldest versions, an agent's checkpoints included, can be gone. Files that the built-in exclude list names, like build output and dependencies, get no history at all. The guide tells an agent what to do about both.
 
 The guide also gives the rules: where the history lives in each mode, how to compute the folder of a project, the name format, the sidecar, how to read versions out of the zips, how to write a checkpoint so the extension never reads half a file, and what to leave alone.
 
@@ -682,7 +720,10 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - On network drives and synced folders, exclusive file creation, hard links and `fsync` may not hold, so the locks may not either. Keep a storage folder on a local disk.
 - A program that reads a zip while History Keeper writes it can see a broken file. That lasts milliseconds for a save, and as long as a migration or a rewrite runs. Read it again.
 - A crash or a power loss in the middle of a write loses the version being written (a torn write). History Keeper rebuilds the rest of the zip from the zip itself, and keeps a copy of the damaged file next to it for at least 7 days. The copy can hold versions you deleted, so delete it yourself if that matters.
-- Versions that retention (`daysLimit`, `maxVersionsPerFile`) or Purge Old Versions drop stay in the zip as unreadable dead bytes until the zip is compacted. Delete Version and Delete File History remove the bytes at once.
+- Versions that retention (`daysLimit`, `maxVersionsPerFile`) or Purge Old Versions drop stay in the zip as unreadable dead bytes until the zip is compacted. Delete Version and Delete File History remove the bytes at once. A trim for the size limit compacts the zips it touched when their dead bytes keep the project over the limit on disk.
+- The size limit works from what this window knows, and the check runs in the background after a save. It measures a project in full when it has no size for it, when the size is 5 minutes old, or when the size says the project is over the limit. What other windows write to the same storage folder shows late, so a project can stay over the limit for a few minutes, and two windows can both trim it. A save never waits for the check, so a project can pass the limit by a few versions before the trim runs.
+- A size trim never removes the version just written, and under `newestVersions` it keeps the newest version of each file. A project can stay over the limit when only those are left. A warning says so once for each project in a window, and the Output channel logs it. A trim that ends over the limit, or fails, or is blocked by another window's lock or an untrusted workspace, is tried again by a save only after 5 minutes.
+- A project with a storage move that stopped part way, so it sits in two places, gets no size trim until the move finishes or is dropped.
 - Backup and sync tools copy the whole zip of a month again after each change, where they used to copy one small file. Setting `historyKeeper.storage.archive` to `off` avoids that for a storage folder inside a synced folder.
 - On Windows, another program that holds a zip open can make a write fail. The save then keeps a plain version, which moves into the zip at the next migration pass.
 - History from before the upgrade moves into the zips in the background. Until that is done, a project's history is partly plain files and partly in zips, and the History view shows both.

@@ -35,11 +35,21 @@ export class RootSizes {
     return !stuck && (this.total(roots) ?? 0) > limitBytes;
   }
 
-  /** Adds the bytes a save wrote. No effect on a root not measured yet. */
+  /** Adds the net bytes a save left (what it wrote less what retention removed). No effect on a root not measured yet. */
   added(root: string, bytes: number): void {
     const entry = this.entries.get(root);
     if (entry !== undefined) {
-      entry.bytes += bytes;
+      entry.bytes = Math.max(0, entry.bytes + bytes);
+    }
+  }
+
+  /**
+   * Notes that a pass over `roots` ended over the limit, or failed: the roots keep the size known for them (0 when none
+   * is) and wait for SIZE_REFRESH_MS before another pass, as after a stuck trim.
+   */
+  backOff(roots: readonly string[]): void {
+    for (const root of roots) {
+      this.measured(root, this.entries.get(root)?.bytes ?? 0, true);
     }
   }
 

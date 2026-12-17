@@ -554,13 +554,13 @@
           "type": "integer",
           "minimum": 0,
           "default": 30,
-          "markdownDescription": "Delete versions older than this many days. `0` turns off deletion by age; `maxVersionsPerFile` is a separate limit that still deletes the oldest versions beyond its count. With both at `0`, no version is deleted automatically."
+          "markdownDescription": "Delete versions older than this many days. `0` turns off deletion by age. Two separate limits still delete versions: `maxVersionsPerFile` the oldest beyond a file's count, and `storage.maxSizeMB` versions over a project's size. With all three at `0`, no version is deleted automatically."
         },
         "historyKeeper.maxVersionsPerFile": {
           "type": "integer",
           "minimum": 0,
           "default": 100,
-          "markdownDescription": "Most versions kept for one file, oldest deleted first. `0` means no limit."
+          "markdownDescription": "Most versions kept for one file, oldest deleted first. `0` means no limit. `daysLimit` and `storage.maxSizeMB` are separate limits that can still delete versions."
         },
         "historyKeeper.maxFileSizeMB": {
           "type": "number",
@@ -572,7 +572,7 @@
           "type": "number",
           "minimum": 0,
           "default": 100,
-          "markdownDescription": "Most megabytes of history kept for one project. Over it, the next save or Purge Old Versions removes versions, in the order of `storage.trimOrder`, down to a little under the limit. The version just saved stays. `0` means no limit."
+          "markdownDescription": "Most megabytes of history kept for one project. Files outside the workspace count as a project of their own. Over it, the next save or Purge Old Versions removes versions, in the order of `storage.trimOrder`, down to a little under the limit. The version just saved stays. `0` means no limit."
         },
         "historyKeeper.storage.trimOrder": {
           "type": "string",

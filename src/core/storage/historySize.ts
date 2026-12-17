@@ -38,22 +38,37 @@ export function sumOf(sizes: readonly RootSize[], which: 'live' | 'disk'): numbe
   return sizes.reduce((sum, size) => sum + size[which], 0);
 }
 
-/** The size of each of `roots`: its plain version files and their sidecars, plus its zips. */
-export async function measureRootSizes(deps: SizeDeps, roots: readonly string[]): Promise<RootSize[]> {
+/** Says that the measure should stop: asked before each folder, each batch of stats and each zip. */
+export type StopCheck = () => boolean;
+
+/**
+ * The size of each of `roots`: its plain version files and their sidecars, plus its zips. Undefined when `stopped` says so
+ * at one of its steps: the measure ends there, with no size to trust.
+ */
+export async function measureRootSizes(deps: SizeDeps, roots: readonly string[], stopped: StopCheck = () => false): Promise<RootSize[] | undefined> {
   const sizes: RootSize[] = [];
   for (const root of roots) {
-    const plain = await plainBytesUnder(deps, root);
-    const zips = deps.archiveStore === undefined ? { live: 0, disk: 0 } : await deps.archiveStore.sizeOfArchives(root);
+    const plain = await plainBytesUnder(deps, root, stopped);
+    if (plain === undefined || stopped()) {
+      return undefined;
+    }
+    const zips = deps.archiveStore === undefined ? { live: 0, disk: 0 } : await deps.archiveStore.sizeOfArchives(root, stopped);
+    if (zips === undefined) {
+      return undefined;
+    }
     sizes.push({ root, live: plain + zips.live, disk: plain + zips.disk });
   }
   return sizes;
 }
 
-/** The bytes of the plain version files under `root` and of their sidecars, folder by folder. */
-async function plainBytesUnder(deps: SizeDeps, root: string): Promise<number> {
+/** The bytes of the plain version files under `root` and of their sidecars, folder by folder. Undefined once `stopped`. */
+async function plainBytesUnder(deps: SizeDeps, root: string, stopped: StopCheck): Promise<number | undefined> {
   let total = 0;
   const pending = [{ dir: root, depth: 0 }];
   for (let folder = pending.pop(); folder !== undefined; folder = pending.pop()) {
+    if (stopped()) {
+      return undefined;
+    }
     const { dir, depth } = folder;
     const entries = await deps.fs.readDirectory(dir);
     const names = new Set(entries.map(([name]) => name));
@@ -70,15 +85,22 @@ async function plainBytesUnder(deps: SizeDeps, root: string): Promise<number> {
         }
       }
     }
-    total += await bytesOfFiles(deps.fs, files);
+    const bytes = await bytesOfFiles(deps.fs, files, stopped);
+    if (bytes === undefined) {
+      return undefined;
+    }
+    total += bytes;
   }
   return total;
 }
 
-/** The summed sizes of `filePaths`, `STAT_BATCH` stats at a time. */
-async function bytesOfFiles(fs: HistoryFileSystem, filePaths: readonly string[]): Promise<number> {
+/** The summed sizes of `filePaths`, `STAT_BATCH` stats at a time. Undefined once `stopped`. */
+async function bytesOfFiles(fs: HistoryFileSystem, filePaths: readonly string[], stopped: StopCheck): Promise<number | undefined> {
   let total = 0;
   for (let at = 0; at < filePaths.length; at += STAT_BATCH) {
+    if (stopped()) {
+      return undefined;
+    }
     const sizes = await Promise.all(filePaths.slice(at, at + STAT_BATCH).map((filePath) => fileBytes(fs, filePath)));
     total += sizes.reduce((sum, bytes) => sum + bytes, 0);
   }
@@ -91,9 +113,14 @@ async function fileBytes(fs: HistoryFileSystem, filePath: string): Promise<numbe
   return stat?.type === 'file' ? stat.size : 0;
 }
 
-/** The bytes removing the plain version at `versionPath` frees: its file and its sidecar, by stats. */
-export async function plainVersionBytes(fs: HistoryFileSystem, versionPath: string): Promise<number> {
-  return (await fileBytes(fs, versionPath)) + (await fileBytes(fs, versionPath + META_SUFFIX));
+/** The bytes removing the plain versions at `versionPaths` frees, each its file and its sidecar, `STAT_BATCH` versions at a time. */
+export async function plainVersionBytes(fs: HistoryFileSystem, versionPaths: readonly string[]): Promise<number[]> {
+  const bytes: number[] = [];
+  for (let at = 0; at < versionPaths.length; at += STAT_BATCH) {
+    const batch = versionPaths.slice(at, at + STAT_BATCH);
+    bytes.push(...(await Promise.all(batch.map(async (versionPath) => (await fileBytes(fs, versionPath)) + (await fileBytes(fs, versionPath + META_SUFFIX))))));
+  }
+  return bytes;
 }
 
 /**

@@ -45,7 +45,7 @@ import { fileHolds, fileMatchesIdentity } from './fileBytes';
 import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
-import { BYTES_PER_MB, measureRootSizes, plainVersionBytes, sumOf, writtenFootprint, type RootSize } from './historySize';
+import { BYTES_PER_MB, measureRootSizes, plainVersionBytes, sumOf, writtenFootprint, type RootSize, type SizeDeps } from './historySize';
 import {
   externalRoot,
   externalSourceDir,
@@ -90,7 +90,8 @@ import { RootSizes } from './rootSizes';
 import { exceedsSizeLimit, newestFirst, selectPurge, sizeLimitBytes } from './rules';
 import { deleteIfFile } from './safeDelete';
 import { MAX_SIDECAR_BYTES, needsSidecar, serializeSidecar } from './sidecar';
-import { bytesToFree, selectSizeTrim, type SizedFile } from './sizeTrim';
+import { SizeChecks, type SizeCheck } from './sizeChecks';
+import { bytesToFree, isKept, selectSizeTrim, type KeepPaths, type SizedFile } from './sizeTrim';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
 import { ArchiveUnpacker, emptyTally } from './unpack';
 import { foldFolder } from './volume';
@@ -184,6 +185,26 @@ interface SweepCheck {
   readonly timer: unknown;
   readonly due: number;
   readonly versionPaths: Set<string>;
+}
+
+/** The message of a caught value, whatever was thrown. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** What a size trim removed. */
+interface TrimResult {
+  readonly removed: number;
+  /** The source files of the versions the trim removed. */
+  readonly sourcePaths: readonly string[];
+}
+
+/** A size trim that removed nothing. */
+const NOTHING_TRIMMED: TrimResult = { removed: 0, sourcePaths: [] };
+
+/** What the size messages of the log call the history of `project`: its name, or `_external`. */
+function historyName(project: ProjectInfo | undefined): string {
+  return project?.name ?? EXTERNAL_FOLDER;
 }
 
 /** `items` in chunks of `INTAKE_CHUNK_SIZE`, each one queued task of an intake. */
@@ -290,6 +311,8 @@ export class HistoryCore {
   private readonly queue = new WriteQueue();
   /** The size of each storage root as this window knows it, so a save lists a project in full only when it has to. */
   private readonly rootSizes = new RootSizes(() => this.now());
+  /** The size check pending for each project (`project.root`, or `_external`): a save while one is pending joins it. */
+  private readonly sizeChecks = new SizeChecks();
   /** The version window of each source file that has one open, by `windowKey` of its path. A file that isn't here is idle. */
   private readonly windows = new Map<string, FileWindow>();
   private windowSerial = 0;
@@ -528,6 +551,8 @@ export class HistoryCore {
     // The drain must not wait behind a long migration: batches that haven't started yet don't, and the one running ends
     // when it does (`dispose` follows and cuts its lock waits short).
     this.flushing += 1;
+    // A size check never extends the drain: the measure stops at its next step and the trim is not queued.
+    this.sizeChecks.cancelAll('stopping');
     try {
       await this.runQueued(() => this.flushWindows());
       // A pass that was running when the drain came in goes on to queue its next batch behind the flush: the guard stays up
@@ -550,6 +575,7 @@ export class HistoryCore {
    */
   dispose(): void {
     this.disposed = true;
+    this.sizeChecks.cancelAll('stopping');
     // What is written from now on is within the shutdown budget: archive writes wait only briefly for a lock.
     this.archiveStore?.beginShutdown();
     this.sweepChecks.forEach((check) => this.clearTimer(check.timer));
@@ -689,7 +715,7 @@ export class HistoryCore {
       }
       // After the age and count limits, so the trim only takes what those left; each project and `_external` on its own.
       for (const project of [...this.projects(), undefined]) {
-        deleted += await this.trimProject(project);
+        deleted += (await this.trimProject(project)).removed;
       }
       if (deleted > 0) {
         this.deps.notify({});
@@ -711,73 +737,153 @@ export class HistoryCore {
     return { liveBytes: sumOf(sizes, 'live'), diskBytes: sumOf(sizes, 'disk') };
   }
 
-  /** The size of each of `roots`. */
-  private measureRoots(roots: readonly string[]): Promise<RootSize[]> {
-    return measureRootSizes({ fs: this.fs, path: this.path, archiveStore: this.archiveStore }, roots);
+  /** What a size measure reads through. */
+  private sizeDeps(): SizeDeps {
+    return { fs: this.fs, path: this.path, archiveStore: this.archiveStore };
+  }
+
+  /** The size of each of `roots`, in the write queue or in a call that nothing stops. */
+  private async measureRoots(roots: readonly string[]): Promise<RootSize[]> {
+    // Without a stop check the measure always ends with sizes.
+    return (await measureRootSizes(this.sizeDeps(), roots)) ?? [];
   }
 
   /**
-   * After a save: adds what it wrote to the size this window knows of its root, and trims the project when that size
-   * calls for a pass (see `RootSizes.needsPass`). Does nothing with no limit, or once the store is disposed: the next
-   * window's save trims.
+   * After a save: adds the net bytes it left (what it wrote less what retention removed) to the size this window knows of
+   * its root, and sets off a size check when that size calls for a pass (see `RootSizes.needsPass`). Nothing here waits:
+   * a save never waits for the size work. A save while a check is pending joins it, so the version it wrote stays too.
+   * Nothing is scheduled with no limit, while the store drains or after it is disposed: the next window's save checks.
    */
-  private async trimAfterSave(loc: FileLocation, writtenPath: string, writtenBytes: number): Promise<void> {
+  private noteSaved(loc: FileLocation, writtenPath: string, netBytes: number): void {
     const { storageMaxSizeMB } = this.deps.settings();
-    if (!(storageMaxSizeMB > 0) || this.disposed) {
+    if (!(storageMaxSizeMB > 0)) {
       return;
     }
-    this.rootSizes.added(loc.storageRoot, writtenBytes);
-    if (this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB)) {
-      await this.trimProject(loc.project, writtenPath);
+    this.rootSizes.added(loc.storageRoot, netBytes);
+    if (this.disposed || this.flushing > 0) {
+      return;
     }
+    const key = loc.project?.root ?? EXTERNAL_FOLDER;
+    if (!this.sizeChecks.join(key, writtenPath) && this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB)) {
+      const check = this.sizeChecks.start(key, writtenPath);
+      // Counted by `whenIdle` from here on. `runSizeCheck` catches everything, so nothing is left to handle.
+      void this.tracked(() => this.runSizeCheck(key, loc.project, check));
+    }
+  }
+
+  /**
+   * One size check: measures the project outside the write queue (it only reads, so a save or a capture queued meanwhile
+   * doesn't wait for it), and only a project over the limit queues a trim. Ends without a trim, and without recording
+   * anything, when the check was called off. A failure is logged and puts the roots in back-off, never thrown.
+   */
+  private async runSizeCheck(key: string, project: ProjectInfo | undefined, check: SizeCheck): Promise<void> {
+    try {
+      // One turn of the event loop first: whatever the save's caller does next goes ahead of the first disk call of the
+      // measure, so the order of the store's own calls doesn't depend on a check that happens to be due.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const limitBytes = this.deps.settings().storageMaxSizeMB * BYTES_PER_MB;
+      const roots = this.rootsOf(project);
+      if (check.cancelled || !(limitBytes > 0) || this.splitByStoppedMove(project, roots)) {
+        return;
+      }
+      this.beginOperation();
+      const sizes = await measureRootSizes(this.sizeDeps(), roots, () => check.cancelled);
+      if (sizes === undefined || check.cancelled) {
+        return;
+      }
+      if (bytesToFree(sumOf(sizes, 'live'), limitBytes) === 0) {
+        this.recordSizes(sizes, false);
+        return;
+      }
+      await this.runQueued(() => this.trimQueued(key, project, check));
+    } catch (error) {
+      this.deps.log.warn(`Couldn't check the size of the history of ${historyName(project)}: ${errorText(error)}`);
+      this.rootSizes.backOff(this.rootsOf(project));
+    } finally {
+      this.sizeChecks.settle(key, check);
+    }
+  }
+
+  /** The trim of a size check, as a task of the write queue: the check leaves the pending ones, and the view hears of what went. */
+  private async trimQueued(key: string, project: ProjectInfo | undefined, check: SizeCheck): Promise<void> {
+    if (check.stale) {
+      return;
+    }
+    // A save after this point queues behind the trim and sets off a check of its own.
+    this.sizeChecks.settle(key, check);
+    const { removed, sourcePaths } = await this.trimProject(project, new Set(check.keep));
+    if (removed > 0) {
+      // The trim removes versions of files the save never touched, and a drop from an archive leaves no watcher event.
+      this.deps.notify({ sourcePaths });
+    }
+  }
+
+  /**
+   * Whether `roots` of `project` are more than one, logged when they are: a project whose storage move stopped part way
+   * has the same zips at both places, which a measure would count twice and a trim would over-delete from. It is left
+   * alone until the move ends or is dropped.
+   */
+  private splitByStoppedMove(project: ProjectInfo | undefined, roots: readonly string[]): boolean {
+    if (roots.length <= 1) {
+      return false;
+    }
+    this.deps.log.debug(`Didn't check the size of the history of ${historyName(project)}: a storage move stopped part way, and it sits at ${roots.length} places.`);
+    return true;
   }
 
   /**
    * Trims the history of `project` (`_external` for undefined) to `storage.maxSizeMB`, in the order of `storage.trimOrder`,
-   * never `keepPath`. Runs inside the write queue and returns how many versions it removed. A project at or under the
-   * limit costs a measure and nothing else. Versions go through `removeVersions` like those of retention; when the dead
-   * bytes of a zip it touched keep the folder over the limit on disk, the zip is compacted at once. A failure is logged
-   * and removes nothing more: the save or purge that asked for the trim is not failed by it.
+   * never a path in `keep`. Runs inside the write queue and says what it removed. A project at or under the limit costs a
+   * measure and nothing else. Versions go through `removeVersions` like those of retention; when the dead bytes of a zip it
+   * touched keep the folder over the limit on disk, the zip is compacted at once. A failure is logged, puts the project's
+   * roots in back-off and removes nothing more: the save or purge that asked for the trim is not failed by it.
    */
-  private async trimProject(project: ProjectInfo | undefined, keepPath?: string): Promise<number> {
+  private async trimProject(project: ProjectInfo | undefined, keep?: KeepPaths): Promise<TrimResult> {
     const settings = this.deps.settings();
     const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
     if (!(limitBytes > 0)) {
-      return 0;
+      return NOTHING_TRIMMED;
     }
     try {
-      return await this.trimOver(project, settings, limitBytes, keepPath);
+      return await this.trimOver(project, settings, limitBytes, keep);
     } catch (error) {
-      this.deps.log.warn(`Couldn't trim the history of ${project?.name ?? EXTERNAL_FOLDER}: ${error instanceof Error ? error.message : String(error)}`);
-      return 0;
+      this.deps.log.warn(`Couldn't trim the history of ${historyName(project)}: ${errorText(error)}`);
+      this.rootSizes.backOff(this.rootsOf(project));
+      return NOTHING_TRIMMED;
     }
   }
 
   /** The body of `trimProject`, for a limit above 0. */
-  private async trimOver(project: ProjectInfo | undefined, settings: StoreSettings, limitBytes: number, keepPath: string | undefined): Promise<number> {
+  private async trimOver(project: ProjectInfo | undefined, settings: StoreSettings, limitBytes: number, keep: KeepPaths | undefined): Promise<TrimResult> {
+    // The roots are found again here, inside the queue, so the trim never measures one root and trims another.
     const roots = this.rootsOf(project);
+    if (this.splitByStoppedMove(project, roots)) {
+      return NOTHING_TRIMMED;
+    }
     const before = await this.measureRoots(roots);
     const needed = bytesToFree(sumOf(before, 'live'), limitBytes);
     if (needed === 0) {
       this.recordSizes(before, false);
-      return 0;
+      return NOTHING_TRIMMED;
     }
     const { files, archives } = await this.sizedFilesOf(project, roots);
-    const pick = selectSizeTrim(files, settings.storageTrimOrder, needed, keepPath);
-    const removed = pick.drop.length === 0 ? 0 : (await this.removeVersions(pick.drop, true, 'drop', keepPath === undefined ? {} : { keepPath })).removed;
+    const pick = selectSizeTrim(files, settings.storageTrimOrder, needed, keep);
+    const removed = pick.drop.length === 0 ? 0 : (await this.removeVersions(pick.drop, true, 'drop', keep === undefined ? {} : { keepPath: keep })).removed;
     let after = removed === 0 ? before : await this.measureRoots(roots);
     if (removed > 0 && sumOf(after, 'disk') > limitBytes) {
       // Dead bytes of the zips the trim touched still count on disk: take them back now, not at the next compaction.
       await this.compactNow(new Set(pick.drop.flatMap((version) => archives.get(version.versionPath) ?? [])));
       after = await this.measureRoots(roots);
     }
-    const stuck = pick.stuck && sumOf(after, 'live') > limitBytes;
-    this.recordSizes(after, stuck);
+    // A pass that ends over the limit for any reason (nothing left to take, a lock, an untrusted folder) waits before the next.
+    const over = sumOf(after, 'live') > limitBytes;
+    const stuck = pick.stuck && over;
+    this.recordSizes(after, over);
     if (removed === 0 && !stuck) {
-      return 0;
+      return NOTHING_TRIMMED;
     }
     this.reportTrim({ project, removed, bytes: Math.max(0, sumOf(before, 'live') - sumOf(after, 'live')), limitBytes, stuck }, settings);
-    return removed;
+    return { removed, sourcePaths: [...new Set(pick.drop.map((version) => version.sourcePath))] };
   }
 
   /** Remembers what was measured of each root, for the next save's decision. */
@@ -790,21 +896,25 @@ export class HistoryCore {
   /** Compacts each of `archivePaths` whatever its dead bytes, one after the other. A failure is logged. */
   private async compactNow(archivePaths: ReadonlySet<string>): Promise<void> {
     const store = this.archiveStore;
-    if (store === undefined || this.disposed) {
+    if (store === undefined) {
       return;
     }
     for (const archivePath of archivePaths) {
+      // A rewrite can be long: once the store is disposed the rest wait for the next window.
+      if (this.disposed) {
+        return;
+      }
       try {
         await store.compact(archivePath, { force: true });
       } catch (error) {
-        this.deps.log.warn(`Couldn't compact ${archivePath}: ${error instanceof Error ? error.message : String(error)}`);
+        this.deps.log.warn(`Couldn't compact ${archivePath}: ${errorText(error)}`);
       }
     }
   }
 
   /** Logs one trim, a warning when it is stuck, and tells the host. */
   private reportTrim(trim: StorageTrim, settings: StoreSettings): void {
-    const name = trim.project?.name ?? EXTERNAL_FOLDER;
+    const name = historyName(trim.project);
     const limit = `${settings.storageMaxSizeMB} MB`;
     if (trim.removed > 0) {
       this.deps.log.info(
@@ -831,14 +941,18 @@ export class HistoryCore {
     );
     const archived = groups.flatMap((group) => group.archived);
     const footprints = this.archiveStore === undefined ? new Map<string, number>() : await this.archiveStore.localFootprints(archived);
-    const files: SizedFile[] = [];
+    const shownByFile: { group: FileGroup; shown: Version[] }[] = [];
     for (const group of groups) {
-      const shown = await this.shownVersions(group.plain, group.archived);
-      const versions = await Promise.all(
-        shown.map(async (version) => ({ version, bytes: footprints.get(version.versionPath) ?? (await plainVersionBytes(this.fs, version.versionPath)) })),
-      );
-      files.push({ sourcePath: group.sourcePath, versions });
+      shownByFile.push({ group, shown: await this.shownVersions(group.plain, group.archived) });
     }
+    // The plain versions are stat'ed together, in batches, across every file.
+    const plainPaths = shownByFile.flatMap(({ shown }) => shown.filter((version) => !footprints.has(version.versionPath)).map((version) => version.versionPath));
+    const stats = await plainVersionBytes(this.fs, plainPaths);
+    const plainBytes = new Map(plainPaths.map((versionPath, index) => [versionPath, stats[index] ?? 0] as const));
+    const files: SizedFile[] = shownByFile.map(({ group, shown }) => ({
+      sourcePath: group.sourcePath,
+      versions: shown.map((version) => ({ version, bytes: footprints.get(version.versionPath) ?? plainBytes.get(version.versionPath) ?? 0 })),
+    }));
     return { files, archives: new Map(archived.map((found) => [found.version.versionPath, found.archivePath])) };
   }
 
@@ -1562,6 +1676,8 @@ export class HistoryCore {
 
   async applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport> {
     return this.runQueued(async () => {
+      // A size check made before the switch measured the roots as they were: it ends without a trim.
+      this.sizeChecks.cancelAll('storageMoved');
       // Held versions land where the history is now, before it moves or the target changes.
       await this.flushWindows();
       const destination = to ?? this.targetFromSettings();
@@ -1574,6 +1690,8 @@ export class HistoryCore {
         this.currentTarget = destination;
         await this.forgetJournal();
       } finally {
+        // The held versions written above may have set off a check on the old roots.
+        this.sizeChecks.cancelAll('storageMoved');
         // A move that stopped part way changed where roots sit all the same.
         this.deps.notify({});
       }
@@ -1770,6 +1888,7 @@ export class HistoryCore {
 
   async relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport> {
     return this.runQueued(async () => {
+      this.sizeChecks.cancelAll('storageMoved');
       await this.flushWindows();
       if ((await this.orphanRootAt(oldRoot)) === undefined) {
         throw new Error(
@@ -1800,6 +1919,7 @@ export class HistoryCore {
           }
         } finally {
           this.relocating = [];
+          this.sizeChecks.cancelAll('storageMoved');
           this.deps.notify({});
         }
       } else {
@@ -2260,11 +2380,36 @@ export class HistoryCore {
     const dropped = selectPurge(counted, this.now(), settings, writtenPath);
     // What was really removed: an archive that can't be reached keeps its versions, and the save is done all the same.
     // The version just written stays even when it is a plain copy folded into an archived row that goes (`keepPath`).
+    // What retention frees is looked at before it deletes, and only while a size limit is on.
+    const freeable = dropped.length > 0 && settings.storageMaxSizeMB > 0 ? await this.retentionBytes(dropped, after.archived) : 0;
     const { removed } = await this.removeVersions(dropped, false, 'drop', { keepPath: writtenPath });
-    // The size trim comes after retention and before the view hears of the save, so it sees the result.
-    await this.trimAfterSave(loc, writtenPath, writtenFootprint(content, meta, archivePath === undefined ? undefined : entryName));
+    // The size check, if one is due, runs after this save returns and never holds it up. What it is told is what the
+    // root really grew by: the version written less the ones retention removed with it. When retention kept some, it isn't
+    // known which, so none are taken off: the estimate errs over, never under.
+    const net = writtenFootprint(content, meta, archivePath === undefined ? undefined : entryName) - (removed === dropped.length ? freeable : 0);
+    this.noteSaved(loc, writtenPath, net);
     this.deps.notify({ sourcePaths: [sourcePath] });
     return { saved: true, version, ...(replaced === undefined ? {} : { replaced }), purged: removed };
+  }
+
+  /**
+   * The bytes removing `dropped` frees from the root: an archived version's entry and its sidecar entry as they sit in the
+   * zip, a plain version's file and sidecar. 0 when they can't be found out: the size check is only an estimate, and a save
+   * never fails over it.
+   */
+  private async retentionBytes(dropped: readonly Version[], archived: ReadonlyMap<string, ArchivedVersion>): Promise<number> {
+    try {
+      const inZips = dropped.flatMap((version) => archived.get(version.versionPath) ?? []);
+      const zipped = this.archiveStore === undefined || inZips.length === 0 ? new Map<string, number>() : await this.archiveStore.localFootprints(inZips);
+      const plain = await plainVersionBytes(
+        this.fs,
+        dropped.filter((version) => !archived.has(version.versionPath)).map((version) => version.versionPath),
+      );
+      return [...zipped.values(), ...plain].reduce((sum, bytes) => sum + bytes, 0);
+    } catch (error) {
+      this.deps.log.debug(`Couldn't tell what retention frees: ${errorText(error)}`);
+      return 0;
+    }
   }
 
   /**
@@ -2577,15 +2722,15 @@ export class HistoryCore {
    * removed from their archives by `mode`; a plain copy of the bytes of an archived version that goes is removed with it.
    * Once the store is disposed a `drop` leaves archived versions alone: retention can wait for the next window. A version
    * whose path doesn't lead back to its source file as the disk reads it (through an archive file, or as folders when a
-   * folder has an archive's name) is skipped, and counted with `skippedBefore` in one warning. `keepPath` is a plain file
-   * that stays even when it is the copy of an archived version that goes. Returns how many versions really went (not
+   * folder has an archive's name) is skipped, and counted with `skippedBefore` in one warning. `keepPath`, one path or a set,
+   * names plain files that stay even when one is the copy of an archived version that goes. Returns how many versions really went (not
    * their sidecars, and not what an archive that can't be written or reached kept).
    */
   private async removeVersions(
     versions: readonly Version[],
     pruneFolders = true,
     mode: RemoveMode = 'erase',
-    { keepPath, skippedBefore = 0 }: { keepPath?: string; skippedBefore?: number } = {},
+    { keepPath, skippedBefore = 0 }: { keepPath?: KeepPaths; skippedBefore?: number } = {},
   ): Promise<{ removed: number }> {
     const dirs = new Set<string>();
     const store = this.archiveStore;
@@ -2623,7 +2768,7 @@ export class HistoryCore {
       // The row of an archived version stands for a plain copy of the same version (bytes and label), which must go with
       // it. Looked for before the entry is gone, since its bytes are what the copy is compared with.
       const twin = await store.plainTwinOf(archive.archivePath, archive.entryName);
-      if (twin !== undefined && twin.path !== keepPath) {
+      if (twin !== undefined && !isKept(keepPath, twin.path)) {
         twins.set(archive.archivePath, (twins.get(archive.archivePath) ?? new Map<string, PlainTwin>()).set(archive.entryName, twin));
       }
     }

@@ -56,7 +56,7 @@ export class TrimNotice implements Disposable {
       const versions = trim.removed === 1 ? 'version' : 'versions';
       const mb = (trim.bytes / BYTES_PER_MB).toFixed(1);
       // Not awaited: the message stays up until the user answers, and nothing waits for that.
-      void this.askToOpenSettings(`Removed ${trim.removed} old ${versions} (${mb} MB) from the history of ${name} to keep it under ${limit} MB.`);
+      void this.askToOpenSettings(`Removed ${trim.removed} ${versions} (${mb} MB) from the history of ${name} to keep it under ${limit} MB.`);
     }
     if (trim.stuck && !this.warned.has(key)) {
       this.warned.add(key);

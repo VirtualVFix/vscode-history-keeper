@@ -1,12 +1,14 @@
-// The two retention limits, by age and by count, described the same way in the setting, the README and the agents
-// guide: `daysLimit: 0` turns off only deletion by age, and nothing is deleted automatically only with both at 0.
+// The three limits that delete versions, by age, by count and by a project's size, described the same way in the
+// setting, the README and the agents guide: `daysLimit: 0` turns off only deletion by age, and nothing is deleted
+// automatically only with all three at 0.
 import * as assert from 'node:assert/strict';
 import { docTables, readDoc, readManifest } from './docText';
 
 const SETTING = 'historyKeeper.daysLimit';
 const AGE_OFF = '`0` turns off deletion by age';
-const BOTH_OFF = 'With both at `0`, no version is deleted automatically';
+const ALL_OFF = 'With all three at `0`, no version is deleted automatically';
 const COUNT_SETTING = 'maxVersionsPerFile';
+const SIZE_SETTING = 'storage.maxSizeMB';
 const PROMISES = ['keeps every version', 'keeps everything'];
 
 /** The `markdownDescription` of `historyKeeper.daysLimit` in package.json. */
@@ -47,12 +49,16 @@ describe('retention limits: daysLimit text', () => {
       assert.ok(text().includes(AGE_OFF), `${where} lacks "${AGE_OFF}": ${text()}`);
     });
 
-    it(`says in ${where} that no version is deleted automatically only with both limits at 0`, () => {
-      assert.ok(text().includes(BOTH_OFF), `${where} lacks "${BOTH_OFF}": ${text()}`);
+    it(`says in ${where} that no version is deleted automatically only with all three limits at 0`, () => {
+      assert.ok(text().includes(ALL_OFF), `${where} lacks "${ALL_OFF}": ${text()}`);
     });
 
     it(`names maxVersionsPerFile in ${where}`, () => {
       assert.ok(text().includes(COUNT_SETTING), `${where} does not name ${COUNT_SETTING}: ${text()}`);
+    });
+
+    it(`names storage.maxSizeMB as the third limit in ${where}`, () => {
+      assert.ok(text().includes(SIZE_SETTING), `${where} does not name ${SIZE_SETTING}: ${text()}`);
     });
 
     for (const promise of PROMISES) {
