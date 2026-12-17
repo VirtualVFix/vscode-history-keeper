@@ -87,12 +87,13 @@ describe('historyVerdict', () => {
     assert.equal(historyVerdict(input({ path: '/p/.history/src/main_20261129120501.ts', isHistoryPath: true })), 'historyPath');
   });
 
+  // The paths below avoid the built-in excludes, so each verdict comes from the pattern the test gives.
   it('gives excluded when an exclude glob matches the absolute path', () => {
-    assert.equal(historyVerdict(input({ path: '/p/node_modules/a.js', exclude: ['**/node_modules/**'] })), 'excluded');
+    assert.equal(historyVerdict(input({ path: '/p/generated/a.js', exclude: ['**/generated/**'] })), 'excluded');
   });
 
   it('gives excluded for a file outside the workspace that matches exclude when enabled is always', () => {
-    assert.equal(historyVerdict(input({ path: '/tmp/build.log', projectRoot: undefined, exclude: ['**/*.log'] })), 'excluded');
+    assert.equal(historyVerdict(input({ path: '/tmp/build.txt', projectRoot: undefined, exclude: ['**/*.txt'] })), 'excluded');
   });
 
   it('keeps a file no exclude glob matches', () => {
@@ -120,13 +121,15 @@ describe('historyVerdict', () => {
   });
 });
 
+// The paths below avoid the built-in excludes, which `matchesExclude` applies too, so each match comes from the
+// patterns the test gives.
 describe('matchesExclude', () => {
   it('matches nothing when exclude is empty', () => {
     assert.equal(matchesPosix('/p/src/main.ts', []), false);
   });
 
   it('matches a globstar pattern against the absolute path', () => {
-    assert.equal(matchesPosix('/p/node_modules/pkg/index.js', ['**/node_modules/**']), true);
+    assert.equal(matchesPosix('/p/generated/pkg/index.js', ['**/generated/**']), true);
   });
 
   it('does not match a path the pattern does not cover', () => {
@@ -142,7 +145,7 @@ describe('matchesExclude', () => {
   });
 
   it('matches a Windows path with backslashes against a forward-slash glob', () => {
-    assert.equal(matchesWin('C:\\p\\node_modules\\a.js', ['**/node_modules/**']), true);
+    assert.equal(matchesWin('C:\\p\\generated\\a.js', ['**/generated/**']), true);
   });
 
   it('does not match a Windows path the glob does not cover', () => {
@@ -150,15 +153,15 @@ describe('matchesExclude', () => {
   });
 
   it('does not match an absolute path with a pattern that lacks a leading globstar', () => {
-    assert.equal(matchesPosix('/p/build.log', ['*.log']), false);
+    assert.equal(matchesPosix('/p/notes.txt', ['*.txt']), false);
   });
 
   it('matches an absolute pattern', () => {
-    assert.equal(matchesPosix('/p/out/main.js', ['/p/out/**']), true);
+    assert.equal(matchesPosix('/p/gen/main.js', ['/p/gen/**']), true);
   });
 
   it('matches when any one of several patterns matches', () => {
-    assert.equal(matchesPosix('/p/build.log', ['**/node_modules/**', '**/*.log']), true);
+    assert.equal(matchesPosix('/p/notes.txt', ['**/generated/**', '**/*.txt']), true);
   });
 
   it('matches the default history exclude against a file in .history', () => {
@@ -166,7 +169,7 @@ describe('matchesExclude', () => {
   });
 
   it('matches a path with non-ASCII folder names', () => {
-    assert.equal(matchesPosix('/p/документы/node_modules/a.js', ['**/node_modules/**']), true);
+    assert.equal(matchesPosix('/p/документы/generated/a.js', ['**/generated/**']), true);
   });
 });
 
@@ -178,20 +181,21 @@ describe('matchesExclude inside a project', () => {
     assert.equal(matchesPosix(`${root}/src/main.ts`, ['**/out/**'], root), false);
   });
 
-  it("excludes the project's own out folder", () => {
-    assert.equal(matchesPosix('/w/app/out/x.js', ['**/out/**'], '/w/app'), true);
+  // `out` is a built-in folder, so the project's own folder below is `gen`: the match must come from the given pattern.
+  it("excludes the project's own gen folder", () => {
+    assert.equal(matchesPosix('/w/app/gen/x.js', ['**/gen/**'], '/w/app'), true);
   });
 
-  it('excludes a nested out folder of the project', () => {
-    assert.equal(matchesPosix('/w/app/packages/a/out/x.js', ['**/out/**'], '/w/app'), true);
+  it('excludes a nested gen folder of the project', () => {
+    assert.equal(matchesPosix('/w/app/packages/a/gen/x.js', ['**/gen/**'], '/w/app'), true);
   });
 
   it('matches a pattern without a globstar against the path inside the project', () => {
-    assert.equal(matchesPosix('/w/app/build.log', ['*.log'], '/w/app'), true);
+    assert.equal(matchesPosix('/w/app/notes.txt', ['*.txt'], '/w/app'), true);
   });
 
   it('matches a project path given with backslashes', () => {
-    assert.equal(matchesWin('C:\\w\\app\\out\\x.js', ['**/out/**'], 'C:\\w\\app'), true);
+    assert.equal(matchesWin('C:\\w\\app\\gen\\x.js', ['**/gen/**'], 'C:\\w\\app'), true);
   });
 
   it('keeps a Windows project under a folder named out', () => {
@@ -228,12 +232,12 @@ describe('historyVerdict with a project root', () => {
     assert.equal(verdict, 'keep');
   });
 
-  it("excludes a file in the project's out folder", () => {
-    assert.equal(historyVerdict(input({ path: '/w/app/out/main.js', projectRoot: '/w/app', exclude: ['**/out/**'] })), 'excluded');
+  it("excludes a file in the project's gen folder", () => {
+    assert.equal(historyVerdict(input({ path: '/w/app/gen/main.js', projectRoot: '/w/app', exclude: ['**/gen/**'] })), 'excluded');
   });
 
   it('matches an outside file by its absolute path', () => {
-    assert.equal(historyVerdict(input({ path: '/tmp/out/a.txt', projectRoot: undefined, exclude: ['**/out/**'] })), 'excluded');
+    assert.equal(historyVerdict(input({ path: '/tmp/gen/a.txt', projectRoot: undefined, exclude: ['**/gen/**'] })), 'excluded');
   });
 });
 
@@ -300,7 +304,7 @@ describe('historyVerdict: names split by the source platform (HK-63)', () => {
   });
 
   it('HK-63: an exclude pattern still matches a Windows path by its names', () => {
-    assert.equal(matchesWin('C:\\w\\app\\out\\x.js', ['**/out/**'], 'C:\\w\\app'), true);
+    assert.equal(matchesWin('C:\\w\\app\\gen\\x.js', ['**/gen/**'], 'C:\\w\\app'), true);
   });
 
   it('HK-63: an exclude folder pattern does not split a POSIX backslash name into folders', () => {
@@ -610,8 +614,9 @@ describe('historyVerdict: the case of the drive letter in absolute patterns', ()
     assert.equal(winOutsideVerdict('C:\\Users\\me\\.config\\tool\\a.json', { includeDotFiles: ['c:/Users/me/.config/**'] }), 'keep');
   });
 
+  // `build` is a built-in folder, so the project files below sit in `gen`: the verdict must come from the drive letter pattern.
   it('excludes a project file spelled c: with an exclude pattern spelled C:', () => {
-    const verdict = historyVerdict(input({ pathApi: win32, path: 'c:\\w\\app\\build\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['C:/w/app/build/**'] }));
+    const verdict = historyVerdict(input({ pathApi: win32, path: 'c:\\w\\app\\gen\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['C:/w/app/gen/**'] }));
     assert.equal(verdict, 'excluded');
   });
 
@@ -621,16 +626,16 @@ describe('historyVerdict: the case of the drive letter in absolute patterns', ()
   });
 
   it('matchesExclude matches a path spelled c: against a pattern spelled C:', () => {
-    assert.equal(matchesWin('c:\\w\\app\\build\\x.txt', ['C:/w/app/build/**'], 'c:\\w\\app'), true);
+    assert.equal(matchesWin('c:\\w\\app\\gen\\x.txt', ['C:/w/app/gen/**'], 'c:\\w\\app'), true);
   });
 
   it('keeps matching a drive letter pattern of the same case, C: and C:', () => {
-    const verdict = historyVerdict(input({ pathApi: win32, path: 'C:\\w\\app\\build\\x.txt', projectRoot: 'C:\\w\\app', exclude: ['C:/w/app/build/**'] }));
+    const verdict = historyVerdict(input({ pathApi: win32, path: 'C:\\w\\app\\gen\\x.txt', projectRoot: 'C:\\w\\app', exclude: ['C:/w/app/gen/**'] }));
     assert.equal(verdict, 'excluded');
   });
 
   it('does not match a drive letter pattern of another drive, D: against c:', () => {
-    const verdict = historyVerdict(input({ pathApi: win32, path: 'c:\\w\\app\\build\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['D:/w/app/build/**'] }));
+    const verdict = historyVerdict(input({ pathApi: win32, path: 'c:\\w\\app\\gen\\x.txt', projectRoot: 'c:\\w\\app', exclude: ['D:/w/app/gen/**'] }));
     assert.equal(verdict, 'keep');
   });
 });
@@ -650,12 +655,13 @@ describe('historyVerdict: an empty pattern in a list', () => {
     assert.equal(verdictWithoutThrow(input({ path: '/p/src/main.ts', exclude: [''] })), 'keep');
   });
 
-  it('excludes a.log when exclude holds an empty pattern and **/*.log', () => {
-    assert.equal(verdictWithoutThrow(input({ path: '/p/a.log', exclude: ['', '**/*.log'] })), 'excluded');
+  // `*.log` is built in, so these use `*.tmp`: the verdict must come from the pattern next to the empty one.
+  it('excludes a.tmp when exclude holds an empty pattern and **/*.tmp', () => {
+    assert.equal(verdictWithoutThrow(input({ path: '/p/a.tmp', exclude: ['', '**/*.tmp'] })), 'excluded');
   });
 
-  it('excludes an outside a.log when exclude holds an empty pattern and **/*.log', () => {
-    assert.equal(verdictWithoutThrow(input({ path: '/tmp/a.log', projectRoot: undefined, exclude: ['', '**/*.log'] })), 'excluded');
+  it('excludes an outside a.tmp when exclude holds an empty pattern and **/*.tmp', () => {
+    assert.equal(verdictWithoutThrow(input({ path: '/tmp/a.tmp', projectRoot: undefined, exclude: ['', '**/*.tmp'] })), 'excluded');
   });
 
   it('matchesExclude matches nothing for a list of one empty pattern, without throwing', () => {

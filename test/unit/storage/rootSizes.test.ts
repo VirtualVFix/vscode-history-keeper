@@ -1,0 +1,152 @@
+// RootSizes keeps the size of each storage root this window knows, so a save lists a project in full only when a root
+// is new to the window, its measure is old, or the known size is over the limit. A stuck project waits for the refresh.
+import * as assert from 'node:assert/strict';
+import { RootSizes, SIZE_REFRESH_MS } from '../../../src/core/storage/rootSizes';
+
+const ROOT = '/w/alpha/.history';
+const OTHER = '/data/alpha-afcf74e2';
+const LIMIT = 1000;
+
+/** A RootSizes on a clock the test moves through `clock.now`. */
+function sizes(): { readonly rootSizes: RootSizes; readonly clock: { now: number } } {
+  const clock = { now: 1_000_000 };
+  return { rootSizes: new RootSizes(() => clock.now), clock };
+}
+
+describe('RootSizes', () => {
+  it('refreshes a measure after 5 minutes', () => {
+    assert.equal(SIZE_REFRESH_MS, 5 * 60 * 1000);
+  });
+
+  it('asks for a pass for a root it has not measured', () => {
+    const { rootSizes } = sizes();
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), true);
+  });
+
+  it('asks for no pass after a measure under the limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 400, false);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('asks for no pass for a measure exactly at the limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, LIMIT, false);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('asks for no pass just before the measure is SIZE_REFRESH_MS old', () => {
+    const { rootSizes, clock } = sizes();
+    rootSizes.measured(ROOT, 400, false);
+    clock.now += SIZE_REFRESH_MS - 1;
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('asks for a pass once the measure is older than SIZE_REFRESH_MS', () => {
+    const { rootSizes, clock } = sizes();
+    rootSizes.measured(ROOT, 400, false);
+    clock.now += SIZE_REFRESH_MS + 1;
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), true);
+  });
+
+  it('starts the refresh time again at each measure', () => {
+    const { rootSizes, clock } = sizes();
+    rootSizes.measured(ROOT, 400, false);
+    clock.now += SIZE_REFRESH_MS + 1;
+    rootSizes.measured(ROOT, 400, false);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('asks for a pass when the bytes a save added push the known size over the limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 900, false);
+    rootSizes.added(ROOT, 101);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), true);
+  });
+
+  it('asks for no pass while the added bytes keep the known size at or under the limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 900, false);
+    rootSizes.added(ROOT, 60);
+    rootSizes.added(ROOT, 40);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('adds up the saves since the measure', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 900, false);
+    rootSizes.added(ROOT, 60);
+    rootSizes.added(ROOT, 40);
+    assert.equal(rootSizes.total([ROOT]), 1000);
+  });
+
+  it('does nothing for added bytes of a root it has not measured', () => {
+    const { rootSizes } = sizes();
+    rootSizes.added(ROOT, 500);
+    assert.equal(rootSizes.total([ROOT]), undefined);
+    rootSizes.measured(ROOT, 100, false);
+    assert.equal(rootSizes.total([ROOT]), 100);
+  });
+
+  it('gives no total until every root of the project is measured', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 100, false);
+    assert.equal(rootSizes.total([ROOT, OTHER]), undefined);
+    rootSizes.measured(OTHER, 250, false);
+    assert.equal(rootSizes.total([ROOT, OTHER]), 350);
+  });
+
+  it('asks for a pass while one root of the project is not measured', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 100, false);
+    assert.equal(rootSizes.needsPass([ROOT, OTHER], LIMIT), true);
+  });
+
+  it('compares the sum over the roots of the project with the limit, not each root alone', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 600, false);
+    rootSizes.measured(OTHER, 500, false);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+    assert.equal(rootSizes.needsPass([ROOT, OTHER], LIMIT), true);
+  });
+
+  it('gives 0 as the total of no roots, since none is unmeasured', () => {
+    const { rootSizes } = sizes();
+    assert.equal(rootSizes.total([]), 0);
+  });
+
+  it('keeps the roots apart: a measure of one root says nothing about another', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 100, false);
+    assert.equal(rootSizes.needsPass([OTHER], LIMIT), true);
+  });
+
+  it('asks for no pass for a stuck project over the limit before SIZE_REFRESH_MS', () => {
+    const { rootSizes, clock } = sizes();
+    rootSizes.measured(ROOT, 1500, true);
+    rootSizes.added(ROOT, 100);
+    clock.now += SIZE_REFRESH_MS - 1;
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), false);
+  });
+
+  it('asks for a pass for a stuck project once its measure is older than SIZE_REFRESH_MS', () => {
+    const { rootSizes, clock } = sizes();
+    rootSizes.measured(ROOT, 1500, true);
+    clock.now += SIZE_REFRESH_MS + 1;
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), true);
+  });
+
+  it('ends the wait of a stuck project with a measure that is not stuck', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, true);
+    rootSizes.measured(ROOT, 900, false);
+    rootSizes.added(ROOT, 200);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT), true);
+  });
+
+  it('asks for a pass for a project over a limit lowered after the measure', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 900, false);
+    assert.equal(rootSizes.needsPass([ROOT], 800), true);
+  });
+});

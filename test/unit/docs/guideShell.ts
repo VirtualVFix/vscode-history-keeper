@@ -383,6 +383,8 @@ export function coreFor(box: Box, options: CoreOptions = {}): HistoryCore {
     maxFileSizeMB: options.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB,
     daysLimit: 0,
     maxVersionsPerFile: 0,
+    // No size trim either, so the box keeps every version a guide block writes.
+    storageMaxSizeMB: 0,
     mergeWindow: 0,
     skipUnchanged: false,
     ...(options.archive === true ? { storageArchive: 'monthly' as const } : {}),

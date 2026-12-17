@@ -1,7 +1,7 @@
 // Shared builders for the storage unit tests: projects, local times, versions, and a `HistoryCore` over the fake disk.
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
-import type { HistoryChange, RecorderSource } from '../../../src/contracts';
+import type { HistoryChange, RecorderSource, StorageTrim } from '../../../src/contracts';
 import { Archives, type ArchiveDirectory } from '../../../src/core/archive/archives';
 import { lockPathOf } from '../../../src/core/archive/names';
 import type { ArchiveTunables } from '../../../src/core/archive/ports';
@@ -70,9 +70,38 @@ export function version(versionPath: string, time: number, kind: VersionKind = '
 
 /** The settings `HistoryCore` reads, from the defaults. */
 export function defaultStoreSettings(): StoreSettings {
-  const { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude, excludeDotFiles, includeDotFiles } =
-    DEFAULT_SETTINGS;
-  return { storageMode, storageFolder, storageArchive, daysLimit, maxVersionsPerFile, maxFileSizeMB, mergeWindow, skipUnchanged, enabled, exclude, excludeDotFiles, includeDotFiles };
+  const {
+    storageMode,
+    storageFolder,
+    storageArchive,
+    daysLimit,
+    maxVersionsPerFile,
+    maxFileSizeMB,
+    mergeWindow,
+    skipUnchanged,
+    enabled,
+    exclude,
+    excludeDotFiles,
+    includeDotFiles,
+    storageMaxSizeMB,
+    storageTrimOrder,
+  } = DEFAULT_SETTINGS;
+  return {
+    storageMode,
+    storageFolder,
+    storageArchive,
+    daysLimit,
+    maxVersionsPerFile,
+    maxFileSizeMB,
+    mergeWindow,
+    skipUnchanged,
+    enabled,
+    exclude,
+    excludeDotFiles,
+    includeDotFiles,
+    storageMaxSizeMB,
+    storageTrimOrder,
+  };
 }
 
 /** A `HistoryCore` over the fake disk, with everything it reads kept in fields a test can change between calls. */
@@ -82,6 +111,8 @@ export interface Harness {
   readonly log: RecordingLog;
   /** Every change the core reported, in order. */
   readonly changes: HistoryChange[];
+  /** Every size trim the core reported through `trimmed`, in order. */
+  readonly trims: StorageTrim[];
   /** Read by the core on every call. */
   settings: StoreSettings;
   /** Read by the core on every call. */
@@ -265,6 +296,7 @@ export function harness(options: HarnessOptions = {}): Harness {
   const fs = options.fs ?? new FakeFileSystem();
   const log = new RecordingLog();
   const changes: HistoryChange[] = [];
+  const trims: StorageTrim[] = [];
   const state = {
     settings: { ...defaultStoreSettings(), mergeWindow: 0, ...options.settings },
     projects: [...(options.projects ?? [ALPHA, BETA])],
@@ -285,11 +317,12 @@ export function harness(options: HarnessOptions = {}): Harness {
     clearTimer: timers.clear,
     log,
     notify: (change) => changes.push(change),
+    trimmed: (trim) => trims.push(trim),
     ...(options.moveJournal === undefined ? {} : { moveJournal: options.moveJournal }),
     ...(archive === undefined || archiveOptions === undefined ? {} : { archive: archive.deps(archiveOptions) }),
     ...(options.metrics === undefined ? {} : { metrics: options.metrics }),
   });
-  return Object.assign(state, { core, fs, log, changes, timers }, archive === undefined ? {} : { archive });
+  return Object.assign(state, { core, fs, log, changes, trims, timers }, archive === undefined ? {} : { archive });
 }
 
 /** The successful outcome of a save, or a failed assertion. */

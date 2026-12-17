@@ -492,6 +492,105 @@ describe('HK-60: the release that carries the dot-file settings and the metrics 
   });
 });
 
+/** The settings the storage limits release adds. */
+const LIMIT_SETTINGS = ['`historyKeeper.storage.maxSizeMB`', '`historyKeeper.storage.trimOrder`'];
+
+/**
+ * The section that carries the storage limits and the built-in excludes: the first section after Links, `## Unreleased`
+ * or a version, whose body names `historyKeeper.storage.maxSizeMB`. Found by what it says, so the tests hold before the
+ * release, right after it, and once a later `## Unreleased` sits above it (HK-60).
+ */
+function limitsHome(text: string): ChangelogSection | undefined {
+  return dotFileHomes(text).find((section) => section.body.includes('`historyKeeper.storage.maxSizeMB`'));
+}
+
+/** What the section that carries the storage limits lacks, one line per missing entry. Empty when it has them all. */
+function limitsProblems(text: string): string[] {
+  const home = limitsHome(text);
+  if (home === undefined) {
+    return ['no ## Unreleased or version section names `historyKeeper.storage.maxSizeMB`'];
+  }
+  const changed = itemsOfKind(home.body, 'Changed');
+  const added = itemsOfKind(home.body, 'Added');
+  const problems: string[] = [];
+  const excludeItems = changed.filter((item) => item.includes('`historyKeeper.exclude`'));
+  if (excludeItems.length === 0) {
+    problems.push(`no Changed item of ## ${home.name} names \`historyKeeper.exclude\``);
+  } else if (!excludeItems.some((item) => /`![^`]+`/.test(item))) {
+    problems.push(`no Changed item of ## ${home.name} on \`historyKeeper.exclude\` shows how to take a pattern back with a \`!\` entry`);
+  }
+  if (!changed.some((item) => item.includes('`historyKeeper.maxVersionsPerFile`') && /\b100\b/.test(item))) {
+    problems.push(`no Changed item of ## ${home.name} names \`historyKeeper.maxVersionsPerFile\` and its new default 100`);
+  }
+  for (const setting of LIMIT_SETTINGS) {
+    if (!added.some((item) => item.includes(setting))) {
+      problems.push(`no Added item of ## ${home.name} names ${setting}`);
+    }
+  }
+  if (!listItems(home.body).some((item) => /\bover the limit\b/i.test(item) && /\bnext save\b/i.test(item))) {
+    problems.push(`no item of ## ${home.name} says history over the limit is trimmed at the next save`);
+  }
+  return problems;
+}
+
+describe('CHANGELOG: storage limits and built-in excludes', () => {
+  /** The entries of the release, as a sample section would list them. */
+  const ENTRIES = [
+    '- Changed `historyKeeper.exclude`: its default is now `[]`, and a built-in list always applies. Take a pattern back with `!**/build/**`.',
+    '- Changed the default of `historyKeeper.maxVersionsPerFile` from 0 to 100.',
+    '- Added `historyKeeper.storage.maxSizeMB`, 100 MB per project. Existing history over the limit is trimmed at the next save in that project.',
+    '- Added `historyKeeper.storage.trimOrder`, which versions a trim removes first.',
+  ];
+
+  it('has every entry in ## Unreleased, or in the version section that carries them once released', () => {
+    assert.deepEqual(limitsProblems(changelog()), []);
+  });
+
+  it('keeps every entry, in the section and in the notes, after the release script renames ## Unreleased (skipped without ## Unreleased)', function () {
+    const release = runReleaseScript(changelog());
+    if (release === undefined) {
+      this.skip();
+    }
+    assert.deepEqual(limitsProblems(release.changelog), []);
+    assert.deepEqual(
+      LIMIT_SETTINGS.filter((setting) => !release.notes.includes(setting)),
+      [],
+      'the release notes lack a new setting',
+    );
+  });
+
+  it('accepts the entries in ## Unreleased, before the release', () => {
+    assert.deepEqual(limitsProblems(sample('## Unreleased', ...ENTRIES, '', '## 0.3.0', '- Three.')), []);
+  });
+
+  it('accepts the entries in ## 0.4.0 right after the release, with no ## Unreleased', () => {
+    assert.deepEqual(limitsProblems(sample('## 0.4.0', ...ENTRIES, '', '## 0.3.0', '- Three.')), []);
+  });
+
+  it('accepts a later ## Unreleased with other entries above the ## 0.4.0 that carries them', () => {
+    assert.deepEqual(limitsProblems(sample('## Unreleased', '- Fixed something else.', '', '## 0.4.0', ...ENTRIES, '', '## 0.3.0', '- Three.')), []);
+  });
+
+  it('control: rejects a section that lacks the Added item of historyKeeper.storage.trimOrder', () => {
+    const text = sample('## Unreleased', ...ENTRIES.filter((entry) => !entry.includes('trimOrder')), '', '## 0.3.0', '- Three.');
+    assert.match(limitsProblems(text).join('\n'), /no Added item of ## Unreleased names `historyKeeper\.storage\.trimOrder`/);
+  });
+
+  it('control: rejects an exclude entry that does not show a ! entry', () => {
+    const text = sample('## Unreleased', '- Changed `historyKeeper.exclude`: its default is now `[]`.', ...ENTRIES.slice(1), '', '## 0.3.0', '- Three.');
+    assert.match(limitsProblems(text).join('\n'), /shows how to take a pattern back/);
+  });
+
+  it('control: rejects a section without the upgrade note on history over the limit', () => {
+    const entries = ENTRIES.map((entry) => entry.replace(' Existing history over the limit is trimmed at the next save in that project.', ''));
+    assert.match(limitsProblems(sample('## Unreleased', ...entries, '', '## 0.3.0', '- Three.')).join('\n'), /over the limit is trimmed at the next save/);
+  });
+
+  it('control: rejects a CHANGELOG where no section names historyKeeper.storage.maxSizeMB', () => {
+    assert.match(limitsProblems(sample('## Unreleased', '- Fixed.', '', '## 0.3.0', '- Three.')).join('\n'), /no ## Unreleased or version section names/);
+  });
+});
+
 describe('the CHANGELOG rule', () => {
   it('accepts ## Unreleased followed by version sections', () => {
     const text = sample('## Unreleased', '### Changed', '- New default.', '', '## 0.1.0', '- First release.');

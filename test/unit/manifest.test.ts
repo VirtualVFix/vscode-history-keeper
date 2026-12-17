@@ -282,6 +282,101 @@ describe('package.json', () => {
     });
   });
 
+  describe('historyKeeper.maxVersionsPerFile', () => {
+    const property = contributes.configuration.properties['historyKeeper.maxVersionsPerFile'] as
+      | { type?: unknown; minimum?: unknown; default?: unknown }
+      | undefined;
+
+    it('is a whole number from 0, 100 by default', () => {
+      assert.equal(property?.type, 'integer');
+      assert.equal(property?.minimum, 0);
+      assert.equal(property?.default, 100);
+    });
+
+    it('gives DEFAULT_SETTINGS.maxVersionsPerFile the same default, 100', () => {
+      assert.equal(DEFAULT_SETTINGS.maxVersionsPerFile, 100);
+    });
+  });
+
+  // The storage limit: a size per project, 0 for no limit, and the order a trim removes versions in. The schema, the
+  // defaults and the parser must agree, so a value the Settings editor offers is one the extension reads as written.
+  describe('historyKeeper.storage.maxSizeMB and historyKeeper.storage.trimOrder', () => {
+    /** The schema fields these tests read. */
+    interface LimitSchema {
+      type?: unknown;
+      minimum?: unknown;
+      default?: unknown;
+      enum?: unknown[];
+      enumDescriptions?: unknown[];
+      markdownDescription?: unknown;
+      description?: unknown;
+    }
+
+    const maxSize = contributes.configuration.properties['historyKeeper.storage.maxSizeMB'] as LimitSchema | undefined;
+    const trimOrder = contributes.configuration.properties['historyKeeper.storage.trimOrder'] as LimitSchema | undefined;
+
+    /** The description of a schema, Markdown or plain. */
+    function textOf(schema: LimitSchema | undefined): string {
+      const text = schema?.markdownDescription ?? schema?.description;
+      return typeof text === 'string' ? text : '';
+    }
+
+    /** The settings read with only `historyKeeper.<key>` set to `value`. */
+    function parsedWith(key: string, value: unknown): Settings {
+      return parseSettings((asked) => (asked === key ? value : undefined));
+    }
+
+    it('contributes storage.maxSizeMB as a number from 0, 100 by default', () => {
+      assert.equal(maxSize?.type, 'number');
+      assert.equal(maxSize?.minimum, 0);
+      assert.equal(maxSize?.default, 100);
+    });
+
+    it('gives DEFAULT_SETTINGS.storageMaxSizeMB the default package.json gives', () => {
+      assert.equal(DEFAULT_SETTINGS.storageMaxSizeMB, maxSize?.default);
+    });
+
+    it('reads the minimum of storage.maxSizeMB as written and falls back below it, as the schema allows', () => {
+      assert.equal(parsedWith('storage.maxSizeMB', maxSize?.minimum).storageMaxSizeMB, 0);
+      assert.equal(parsedWith('storage.maxSizeMB', -1).storageMaxSizeMB, DEFAULT_SETTINGS.storageMaxSizeMB);
+    });
+
+    it('says in the description of storage.maxSizeMB that 0 means no limit', () => {
+      const text = textOf(maxSize);
+      assert.match(text, /`0`/);
+      assert.match(text, /\bno limit\b/i);
+    });
+
+    it('contributes storage.trimOrder as a string with the values oldestVersions, newestVersions and oldestFiles, in that order', () => {
+      assert.equal(trimOrder?.type, 'string');
+      assert.deepEqual(trimOrder?.enum, ['oldestVersions', 'newestVersions', 'oldestFiles']);
+    });
+
+    it('gives storage.trimOrder the default oldestVersions, as DEFAULT_SETTINGS has it', () => {
+      assert.equal(trimOrder?.default, 'oldestVersions');
+      assert.equal(DEFAULT_SETTINGS.storageTrimOrder, trimOrder?.default);
+    });
+
+    it('describes each value of storage.trimOrder', () => {
+      const descriptions = trimOrder?.enumDescriptions ?? [];
+      assert.equal(descriptions.length, (trimOrder?.enum ?? []).length, 'one description per value');
+      for (const description of descriptions) {
+        assert.ok(typeof description === 'string' && description.trim() !== '', `empty description: ${String(description)}`);
+      }
+    });
+
+    it('reads every value storage.trimOrder offers as written', () => {
+      for (const value of trimOrder?.enum ?? []) {
+        assert.equal(parsedWith('storage.trimOrder', value).storageTrimOrder, value);
+      }
+    });
+
+    it('describes both settings', () => {
+      assert.notEqual(textOf(maxSize), '', 'storage.maxSizeMB has no description');
+      assert.notEqual(textOf(trimOrder), '', 'storage.trimOrder has no description');
+    });
+  });
+
   describe('dot files and the default excludes', () => {
     /** The schema fields these tests read. */
     interface SettingSchema {
@@ -304,44 +399,28 @@ describe('package.json', () => {
       return typeof text === 'string' ? text : '';
     }
 
-    /** The patterns `historyKeeper.exclude` had before the new defaults, in order. */
-    const FIRST_SEVEN = ['**/.history/**', '**/.vscode/**', '**/node_modules/**', '**/typings/**', '**/out/**', '**/Code/User/**', '**/.git/**'];
-
-    /** The typical generated files added to the default, in order. */
-    const ADDED = [
-      '**/.playwright-mcp/**',
-      '**/__pycache__/**',
-      '**/*.pyc',
-      '**/*.pyo',
-      '**/.venv/**',
-      '**/venv/**',
-      '**/.pytest_cache/**',
-      '**/.mypy_cache/**',
-      '**/.ruff_cache/**',
-      '**/dist/**',
-      '**/target/**',
-      '**/coverage/**',
-      '**/.next/**',
-      '**/.cache/**',
-      '**/.gradle/**',
-      '**/.idea/**',
-      '**/.vscode-test/**',
-      '**/*.log',
-      '**/*.class',
-      '**/*.o',
-      '**/.DS_Store',
-    ];
-
     /** The exceptions to the dot rule, in order. */
     const DOT_EXCEPTIONS = ['**/.github/**', '**/.gitignore', '**/.gitattributes', '**/.editorconfig', '**/.env.example', '**/.prettierrc*', '**/.eslintrc*'];
 
-    it('gives exclude the seven earlier patterns and then the 21 generated-file patterns, in order, 28 in all', () => {
-      assert.deepEqual(schema('exclude')?.default, [...FIRST_SEVEN, ...ADDED]);
+    // The default list moved into the code as the built-in excludes, always applied (test/unit/rules/builtInExcludeList.test.ts
+    // pins it). The setting holds only what the user adds on top, and the `!` entries that take files back.
+    it('gives exclude the default [], since the built-in list is applied whatever the setting holds', () => {
+      assert.deepEqual(schema('exclude')?.default, []);
     });
 
-    it('gives DEFAULT_SETTINGS.exclude the same 28 patterns, in the same order', () => {
-      assert.deepEqual(DEFAULT_SETTINGS.exclude, [...FIRST_SEVEN, ...ADDED]);
+    it('gives DEFAULT_SETTINGS.exclude the same default, []', () => {
+      assert.deepEqual(DEFAULT_SETTINGS.exclude, []);
       assert.deepEqual(DEFAULT_SETTINGS.exclude, schema('exclude')?.default);
+    });
+
+    it('says in the description of exclude that a built-in list is always applied', () => {
+      assert.match(descriptionOf('exclude'), /\bbuilt-in\b/i);
+    });
+
+    it('says in the description of exclude that an entry starting with ! takes files back, with an example in a code span', () => {
+      const text = descriptionOf('exclude');
+      assert.match(text, /`![^`]+`/, 'no `!pattern` example in the description of exclude');
+      assert.match(text, /\bback\b/i, 'the description of exclude does not say that ! takes files back');
     });
 
     it('lists each default exclude pattern once', () => {

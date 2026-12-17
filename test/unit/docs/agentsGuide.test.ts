@@ -728,6 +728,47 @@ describe('agents guide (docs/agents-history-keeper.md)', () => {
   });
 });
 
+// Storage limits (user's request, 2026-12-17): the Settings table lists the new settings with the defaults package.json
+// gives, and the guide tells an agent that older versions may be gone once a project's history reaches the limit.
+describe('agents guide: storage limits', () => {
+  /** The guide's Settings row of `id`. Fails the test when there is none. */
+  function settingRow(id: string): string[] {
+    const table = docTables(sectionText(guide(), 'Settings')).find((t) => (t.header[0] ?? '').toLowerCase() === 'setting');
+    assert.ok(table, '## Settings has no table that starts with a Setting column');
+    const row = table.rows.find((cells) => codeSpans(cells[0] ?? '')[0] === id);
+    assert.ok(row, `the Settings table has no row for ${id}`);
+    return row;
+  }
+
+  it('lists historyKeeper.storage.maxSizeMB in the Settings table with the default package.json gives', () => {
+    const row = settingRow('historyKeeper.storage.maxSizeMB');
+    assert.equal(unquoteCell(row[2] ?? ''), String(settingSchema('historyKeeper.storage.maxSizeMB').default));
+  });
+
+  it('lists historyKeeper.storage.trimOrder in the Settings table with the default package.json gives', () => {
+    const row = settingRow('historyKeeper.storage.trimOrder');
+    assert.equal(unquoteCell(row[2] ?? ''), String(settingSchema('historyKeeper.storage.trimOrder').default));
+  });
+
+  it('names every value of historyKeeper.storage.trimOrder in its Values cell', () => {
+    const values = (settingSchema('historyKeeper.storage.trimOrder').enum ?? []).map((value) => String(value));
+    assert.ok(values.length > 0, 'package.json gives historyKeeper.storage.trimOrder no enum');
+    assert.deepEqual(codeSpans(settingRow('historyKeeper.storage.trimOrder')[1] ?? '').sort(), values.sort());
+  });
+
+  it('gives historyKeeper.maxVersionsPerFile the default package.json gives', () => {
+    const row = settingRow('historyKeeper.maxVersionsPerFile');
+    assert.equal(unquoteCell(row[2] ?? ''), String(settingSchema('historyKeeper.maxVersionsPerFile').default));
+  });
+
+  it('tells an agent that older versions may be gone under historyKeeper.storage.maxSizeMB', () => {
+    const blocks = proseBlocks(guide()).filter(
+      (block) => block.includes('historyKeeper.storage.maxSizeMB') && /\bolder versions?\b/i.test(block) && /\b(gone|removed|deleted|trimmed)\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph names historyKeeper.storage.maxSizeMB and says older versions may be gone');
+  });
+});
+
 describe('the archive-changing command check', () => {
   it('finds zipgrep', () => {
     assert.deepEqual(archiveChangingLines('zipgrep parseConfig "$zip"'), ['zipgrep parseConfig "$zip"']);

@@ -33,6 +33,7 @@ import {
   unreadableArchiveNames,
 } from './archiveDocText';
 import { scanLogMessages, type LogLevel } from './logMessages';
+import { BUILT_IN_EXCLUDE_GROUPS } from '../../../src/core/rules/builtInExcludes';
 import { DEFAULT_SETTINGS } from '../../../src/model';
 
 const GUIDE_PATH = 'docs/agents-history-keeper.md';
@@ -1077,17 +1078,166 @@ describe('README (README.md)', () => {
       assert.match(withoutCodeBlocks(dotFilesPart()), /\binside (that|the|its) (workspace )?folder\b/i);
     });
 
-    it('says that a user who set historyKeeper.exclude keeps that list and gets none of the new defaults', () => {
+    // Since the built-in list moved into the code, a list the user sets no longer replaces it: it is added on top.
+    it('says that the patterns a user sets in historyKeeper.exclude are added to the built-in list', () => {
       const blocks = proseBlocks(readme()).filter(
-        (block) => block.includes('`historyKeeper.exclude`') && /\b(your own|you set|set your)\b/i.test(block) && /\bdefaults?\b/i.test(block),
+        (block) => block.includes('`historyKeeper.exclude`') && /\bbuilt-in\b/i.test(block) && /\b(added|on top|as well)\b/i.test(block),
       );
-      assert.ok(blocks.length > 0, 'no paragraph says a user-set historyKeeper.exclude keeps its value and misses the new defaults');
+      assert.ok(blocks.length > 0, 'no paragraph says the patterns in historyKeeper.exclude are added to the built-in list');
     });
 
     it('names excludeDotFiles in the Settings row of historyKeeper.watchOutsideFiles, next to exclude', () => {
       const cell = settingRow('historyKeeper.watchOutsideFiles')[3] ?? '';
       assert.ok(cell.includes('`exclude`'), cell);
       assert.ok(cell.includes('`excludeDotFiles`'), cell);
+    });
+  });
+});
+
+// Storage limits and built-in excludes (user's request, 2026-12-17): the rows of the changed and new settings, a part
+// that lists the built-in patterns and the `!` rule, a part on the storage limit, and the upgrade note. The tests pin
+// what must be said, not the sentences.
+describe('README: storage limits and built-in excludes', () => {
+  const COLUMNS = ['Setting', 'Values', 'Default', 'What it does'];
+
+  /** The Settings table row of `id`. Fails the test when there is none. */
+  function settingRow(id: string): string[] {
+    const row = requireTable(sectionText(readme(), 'Settings'), COLUMNS, '## Settings').rows.find((cells) => idOf(cells[0]) === id);
+    assert.ok(row, `the Settings table has no row for ${id}`);
+    return row;
+  }
+
+  /** The text of the H3 headed `name`. Fails the test when there is no such heading, or it is not an H3. */
+  function part(name: string): string {
+    const heading = docHeadings(readme()).find((h) => h.text === name);
+    assert.ok(heading, `no heading ${name}`);
+    assert.equal(heading.level, 3, `the ${name} heading is level ${heading.level}`);
+    return sectionText(readme(), name);
+  }
+
+  describe('Settings rows', () => {
+    it('has a row for historyKeeper.storage.maxSizeMB with the default 100', () => {
+      assert.equal(unquoteCell(settingRow('historyKeeper.storage.maxSizeMB')[2] ?? ''), '100');
+    });
+
+    it('says in the row of historyKeeper.storage.maxSizeMB that 0 means no limit', () => {
+      const cell = settingRow('historyKeeper.storage.maxSizeMB')[3] ?? '';
+      assert.ok(codeSpans(cell).includes('0'), cell);
+      assert.match(cell, /\bno limit\b/i);
+    });
+
+    it('has a row for historyKeeper.storage.trimOrder that names oldestVersions, newestVersions and oldestFiles', () => {
+      assert.deepEqual(codeSpans(settingRow('historyKeeper.storage.trimOrder')[1] ?? '').sort(), ['newestVersions', 'oldestFiles', 'oldestVersions']);
+    });
+
+    it('gives historyKeeper.storage.trimOrder the default oldestVersions', () => {
+      assert.equal(unquoteCell(settingRow('historyKeeper.storage.trimOrder')[2] ?? ''), 'oldestVersions');
+    });
+
+    it('gives historyKeeper.exclude the default []', () => {
+      assert.equal(unquoteCell(settingRow('historyKeeper.exclude')[2] ?? ''), '[]');
+    });
+
+    it('names the built-in list in the row of historyKeeper.exclude', () => {
+      assert.match(settingRow('historyKeeper.exclude')[3] ?? '', /\bbuilt-in\b/i);
+    });
+
+    it('gives historyKeeper.maxVersionsPerFile the default 100', () => {
+      assert.equal(unquoteCell(settingRow('historyKeeper.maxVersionsPerFile')[2] ?? ''), '100');
+    });
+  });
+
+  // The parseable shape of the list: under `### Built-in excludes`, a table whose header is `Group | Patterns`, one row
+  // per group in the code's order, the group name as written in the code (`TS/JS`, `C/C++`), and every pattern of the
+  // group in its own code span, in order: | TS/JS | `**/node_modules/**`, `**/out/**`, ... |
+  describe('Built-in excludes', () => {
+    it('has an H3 part headed Built-in excludes', () => {
+      part('Built-in excludes');
+    });
+
+    it('lists the patterns in a table with the columns Group and Patterns', () => {
+      requireTable(part('Built-in excludes'), ['Group', 'Patterns'], '### Built-in excludes');
+    });
+
+    it('lists the groups of BUILT_IN_EXCLUDE_GROUPS, in order, one row each', () => {
+      const rows = requireTable(part('Built-in excludes'), ['Group', 'Patterns'], '### Built-in excludes').rows;
+      assert.deepEqual(
+        rows.map((row) => unquoteCell(row[0] ?? '')),
+        BUILT_IN_EXCLUDE_GROUPS.map((group) => group.name),
+      );
+    });
+
+    for (const group of BUILT_IN_EXCLUDE_GROUPS) {
+      it(`lists every pattern of the ${group.name} group in its row, in code spans, in the code's order`, () => {
+        const rows = requireTable(part('Built-in excludes'), ['Group', 'Patterns'], '### Built-in excludes').rows;
+        const row = rows.find((cells) => unquoteCell(cells[0] ?? '') === group.name);
+        assert.ok(row, `no row for ${group.name}`);
+        assert.deepEqual(codeSpans(row[1] ?? ''), [...group.patterns]);
+      });
+    }
+
+    it('gives an example of an entry that starts with ! and says it takes files back', () => {
+      const text = withoutCodeBlocks(part('Built-in excludes'));
+      assert.ok(
+        codeSpans(text).some((span) => /^!\S/.test(span)),
+        'no `!pattern` example in the Built-in excludes part',
+      );
+      assert.match(text, /\bback\b/i, 'the Built-in excludes part does not say that ! takes files back');
+    });
+
+    it('says that a ! entry does not lift the dot rule, naming includeDotFiles', () => {
+      const blocks = proseBlocks(part('Built-in excludes')).filter((block) => /`!/.test(block) && block.includes('includeDotFiles'));
+      assert.ok(blocks.length > 0, 'no paragraph of the Built-in excludes part names a ! entry and includeDotFiles together');
+    });
+  });
+
+  describe('Storage limit', () => {
+    it('has an H3 part headed Storage limit', () => {
+      part('Storage limit');
+    });
+
+    it('names historyKeeper.storage.maxSizeMB and historyKeeper.storage.trimOrder', () => {
+      const spans = codeSpans(part('Storage limit'));
+      for (const wanted of ['historyKeeper.storage.maxSizeMB', 'historyKeeper.storage.trimOrder']) {
+        assert.ok(spans.includes(wanted), `the Storage limit part has no \`${wanted}\``);
+      }
+    });
+
+    it('names the three orders, oldestVersions, newestVersions and oldestFiles', () => {
+      const spans = codeSpans(part('Storage limit'));
+      for (const wanted of ['oldestVersions', 'newestVersions', 'oldestFiles']) {
+        assert.ok(spans.includes(wanted), `the Storage limit part has no \`${wanted}\``);
+      }
+    });
+
+    it("says the limit covers a project's zips and plain versions together, and that _external counts as its own project", () => {
+      const text = withoutCodeBlocks(part('Storage limit'));
+      assert.match(text, /\b(zips?|archives?)\b/i);
+      assert.match(text, /\bplain\b/i);
+      assert.ok(codeSpans(text).includes('_external'), 'the Storage limit part has no `_external`');
+    });
+
+    it('says the version just written is never removed', () => {
+      assert.match(withoutCodeBlocks(part('Storage limit')), /\bjust (written|saved)\b/i);
+    });
+
+    it('says newestVersions keeps the newest version of each file', () => {
+      const blocks = proseBlocks(part('Storage limit')).filter((block) => block.includes('`newestVersions`') && /\bnewest version\b/i.test(block) && /\beach file\b/i.test(block));
+      assert.ok(blocks.length > 0, 'no paragraph says newestVersions keeps the newest version of each file');
+    });
+
+    it('says a trim goes a little under the limit', () => {
+      assert.match(withoutCodeBlocks(part('Storage limit')), /\ba little under the limit\b/i);
+    });
+
+    it('gives an example in a code block that sets historyKeeper.storage.maxSizeMB', () => {
+      const blocks = docCodeBlocks(part('Storage limit')).filter((block) => block.body.includes('"historyKeeper.storage.maxSizeMB"'));
+      assert.ok(blocks.length > 0, 'no code block in the Storage limit part sets "historyKeeper.storage.maxSizeMB"');
+    });
+
+    it('says existing history over the limit is trimmed at the next save in that project', () => {
+      const blocks = proseBlocks(readme()).filter((block) => /\bover the limit\b/i.test(block) && /\bnext save\b/i.test(block));
+      assert.ok(blocks.length > 0, 'no paragraph says history over the limit is trimmed at the next save');
     });
   });
 });

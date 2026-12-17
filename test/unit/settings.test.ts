@@ -182,6 +182,116 @@ describe('parseSettings: mergeWindow', () => {
   });
 });
 
+describe('parseSettings: exclude and maxVersionsPerFile defaults', () => {
+  it('reads exclude as [] when it is not set, since the built-in list applies on its own', () => {
+    assert.deepEqual(parse({}).exclude, []);
+  });
+
+  it('keeps a list of ! entries as written, in order', () => {
+    assert.deepEqual(parse({ exclude: ['!**/build/**', '**/*.tmp', '!'] }).exclude, ['!**/build/**', '**/*.tmp', '!']);
+  });
+
+  it('reads maxVersionsPerFile as 100 when it is not set', () => {
+    assert.equal(parse({}).maxVersionsPerFile, 100);
+  });
+
+  it('keeps maxVersionsPerFile 0, which means no limit', () => {
+    assert.equal(parse({ maxVersionsPerFile: 0 }).maxVersionsPerFile, 0);
+  });
+
+  it('falls back to 100 for a negative, fractional or non-numeric maxVersionsPerFile', () => {
+    for (const value of [-1, 2.5, Number.NaN, '50', null]) {
+      assert.equal(parse({ maxVersionsPerFile: value }).maxVersionsPerFile, 100, String(value));
+    }
+  });
+});
+
+describe('parseSettings: storage.maxSizeMB', () => {
+  it('reads the field storageMaxSizeMB from the key storage.maxSizeMB', () => {
+    assert.equal(SETTING_KEYS.storageMaxSizeMB, 'storage.maxSizeMB');
+    assert.equal(settingKey('storageMaxSizeMB'), 'historyKeeper.storage.maxSizeMB');
+  });
+
+  it('defaults to 100', () => {
+    assert.equal(DEFAULT_SETTINGS.storageMaxSizeMB, 100);
+  });
+
+  it('reads 100 when storage.maxSizeMB is not set', () => {
+    assert.equal(parse({}).storageMaxSizeMB, 100);
+  });
+
+  it('keeps 0, which means no limit', () => {
+    assert.equal(parse({ 'storage.maxSizeMB': 0 }).storageMaxSizeMB, 0);
+  });
+
+  it('keeps a fraction of a megabyte, 0.05', () => {
+    assert.equal(parse({ 'storage.maxSizeMB': 0.05 }).storageMaxSizeMB, 0.05);
+  });
+
+  it("keeps a user's own number of megabytes, whole or not", () => {
+    for (const value of [1, 1.5, 250, 10_000]) {
+      assert.equal(parse({ 'storage.maxSizeMB': value }).storageMaxSizeMB, value);
+    }
+  });
+
+  it('falls back to 100 for a negative number', () => {
+    for (const value of [-1, -0.05]) {
+      assert.equal(parse({ 'storage.maxSizeMB': value }).storageMaxSizeMB, 100, String(value));
+    }
+  });
+
+  it('falls back to 100 for NaN and for an infinite number', () => {
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(parse({ 'storage.maxSizeMB': value }).storageMaxSizeMB, 100, String(value));
+    }
+  });
+
+  it('falls back to 100 for a value that is not a number', () => {
+    for (const value of ['100', '0', true, null, [100], { mb: 100 }]) {
+      assert.equal(parse({ 'storage.maxSizeMB': value }).storageMaxSizeMB, 100, JSON.stringify(value));
+    }
+  });
+
+  it('reads storage.maxSizeMB apart from maxFileSizeMB', () => {
+    const settings = parse({ 'storage.maxSizeMB': 7, maxFileSizeMB: 3 });
+    assert.equal(settings.storageMaxSizeMB, 7);
+    assert.equal(settings.maxFileSizeMB, 3);
+  });
+});
+
+describe('parseSettings: storage.trimOrder', () => {
+  it('reads the field storageTrimOrder from the key storage.trimOrder', () => {
+    assert.equal(SETTING_KEYS.storageTrimOrder, 'storage.trimOrder');
+    assert.equal(settingKey('storageTrimOrder'), 'historyKeeper.storage.trimOrder');
+  });
+
+  it('defaults to oldestVersions', () => {
+    assert.equal(DEFAULT_SETTINGS.storageTrimOrder, 'oldestVersions');
+  });
+
+  it('reads oldestVersions when storage.trimOrder is not set', () => {
+    assert.equal(parse({}).storageTrimOrder, 'oldestVersions');
+  });
+
+  for (const order of ['oldestVersions', 'newestVersions', 'oldestFiles'] as const) {
+    it(`keeps ${order}`, () => {
+      assert.equal(parse({ 'storage.trimOrder': order }).storageTrimOrder, order);
+    });
+  }
+
+  it('falls back to oldestVersions for an unknown value', () => {
+    for (const value of ['OldestFiles', 'newest', ' oldestFiles', 'oldestFiles ', 'largestFiles', '']) {
+      assert.equal(parse({ 'storage.trimOrder': value }).storageTrimOrder, 'oldestVersions', JSON.stringify(value));
+    }
+  });
+
+  it('falls back to oldestVersions for a value that is not a string', () => {
+    for (const value of [0, 1, true, null, ['oldestFiles'], { order: 'oldestFiles' }]) {
+      assert.equal(parse({ 'storage.trimOrder': value }).storageTrimOrder, 'oldestVersions', JSON.stringify(value));
+    }
+  });
+});
+
 describe('parseSettings: metrics.enabled', () => {
   it('reads the field metricsEnabled from the key metrics.enabled', () => {
     assert.equal(SETTING_KEYS.metricsEnabled, 'metrics.enabled');
