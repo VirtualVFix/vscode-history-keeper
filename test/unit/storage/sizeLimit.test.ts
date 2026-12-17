@@ -1482,6 +1482,100 @@ describe('HistoryCore: a size trim and a full archive', () => {
     await h.core.whenIdle();
     assert.equal(libListings(h), 0, 'the save within SIZE_REFRESH_MS set off another pass');
   });
+
+  /**
+   * The full-only case: October's full zip holds every version of main.ts, util.ts at U1 is the only version of its file
+   * (kept under newestVersions), and a save at NOW takes the project over a limit of what it weighed. The first pass ends
+   * stuck.
+   */
+  async function fullOnly(): Promise<ArchiveHarness> {
+    const h = smallArchives('newestVersions');
+    plantFullOctober(h);
+    seed(h, utilAt(U1));
+    const limit = (await h.core.measureProject(ALPHA)).liveBytes;
+    h.settings = { ...h.settings, ...limited(limit, 'newestVersions') };
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(94, 1000) }));
+    await h.core.whenIdle();
+    return h;
+  }
+
+  /** A save of main.ts just after SIZE_REFRESH_MS, when the stuck project is looked at again: a second pass. */
+  async function saveAfterRefresh(h: ArchiveHarness): Promise<void> {
+    h.now = NOW + SIZE_REFRESH_MS + SECOND;
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(96, 1000) }));
+    await h.core.whenIdle();
+  }
+
+  /** The lock and write calls of the archive port on `archivePath` or a file named after it (its lock among them). */
+  function lockOrWriteCallsOn(h: ArchiveHarness, archivePath: string): ArchiveCall[] {
+    return h.archive.files
+      .callsOf(...LOCK_OR_WRITE_OPS)
+      .filter((call) => call.path.startsWith(archivePath) || (call.to?.startsWith(archivePath) ?? false));
+  }
+
+  /** The info lines that say a size trim left the full zip alone, in either wording. */
+  function fullLines(h: Harness): string[] {
+    return h.log.infos.filter((line) => line.includes(`left the full archive ${OCTOBER} alone`));
+  }
+
+  it('makes no lock or write call on a full zip it already knows in a second pass 5 minutes later', async () => {
+    const h = await fullOnly();
+    assert.ok(lockOrWriteCallsOn(h, OCTOBER).length > 0, 'setup: the first pass did not try the full zip');
+    h.archive.files.clearCalls();
+    h.fs.clearCalls();
+    await saveAfterRefresh(h);
+    assert.ok(libListings(h) >= 1, 'setup: the save after SIZE_REFRESH_MS set off no second pass');
+    assert.deepEqual(lockOrWriteCallsOn(h, OCTOBER), []);
+  });
+
+  it('logs one line about the full zip over two passes 5 minutes apart', async () => {
+    const h = await fullOnly();
+    await saveAfterRefresh(h);
+    assert.equal(fullLines(h).length, 1, JSON.stringify(h.log.infos));
+  });
+
+  it('takes from the zip again once it changed: replaced by a smaller one that can be changed in place', async () => {
+    const h = await fullOnly();
+    assert.equal((await h.archive.names(OCTOBER))?.length, 6, 'setup: the full zip lost versions');
+    // The same six versions without the end comment: another size, another mtime, and a layout a drop changes in place.
+    const items = [1, 2, 3, 4, 5, 6].map((day) => ({ name: `src/main_2026100${day}100000.ts`, data: noise(80 + day, 1000) }));
+    h.fs.writeOutside(OCTOBER, zipBytes(items), NOW + SIZE_REFRESH_MS);
+    await saveAfterRefresh(h);
+    const left = (await h.archive.names(OCTOBER))?.length ?? 0;
+    assert.ok(left < 6, `the trim took nothing from the changed zip; log: ${JSON.stringify(h.log.infos)}`);
+  });
+
+  it('says that nothing else could be taken when only the full zip held versions the trim may take', async () => {
+    const h = await fullOnly();
+    assert.deepEqual(fullLines(h), [`The size trim of the history of alpha left the full archive ${OCTOBER} alone, and nothing else could be taken.`]);
+  });
+
+  /**
+   * November's zip with main.ts at Nov 10, 11 and 12, locked by another window, plain util.ts at U1 and U2, and, with
+   * `withFull`, the full October zip with the older versions. A save at NOW takes the project over a 4000-byte limit, so
+   * the first pick reaches into November's zip (after October's, when it is there). The createExclusive calls on
+   * November's lock over that pass.
+   */
+  async function novemberLockTries(withFull: boolean): Promise<number> {
+    const h = smallArchives('oldestVersions');
+    if (withFull) {
+      plantFullOctober(h);
+    }
+    h.archive.plant(NOVEMBER, [10, 11, 12].map((day, index) => ({ name: `src/main_202611${day}100000.ts`, data: noise(101 + index, 1000) })));
+    seed(h, utilAt(U1));
+    seed(h, utilAt(U2));
+    h.settings = { ...h.settings, ...limited(4000, 'oldestVersions') };
+    h.archive.plantLock(NOVEMBER);
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(104, 1000) }));
+    await h.core.whenIdle();
+    return h.archive.files.callsOf('createExclusive').filter((call) => call.path === lockPathOf(NOVEMBER)).length;
+  }
+
+  it('tries a locked zip once in a pass that also met a full zip', async () => {
+    const once = await novemberLockTries(false);
+    assert.ok(once > 0, 'setup: a pass without the full zip did not try the locked one');
+    assert.equal(await novemberLockTries(true), once, `one try of the lock makes ${once} createExclusive call(s)`);
+  });
 });
 
 describe('HistoryCore: no size-check line per save', () => {
