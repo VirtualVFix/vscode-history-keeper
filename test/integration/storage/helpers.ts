@@ -358,6 +358,18 @@ function mirrorTree(source: string, target: string): void {
 }
 
 /**
+ * Waits until section B's work is done, its timers that are still counting down included (the storage switch's and the
+ * archive-off check's quiet times). Does nothing where the api gives the tests no hooks.
+ */
+async function hooksIdle(api: HistoryKeeperApi): Promise<void> {
+  const hooks = api.test?.hooks as { readonly idle?: unknown } | undefined;
+  const idle = hooks?.idle;
+  if (typeof idle === 'function') {
+    await (idle as () => Promise<unknown>).call(hooks);
+  }
+}
+
+/**
  * Undoes everything the test did: stops recording changes, deletes the versions it saved, restores the settings
  * newest first and puts the store back on them, removes the files and folders it made and beta's `.history`, and
  * restores alpha's `.history` from the tracked fixture.
@@ -383,6 +395,10 @@ export async function cleanupStorage(): Promise<void> {
       await restore();
     }
     await env.store.applyStorageSettings(false);
+    // A `storage.mode` or `storage.folder` put back above starts the storage switch's quiet time, and `storage.archive`
+    // put back starts the archive-off check's: either would fire in the next test file. The store already writes where
+    // the settings say, so the switch finds nothing to ask when it runs.
+    await hooksIdle(env.api);
     // `storage.archive` back to `monthly` starts a migration, and a plain agent checkpoint has a sweep timed: both end
     // before alpha's `.history` is put back below.
     await untilStoreIdle(env.api);
