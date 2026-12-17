@@ -1432,7 +1432,7 @@ describe('HistoryCore: a size trim and a full archive', () => {
    * U2, under a limit of what they weigh: a save of 1000 bytes takes the project over, and the oldest versions, the first
    * the trim picks, are in the full zip.
    */
-  async function fullAndOthers(): Promise<{ readonly h: ArchiveHarness; readonly limit: number }> {
+  async function fullAndOthers(beforeSave?: (h: ArchiveHarness) => void): Promise<{ readonly h: ArchiveHarness; readonly limit: number }> {
     const h = smallArchives('oldestVersions');
     plantFullOctober(h);
     h.archive.plant(NOVEMBER, [
@@ -1443,6 +1443,7 @@ describe('HistoryCore: a size trim and a full archive', () => {
     seed(h, utilAt(U2));
     const limit = (await h.core.measureProject(ALPHA)).liveBytes;
     h.settings = { ...h.settings, ...limited(limit, 'oldestVersions') };
+    beforeSave?.(h);
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(93, 1000) }));
     await h.core.whenIdle();
     return { h, limit };
@@ -1591,6 +1592,53 @@ describe('HistoryCore: a size trim and a full archive', () => {
   it('tries a locked zip once in a pass that also met a full zip', async () => {
     assert.equal(await novemberLockTries(false), 1, 'setup: a pass without the full zip did not try the locked zip exactly once');
     assert.equal(await novemberLockTries(true), 1);
+  });
+
+  /**
+   * Makes the core's `stat` of exactly October's zip reject with EACCES while `armed()` says so, as a zip whose
+   * permissions changed would. Says how many stats it refused. Other paths, and the archive port, are left alone.
+   */
+  function refuseOctoberStat(h: ArchiveHarness, armed: () => boolean): { readonly refused: () => number } {
+    const stat = h.fs.stat.bind(h.fs);
+    let refused = 0;
+    h.fs.stat = async (filePath) => {
+      if (filePath === OCTOBER && armed()) {
+        refused++;
+        throw Object.assign(new Error(`EACCES: permission denied: ${filePath}`), { code: 'EACCES' });
+      }
+      return stat(filePath);
+    };
+    return { refused: () => refused };
+  }
+
+  /** The warnings that say a size trim failed. */
+  function trimFailures(h: Harness): string[] {
+    return h.log.warnings.filter((line) => line.startsWith("Couldn't trim"));
+  }
+
+  it("still takes from the rest, reports the trim and doesn't warn when the stat of a zip just found full is refused", async () => {
+    let probe: { readonly refused: () => number } | undefined;
+    // Armed by the trim's lock try on October's zip: the full answer comes under that lock, so every stat after it is one
+    // the trim makes once it knows the zip is full.
+    const { h } = await fullAndOthers((planted) => {
+      probe = refuseOctoberStat(planted, () => planted.archive.files.callsOf('createExclusive').some((call) => call.path === lockPathOf(OCTOBER)));
+    });
+    assert.ok((probe?.refused() ?? 0) > 0, 'setup: the trim made no stat of the full zip after its full answer');
+    assert.deepEqual(trimFailures(h), []);
+    assert.ok(h.trims.some((trim) => trim.removed > 0), `no trim with removals was reported: ${JSON.stringify(h.trims)}`);
+  });
+
+  it("tries a remembered full zip again and doesn't warn when its stat is refused at the next pass", async () => {
+    const h = await fullOnly();
+    const probe = refuseOctoberStat(h, () => true);
+    h.archive.files.clearCalls();
+    await saveAfterRefresh(h);
+    assert.ok(probe.refused() > 0, 'setup: the second pass made no stat of the remembered zip');
+    assert.deepEqual(trimFailures(h), []);
+    assert.ok(
+      lockOrWriteCallsOn(h, OCTOBER).some((call) => call.op === 'createExclusive' && call.path === lockPathOf(OCTOBER)),
+      'the second pass did not try to lock the zip whose stat was refused',
+    );
   });
 });
 
