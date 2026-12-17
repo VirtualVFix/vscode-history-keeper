@@ -12,6 +12,9 @@ export type CaptureMode = 'off' | 'tracked' | 'all';
 /** Where new versions are written: into one zip per storage root and month, or as plain files. Both are always read. */
 export type ArchiveMode = 'monthly' | 'off';
 
+/** Which versions a size trim removes first. */
+export type TrimOrder = 'oldestVersions' | 'newestVersions' | 'oldestFiles';
+
 /** Where the History view shows. */
 export type TreeLocation = 'explorer' | 'historyKeeper';
 
@@ -108,6 +111,7 @@ export interface Settings {
   /** As the user wrote it, `~` not expanded yet. Empty means the extension's own storage. */
   readonly storageFolder: string;
   readonly storageArchive: ArchiveMode;
+  /** Patterns added to the built-in exclude list, and `!` entries that take files back from it. */
   readonly exclude: readonly string[];
   /** Keep files out of the history when a folder or file name in their path starts with a dot. */
   readonly excludeDotFiles: boolean;
@@ -119,6 +123,10 @@ export interface Settings {
   readonly maxVersionsPerFile: number;
   /** 0 means no limit. */
   readonly maxFileSizeMB: number;
+  /** The most a project's history may hold, in MB. 0 means no limit. */
+  readonly storageMaxSizeMB: number;
+  /** Which versions a size trim removes first. */
+  readonly storageTrimOrder: TrimOrder;
   /** Seconds of the version window: a file keeps its first version and the state at the end of each window. 0 keeps every change. */
   readonly mergeWindow: number;
   readonly skipUnchanged: boolean;
@@ -142,41 +150,14 @@ export const DEFAULT_SETTINGS: Settings = {
   storageMode: 'project',
   storageFolder: '',
   storageArchive: 'monthly',
-  exclude: [
-    '**/.history/**',
-    '**/.vscode/**',
-    '**/node_modules/**',
-    '**/typings/**',
-    '**/out/**',
-    '**/Code/User/**',
-    '**/.git/**',
-    '**/.playwright-mcp/**',
-    '**/__pycache__/**',
-    '**/*.pyc',
-    '**/*.pyo',
-    '**/.venv/**',
-    '**/venv/**',
-    '**/.pytest_cache/**',
-    '**/.mypy_cache/**',
-    '**/.ruff_cache/**',
-    '**/dist/**',
-    '**/target/**',
-    '**/coverage/**',
-    '**/.next/**',
-    '**/.cache/**',
-    '**/.gradle/**',
-    '**/.idea/**',
-    '**/.vscode-test/**',
-    '**/*.log',
-    '**/*.class',
-    '**/*.o',
-    '**/.DS_Store',
-  ],
+  exclude: [],
   excludeDotFiles: true,
   includeDotFiles: ['**/.github/**', '**/.gitignore', '**/.gitattributes', '**/.editorconfig', '**/.env.example', '**/.prettierrc*', '**/.eslintrc*'],
   daysLimit: 30,
-  maxVersionsPerFile: 0,
+  maxVersionsPerFile: 100,
   maxFileSizeMB: 5,
+  storageMaxSizeMB: 100,
+  storageTrimOrder: 'oldestVersions',
   mergeWindow: 5,
   skipUnchanged: true,
   saveOriginal: true,

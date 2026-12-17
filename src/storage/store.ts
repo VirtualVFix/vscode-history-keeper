@@ -15,6 +15,7 @@ import type {
   SaveOutcome,
   SaveRequest,
   StorageTarget,
+  StorageTrim,
   UnpackReport,
 } from '../contracts';
 import { countEligibilityChange } from '../core/metrics/eligibilityCount';
@@ -50,6 +51,7 @@ function currentProjects(): ProjectInfo[] {
  */
 export class VscodeHistoryStore implements HistoryStore {
   private readonly emitter = new EventEmitter<HistoryChange>();
+  private readonly trimEmitter = new EventEmitter<StorageTrim>();
   private readonly batcher = new ChangeBatcher(WATCH_DEBOUNCE_MS, (change) => this.emitter.fire(change));
   private readonly fs = createVscodeFileSystem();
   private readonly core: HistoryCore;
@@ -62,6 +64,7 @@ export class VscodeHistoryStore implements HistoryStore {
   private disposed = false;
 
   readonly onDidChange: Event<HistoryChange> = this.emitter.event;
+  readonly onDidTrim: Event<StorageTrim> = this.trimEmitter.event;
 
   /**
    * `onLockBusy`, given only in test mode, hears each wait on an archive lock another live process holds. `metrics` gives
@@ -91,6 +94,7 @@ export class VscodeHistoryStore implements HistoryStore {
       },
       metrics,
       notify: (change) => this.emitter.fire(change),
+      trimmed: (trim) => this.trimEmitter.fire(trim),
       // A storage move that stops part way survives a reload in the workspace state.
       moveJournal: {
         read: () => context.workspaceState.get<unknown>(STATE_KEYS.pendingStorageMove),
@@ -302,6 +306,7 @@ export class VscodeHistoryStore implements HistoryStore {
     this.disposeWatchers();
     this.batcher.dispose();
     this.emitter.dispose();
+    this.trimEmitter.dispose();
   }
 
   private disposeWatchers(): void {

@@ -526,37 +526,8 @@
           "items": {
             "type": "string"
           },
-          "default": [
-            "**/.history/**",
-            "**/.vscode/**",
-            "**/node_modules/**",
-            "**/typings/**",
-            "**/out/**",
-            "**/Code/User/**",
-            "**/.git/**",
-            "**/.playwright-mcp/**",
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/*.pyo",
-            "**/.venv/**",
-            "**/venv/**",
-            "**/.pytest_cache/**",
-            "**/.mypy_cache/**",
-            "**/.ruff_cache/**",
-            "**/dist/**",
-            "**/target/**",
-            "**/coverage/**",
-            "**/.next/**",
-            "**/.cache/**",
-            "**/.gradle/**",
-            "**/.idea/**",
-            "**/.vscode-test/**",
-            "**/*.log",
-            "**/*.class",
-            "**/*.o",
-            "**/.DS_Store"
-          ],
-          "markdownDescription": "Glob patterns for files to keep out of the history. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `excludeDotFiles`."
+          "default": [],
+          "markdownDescription": "Glob patterns to keep out of the history, added to a built-in list that is always applied (build output, caches, dependencies and tool folders, listed in the README). Start an entry with `!` to take files back from the built-in list or from your own patterns, like `!**/build/**`. A file in a workspace folder is matched by its path inside that folder, a file outside the workspace by its full path, and a pattern that starts with `/`, `~` or a drive letter always by the full path. Start a pattern with `**/` to match in any folder. Excluded files get no history from saves or changes on disk. Save Checkpoint still keeps a version on purpose, and Restore asks whether to keep a copy. Dot files and dot folders have their own rule, `excludeDotFiles`."
         },
         "historyKeeper.excludeDotFiles": {
           "type": "boolean",
@@ -588,7 +559,7 @@
         "historyKeeper.maxVersionsPerFile": {
           "type": "integer",
           "minimum": 0,
-          "default": 0,
+          "default": 100,
           "markdownDescription": "Most versions kept for one file, oldest deleted first. `0` means no limit."
         },
         "historyKeeper.maxFileSizeMB": {
@@ -596,6 +567,27 @@
           "minimum": 0,
           "default": 5,
           "markdownDescription": "Files bigger than this many megabytes get no history. `0` means no limit."
+        },
+        "historyKeeper.storage.maxSizeMB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 100,
+          "markdownDescription": "Most megabytes of history kept for one project. Over it, the next save or Purge Old Versions removes versions, in the order of `storage.trimOrder`, down to a little under the limit. The version just saved stays. `0` means no limit."
+        },
+        "historyKeeper.storage.trimOrder": {
+          "type": "string",
+          "enum": [
+            "oldestVersions",
+            "newestVersions",
+            "oldestFiles"
+          ],
+          "enumDescriptions": [
+            "Remove the oldest versions first, whichever file they belong to.",
+            "Remove the newest versions first, but keep the newest version of each file.",
+            "Remove the files with the oldest history first, all their versions at once."
+          ],
+          "default": "oldestVersions",
+          "markdownDescription": "Which versions to remove first when a project's history is over `storage.maxSizeMB`."
         },
         "historyKeeper.mergeWindow": {
           "type": "integer",

@@ -15,6 +15,7 @@ import { InFlight } from './inflight';
 import { Renames } from './renames';
 import { SaveHooks } from './saveHooks';
 import { StorageSwitch } from './storageSwitch';
+import { TrimNotice } from './trimNotice';
 import { createDefaultUi, type HooksUi } from './ui';
 
 /** What integration tests get as `api.test.hooks`. */
@@ -47,6 +48,8 @@ export interface HooksTestHooks {
   watchedOutsideFiles(): readonly string[];
   /** The recent list of outside files exactly as `workspaceState` holds it, or undefined when it holds none. */
   storedOutsideFiles(): unknown;
+  /** Forgets which projects the size trim notice told, so the next trim of each shows it again. */
+  resetTrimNotices(): void;
 }
 
 /** What `activateHooks` returns: the shared activation, plus a way to wait for history that is being written. */
@@ -119,6 +122,7 @@ export const activateHooks = ((context, store, selection, log, served, metrics):
     track,
   });
   const archiveOff = new ArchiveOffQuestion({ store, ui, log: recordingLog, track, persist: trackPersistence });
+  const trimNotice = new TrimNotice({ store, ui, log: recordingLog });
   inflight.addBusyCheck(() => diskCapture.isPending());
   inflight.addBusyCheck(() => storageSwitch.isBusy());
   inflight.addBusyCheck(() => archiveOff.isBusy());
@@ -134,6 +138,7 @@ export const activateHooks = ((context, store, selection, log, served, metrics):
     new Renames({ store, log: recordingLog, expectedWrites, track: trackPersistence }),
     storageSwitch,
     archiveOff,
+    trimNotice,
     ...registerCommands({
       store,
       served,
@@ -176,6 +181,7 @@ export const activateHooks = ((context, store, selection, log, served, metrics):
     },
     watchedOutsideFiles: () => diskCapture.watchedOutsideFiles(),
     storedOutsideFiles: () => diskCapture.storedOutsideFiles(),
+    resetTrimNotices: () => trimNotice.reset(),
   };
   return { testHooks, whenPersisted };
 }) satisfies ActivateHooks;

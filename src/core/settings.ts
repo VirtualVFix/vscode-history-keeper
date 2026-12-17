@@ -14,6 +14,8 @@ export const SETTING_KEYS: Readonly<Record<keyof Settings, string>> = {
   daysLimit: 'daysLimit',
   maxVersionsPerFile: 'maxVersionsPerFile',
   maxFileSizeMB: 'maxFileSizeMB',
+  storageMaxSizeMB: 'storage.maxSizeMB',
+  storageTrimOrder: 'storage.trimOrder',
   mergeWindow: 'mergeWindow',
   skipUnchanged: 'skipUnchanged',
   saveOriginal: 'saveOriginal',
@@ -32,6 +34,7 @@ const ENUMS: Partial<Record<keyof Settings, readonly string[]>> = {
   enabled: ['never', 'always', 'workspace'],
   storageMode: ['project', 'folder'],
   storageArchive: ['monthly', 'off'],
+  storageTrimOrder: ['oldestVersions', 'newestVersions', 'oldestFiles'],
   captureExternalChanges: ['off', 'tracked', 'all'],
   treeLocation: ['historyKeeper', 'explorer'],
 };

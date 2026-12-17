@@ -4,12 +4,14 @@ import type { PlatformPath } from 'node:path';
 import picomatch from 'picomatch';
 import type { EnabledMode } from '../../model';
 import { isInside } from '../storage/layout';
+import { BUILT_IN_EXCLUDES } from './builtInExcludes';
 
 /** What the rules need to know about one file. */
 export interface HistoryRuleInput {
   /** Absolute path, as `Uri.fsPath` gives it. Backslashes are fine. */
   readonly path: string;
   readonly enabled: EnabledMode;
+  /** The user's `historyKeeper.exclude`: patterns added to the built-in list, and `!` entries that take files back. */
   readonly exclude: readonly string[];
   /** Whether a dot in a folder or file name of the path keeps the file out (`historyKeeper.excludeDotFiles`). */
   readonly excludeDotFiles: boolean;
@@ -47,7 +49,7 @@ export function historyVerdict(input: HistoryRuleInput): HistoryVerdict {
     return 'keep';
   }
   // An exception only lifts the dot rule, so it is looked at after `exclude` has had its say.
-  return matchesGlobs('includeDotFiles', input.path, input.includeDotFiles, input.projectRoot, input.pathApi) ? 'keep' : 'dotFile';
+  return matchesGlobs(includeDotFilesMatchers(input.includeDotFiles, input.pathApi), input.path, input.projectRoot, input.pathApi) ? 'keep' : 'dotFile';
 }
 
 /** The matchers of one glob list, split by what each pattern is matched against. */
@@ -58,35 +60,62 @@ interface Matchers {
   readonly relative: (path: string) => boolean;
 }
 
-/** The glob lists the rules read, one cached entry each. */
-type ListRole = 'exclude' | 'includeDotFiles';
+/** The user's `exclude` list compiled: the patterns it adds to the built-in list, and its `!` take-backs. */
+interface ExcludeMatchers {
+  readonly added: Matchers;
+  readonly takeBacks: Matchers;
+}
 
 const NEVER = (): boolean => false;
 
 /** A pattern that names a full path rather than a path inside the project. */
 const ABSOLUTE_PATTERN = /^(?:\/|~|[A-Za-z]:)/;
 
-/** Compiled matchers of the last list seen for each role, with the list they were built from. */
-const cached: Partial<Record<ListRole, { readonly key: string; readonly matchers: Matchers }>> = {};
-
-/**
- * The matchers for the list of `role` on the platform of `pathApi`. Saves are frequent and the lists rarely change, so
- * the last one of each role is kept.
- */
-function matchersFor(role: ListRole, patterns: readonly string[], pathApi: PlatformPath): Matchers {
-  // JSON keeps a pattern that contains the separator from merging with its neighbour. The platform is in the key
-  // because a drive letter pattern is read differently on Windows.
-  const key = pathApi.sep + JSON.stringify(patterns);
-  const entry = cached[role];
-  if (entry?.key === key) {
-    return entry.matchers;
-  }
+/** The matchers of `patterns` on the platform of `pathApi`. */
+function buildMatchers(patterns: readonly string[], pathApi: PlatformPath): Matchers {
   // An empty pattern matches nothing, and picomatch throws on it.
   const usable = patterns.filter((pattern) => pattern !== '');
   const absolute = usable.filter((pattern) => ABSOLUTE_PATTERN.test(pattern)).map((pattern) => expandAbsolute(pattern, pathApi));
   const relative = usable.filter((pattern) => !ABSOLUTE_PATTERN.test(pattern));
-  const matchers = { absolute: compile(absolute, pathApi), relative: compile(relative, pathApi) };
-  cached[role] = { key, matchers };
+  return { absolute: compile(absolute, pathApi), relative: compile(relative, pathApi) };
+}
+
+/**
+ * `build` with the last list and platform it was called for kept: saves are frequent and the settings' lists rarely
+ * change.
+ */
+function lastBuilt<T>(build: (patterns: readonly string[], pathApi: PlatformPath) => T): (patterns: readonly string[], pathApi: PlatformPath) => T {
+  let last: { readonly key: string; readonly value: T } | undefined;
+  return (patterns, pathApi) => {
+    // JSON keeps a pattern that contains the separator from merging with its neighbour. The platform is in the key
+    // because a drive letter pattern is read differently on Windows.
+    const key = pathApi.sep + JSON.stringify(patterns);
+    if (last?.key !== key) {
+      last = { key, value: build(patterns, pathApi) };
+    }
+    return last.value;
+  };
+}
+
+/** The matchers of the user's `exclude` list, split once by `splitExclude`. */
+const excludeMatchers = lastBuilt((exclude, pathApi): ExcludeMatchers => {
+  const { added, takeBacks } = splitExclude(exclude);
+  return { added: buildMatchers(added, pathApi), takeBacks: buildMatchers(takeBacks, pathApi) };
+});
+
+/** The matchers of `includeDotFiles`. */
+const includeDotFilesMatchers = lastBuilt(buildMatchers);
+
+/** The matchers of the built-in list by path separator: the list never changes, so each platform builds them once. */
+const builtInMatchers = new Map<string, Matchers>();
+
+/** The built-in list's matchers on the platform of `pathApi`. */
+function builtInMatchersFor(pathApi: PlatformPath): Matchers {
+  let matchers = builtInMatchers.get(pathApi.sep);
+  if (matchers === undefined) {
+    matchers = buildMatchers(BUILT_IN_EXCLUDES, pathApi);
+    builtInMatchers.set(pathApi.sep, matchers);
+  }
   return matchers;
 }
 
@@ -156,20 +185,39 @@ function hasDotName(path: string, projectRoot: string | undefined, pathApi: Plat
 }
 
 /**
- * Whether `path` matches one of `patterns`, the list of `role` (forward slashes, `dot: true`). A file in the project at
+ * Whether `path` matches one of the patterns of `matchers` (forward slashes, `dot: true`). A file in the project at
  * `projectRoot` is matched by its path inside the project, so a project that sits under a folder named `out` still gets
  * history. An outside file is matched by its absolute path. Patterns that start with `/`, `~` or a drive letter always
  * match the absolute path. `pathApi` is the platform the path comes from, whose separators split its names.
  */
-function matchesGlobs(role: ListRole, path: string, patterns: readonly string[], projectRoot: string | undefined, pathApi: PlatformPath): boolean {
-  if (patterns.length === 0) {
-    return false;
-  }
-  const matchers = matchersFor(role, patterns, pathApi);
+function matchesGlobs(matchers: Matchers, path: string, projectRoot: string | undefined, pathApi: PlatformPath): boolean {
   return matchers.absolute(absoluteForm(path, pathApi)) || matchers.relative(checkedPath(path, projectRoot, pathApi));
 }
 
-/** Whether `path` matches one of the `exclude` globs. See `matchesGlobs` for what a pattern is matched against. */
+/**
+ * The user's `exclude` list split once: plain patterns that add to the built-in list, and the patterns after a leading
+ * `!` that take files back. A take-back that is empty or still starts with `!` matches nothing, since picomatch would
+ * read `!x` as everything but `x`.
+ */
+function splitExclude(exclude: readonly string[]): { readonly added: string[]; readonly takeBacks: string[] } {
+  const added: string[] = [];
+  const takeBacks: string[] = [];
+  for (const entry of exclude) {
+    if (!entry.startsWith('!')) {
+      added.push(entry);
+    } else if (entry.length > 1 && !entry.startsWith('!!')) {
+      takeBacks.push(entry.slice(1));
+    }
+  }
+  return { added, takeBacks };
+}
+
+/**
+ * Whether `path` is kept out by `exclude`: a built-in pattern or one of the user's plain patterns matches it, and none of
+ * the user's `!` take-backs does. See `matchesGlobs` for what a pattern is matched against.
+ */
 export function matchesExclude(path: string, exclude: readonly string[], projectRoot: string | undefined, pathApi: PlatformPath): boolean {
-  return matchesGlobs('exclude', path, exclude, projectRoot, pathApi);
+  const { added, takeBacks } = excludeMatchers(exclude, pathApi);
+  const matched = matchesGlobs(builtInMatchersFor(pathApi), path, projectRoot, pathApi) || matchesGlobs(added, path, projectRoot, pathApi);
+  return matched && !matchesGlobs(takeBacks, path, projectRoot, pathApi);
 }

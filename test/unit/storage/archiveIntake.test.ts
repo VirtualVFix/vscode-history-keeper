@@ -1107,7 +1107,9 @@ describe('HistoryCore.notePlainChange: events that need no look (M2)', function 
   });
 
   it('runs a save asked for while the checks of a burst run, without waiting behind them', async () => {
-    const h = archived();
+    // No size limit: the first save in a root measures the whole project, and that walk would list the held folder.
+    // This test is about the intake checks, not the size pass.
+    const h = archived({ settings: { storageMaxSizeMB: 0 } });
     burst(h, 1000);
     const gate = gateFolderLooks(h.fs, DIR);
     try {

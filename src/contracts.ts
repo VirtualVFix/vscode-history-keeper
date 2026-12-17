@@ -20,6 +20,20 @@ export interface HistoryChange {
   readonly sourcePaths?: readonly string[];
 }
 
+/** What one size trim of a project's history did. */
+export interface StorageTrim {
+  /** The project whose history was trimmed, or undefined for `_external`. */
+  readonly project: ProjectInfo | undefined;
+  /** How many versions the trim removed. */
+  readonly removed: number;
+  /** Live bytes the trim freed. */
+  readonly bytes: number;
+  /** `storage.maxSizeMB` in bytes when the trim ran. */
+  readonly limitBytes: number;
+  /** True when the trim stopped over the limit because only versions it may not remove were left. */
+  readonly stuck: boolean;
+}
+
 /** Where the store writes: the storage mode and the storage folder, absolute with `~` expanded. */
 export interface StorageTarget {
   readonly mode: StorageMode;
@@ -177,6 +191,8 @@ export interface HistoryStore extends Disposable {
    * (a coding agent writing a checkpoint, another window), debounced.
    */
   readonly onDidChange: Event<HistoryChange>;
+  /** Fires after each size trim of a project's history, from a save or from `purge`. */
+  readonly onDidTrim: Event<StorageTrim>;
   /** The mode and folder the store writes to now. It changes only through `applyStorageSettings`. */
   readonly target: StorageTarget;
   /** The folders of this window, in workspace folder order. Empty in a window without folders. */
@@ -212,7 +228,10 @@ export interface HistoryStore extends Disposable {
   deleteFileHistory(sourcePath: string): Promise<number>;
   /** The files with history in an open project, newest change first, each with its versions. `deleted` for files gone from disk. */
   listFiles(project: ProjectInfo): Promise<readonly FileHistory[]>;
-  /** Runs `daysLimit` and `maxVersionsPerFile` over the open projects' history and `_external`. Returns how many versions it deleted. */
+  /**
+   * Runs `daysLimit` and `maxVersionsPerFile` over the open projects' history and `_external`, and trims each of them to
+   * `storage.maxSizeMB`. Returns how many versions it deleted, the trim's included.
+   */
   purge(): Promise<number>;
   /** Moves the history of a renamed or moved file or folder, between projects and `_external` too. */
   moveHistory(oldPath: string, newPath: string): Promise<void>;

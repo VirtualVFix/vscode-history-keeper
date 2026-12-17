@@ -6,6 +6,7 @@ import type { CensusArchive, CensusCancel, ContentIdentity, Log, RecorderSource 
 import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '../../model';
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
+import { LOCAL_EXTRA_LENGTH, LOCAL_HEADER_LENGTH } from '../archive/format';
 import { parseArchiveFileName } from '../archive/names';
 import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHandle, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
 import { exceedsReadLimits } from '../archive/reader';
@@ -226,6 +227,11 @@ interface IntakeMemory {
 /** The entries of an archive directory by name. */
 function entriesByName(entries: readonly ArchiveEntry[]): Map<string, ArchiveEntry> {
   return new Map(entries.map((entry) => [entry.name, entry]));
+}
+
+/** The bytes `entry` takes where it sits in the file: its local header, name, extra field and data. */
+function localLength(entry: ArchiveEntry): number {
+  return LOCAL_HEADER_LENGTH + Buffer.byteLength(entry.name, 'utf8') + LOCAL_EXTRA_LENGTH + entry.compressedSize;
 }
 
 /** Records each of `pairs` as `kept`: it stays plain. */
@@ -1171,16 +1177,60 @@ export class ArchiveStore {
     });
   }
 
-  /** Rewrites the archive without its dead bytes when they still pass the thresholds, as the lock holder finds it. */
-  async compact(archivePath: string): Promise<void> {
+  /**
+   * Rewrites the archive without its dead bytes when they still pass the thresholds, as the lock holder finds it. With
+   * `force` it rewrites whenever there are dead bytes: a size trim needs the space back at once.
+   */
+  async compact(archivePath: string, options: { readonly force?: boolean } = {}): Promise<void> {
     if (!this.mayWrite(this.deps.path.dirname(archivePath))) {
       return;
     }
     await this.archives.update(archivePath, async (writer) => {
-      if (needsCompaction(writer.directory, this.tunables)) {
+      const due = options.force === true ? writer.directory.deadBytes > 0 : needsCompaction(writer.directory, this.tunables);
+      if (due) {
         await writer.rewrite({});
       }
     });
+  }
+
+  // Sizes
+
+  /**
+   * What the archives of `storageRoot` hold, from their directories alone: `live` is each file's size less its dead bytes
+   * (what a compaction would leave), `disk` the file sizes. An archive that can't be listed counts nothing.
+   */
+  async sizeOfArchives(storageRoot: string): Promise<{ readonly live: number; readonly disk: number }> {
+    let live = 0;
+    let disk = 0;
+    for (const { archivePath } of await this.archivesIn(storageRoot)) {
+      const directory = await this.directoryOf(archivePath);
+      if (directory !== undefined) {
+        live += directory.fileSize - directory.deadBytes;
+        disk += directory.fileSize;
+      }
+    }
+    return { live, disk };
+  }
+
+  /**
+   * The bytes removing each of `versions` frees from its archive: the entry as it sits in the file (local header, name,
+   * extra and data) and its sidecar entry's, by version path. The central records aren't counted, so the sum is a little
+   * under what a compaction gets back. Only directories are read.
+   */
+  async localFootprints(versions: readonly ArchivedVersion[]): Promise<Map<string, number>> {
+    const sizes = new Map<string, number>();
+    const entriesOf = new Map<string, Map<string, ArchiveEntry>>();
+    for (const found of versions) {
+      let byName = entriesOf.get(found.archivePath);
+      if (byName === undefined) {
+        const directory = await this.directoryOf(found.archivePath);
+        byName = entriesByName(directory?.entries ?? []);
+        entriesOf.set(found.archivePath, byName);
+      }
+      const sidecar = found.indexed.hasSidecar ? byName.get(found.entryName + META_SUFFIX) : undefined;
+      sizes.set(found.version.versionPath, localLength(found.entry) + (sidecar === undefined ? 0 : localLength(sidecar)));
+    }
+    return sizes;
   }
 
   // Intake of plain versions
