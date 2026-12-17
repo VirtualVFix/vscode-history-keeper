@@ -3,7 +3,7 @@
 import type { PlatformPath } from 'node:path';
 import { META_SUFFIX, type VersionMeta } from '../../model';
 import type { ArchiveStore } from './archiveStore';
-import type { HistoryFileSystem } from './fileSystem';
+import type { HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { parseVersionFileName } from './names';
 import { needsSidecar, serializeSidecar } from './sidecar';
 
@@ -43,12 +43,18 @@ export type StopCheck = () => boolean;
 
 /**
  * The size of each of `roots`: its plain version files and their sidecars, plus its zips. Undefined when `stopped` says so
- * at one of its steps: the measure ends there, with no size to trust.
+ * at one of its steps: the measure ends there, with no size to trust. A folder that is gone when it is listed (ENOENT,
+ * ENOTDIR) counts as empty and is passed to `onGone`.
  */
-export async function measureRootSizes(deps: SizeDeps, roots: readonly string[], stopped: StopCheck = () => false): Promise<RootSize[] | undefined> {
+export async function measureRootSizes(
+  deps: SizeDeps,
+  roots: readonly string[],
+  stopped: StopCheck = () => false,
+  onGone: (folder: string) => void = () => undefined,
+): Promise<RootSize[] | undefined> {
   const sizes: RootSize[] = [];
   for (const root of roots) {
-    const plain = await plainBytesUnder(deps, root, stopped);
+    const plain = await plainBytesUnder(deps, root, stopped, onGone);
     if (plain === undefined || stopped()) {
       return undefined;
     }
@@ -61,8 +67,29 @@ export async function measureRootSizes(deps: SizeDeps, roots: readonly string[],
   return sizes;
 }
 
+/** Whether `error` says the folder is no more there, or no more a folder: another save pruned it, or a cleanup took it. */
+function isGoneFolder(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR');
+}
+
+/**
+ * The entries of `folder`; none for a folder that is gone (`onGone` hears of it). A walk that began before a prune or a
+ * cleanup finds such folders, and they weigh nothing. Any other failure is the caller's.
+ */
+async function listFolder(deps: SizeDeps, folder: string, onGone: (folder: string) => void): Promise<readonly (readonly [string, ListedEntryType])[]> {
+  try {
+    return await deps.fs.readDirectory(folder);
+  } catch (error) {
+    if (!isGoneFolder(error)) {
+      throw error;
+    }
+    onGone(folder);
+    return [];
+  }
+}
+
 /** The bytes of the plain version files under `root` and of their sidecars, folder by folder. Undefined once `stopped`. */
-async function plainBytesUnder(deps: SizeDeps, root: string, stopped: StopCheck): Promise<number | undefined> {
+async function plainBytesUnder(deps: SizeDeps, root: string, stopped: StopCheck, onGone: (folder: string) => void): Promise<number | undefined> {
   let total = 0;
   const pending = [{ dir: root, depth: 0 }];
   for (let folder = pending.pop(); folder !== undefined; folder = pending.pop()) {
@@ -70,7 +97,7 @@ async function plainBytesUnder(deps: SizeDeps, root: string, stopped: StopCheck)
       return undefined;
     }
     const { dir, depth } = folder;
-    const entries = await deps.fs.readDirectory(dir);
+    const entries = await listFolder(deps, dir, onGone);
     const names = new Set(entries.map(([name]) => name));
     const files: string[] = [];
     for (const [name, type] of entries) {

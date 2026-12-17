@@ -1,14 +1,23 @@
 // What this window knows about the size of each storage root, so a save lists a project in full only when it has to.
 // No `vscode` import.
+import type { TrimOrder } from '../../model';
 
 /** How long a measured root size is trusted before the next save measures it again. */
 export const SIZE_REFRESH_MS = 5 * 60 * 1000;
+
+/** The settings a stuck or back-off verdict was taken under: it says nothing about a trim under other ones. */
+interface VerdictSettings {
+  readonly limitBytes: number | undefined;
+  readonly order: TrimOrder | undefined;
+}
 
 /** What is known about one root. */
 interface RootEntry {
   bytes: number;
   readonly measuredAt: number;
-  readonly stuck: boolean;
+  /** A trim that couldn't get under the limit, or a pass that failed, set this: the project waits for SIZE_REFRESH_MS. */
+  stuck: boolean;
+  readonly settings: VerdictSettings;
 }
 
 /** The size of each storage root as this window knows it. */
@@ -19,14 +28,20 @@ export class RootSizes {
 
   /**
    * Whether a save in the project with `roots` needs a full pass: a root not measured yet, a measure older than
-   * SIZE_REFRESH_MS, or the known sum over `limitBytes`. A stuck project waits for SIZE_REFRESH_MS.
+   * SIZE_REFRESH_MS, or the known sum over `limitBytes`. A stuck project waits for SIZE_REFRESH_MS, unless the limit or
+   * `order` differ from the ones its verdict was taken under (a verdict recorded with none holds for any): then it needs a
+   * pass at once.
    */
-  needsPass(roots: readonly string[], limitBytes: number): boolean {
+  needsPass(roots: readonly string[], limitBytes: number, order?: TrimOrder): boolean {
     const now = this.now();
     let stuck = false;
     for (const root of roots) {
       const entry = this.entries.get(root);
       if (entry === undefined || now - entry.measuredAt > SIZE_REFRESH_MS) {
+        return true;
+      }
+      if (entry.stuck && !holdsUnder(entry.settings, limitBytes, order)) {
+        // What the verdict found out was under other settings (and a failed pass knows no size at all): look again.
         return true;
       }
       stuck = stuck || entry.stuck;
@@ -50,17 +65,24 @@ export class RootSizes {
 
   /**
    * Notes that a pass over `roots` ended over the limit, or failed: the roots keep the size known for them (0 when none
-   * is) and wait for SIZE_REFRESH_MS before another pass, as after a stuck trim.
+   * is) and wait for SIZE_REFRESH_MS before another pass, as after a stuck trim, under `limitBytes` and `order`.
    */
-  backOff(roots: readonly string[]): void {
+  backOff(roots: readonly string[], limitBytes?: number, order?: TrimOrder): void {
     for (const root of roots) {
-      this.measured(root, this.entries.get(root)?.bytes ?? 0, true);
+      this.measured(root, this.entries.get(root)?.bytes ?? 0, true, limitBytes, order);
     }
   }
 
-  /** Records a full measure of `root`, and whether the project's last trim was stuck. */
-  measured(root: string, bytes: number, stuck: boolean): void {
-    this.entries.set(root, { bytes, measuredAt: this.now(), stuck });
+  /** Forgets every stuck and back-off verdict, keeping the sizes: the next save over the limit measures again. */
+  clearStuck(): void {
+    for (const entry of this.entries.values()) {
+      entry.stuck = false;
+    }
+  }
+
+  /** Records a full measure of `root`, and whether the project's last trim was stuck, under `limitBytes` and `order`. */
+  measured(root: string, bytes: number, stuck: boolean, limitBytes?: number, order?: TrimOrder): void {
+    this.entries.set(root, { bytes, measuredAt: this.now(), stuck, settings: { limitBytes, order } });
   }
 
   /** The known sum over `roots`, or undefined while one of them isn't measured. */
@@ -75,4 +97,9 @@ export class RootSizes {
     }
     return sum;
   }
+}
+
+/** Whether a verdict taken under `taken` still holds under `limitBytes` and `order`. A value it wasn't taken under holds. */
+function holdsUnder(taken: VerdictSettings, limitBytes: number, order: TrimOrder | undefined): boolean {
+  return (taken.limitBytes === undefined || taken.limitBytes === limitBytes) && (taken.order === undefined || order === undefined || taken.order === order);
 }

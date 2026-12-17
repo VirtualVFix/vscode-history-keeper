@@ -4,12 +4,16 @@
 // The root holds one monthly zip of 20,000 version entries (some with sidecar entries) and 2,000 plain versions in nested
 // folders. It prints medians and 95th percentiles in milliseconds of the first measure of the root; and, with the default
 // `storage.maxSizeMB` and with 0, of one save in it, of a second save asked for as soon as the first returned (while the
-// measure the first set off runs), and of the wait for `whenIdle` after that second save. The disk cache is warm.
+// measure the first set off runs), and of the wait for `whenIdle` after that second save. The disk cache is warm. The two
+// limits run interleaved per round (A, B, B, A), and the bench fails when the first save of a run makes a different number
+// of calls through the core's file port with the limit than without: the measure must not run inside the save.
+import * as assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
 import type { ProjectInfo } from '../../../src/model';
 import { NodeArchiveFiles, nodeArchiveHost } from '../../../src/storage/archiveFiles';
@@ -74,6 +78,91 @@ function writePlainVersions(root: string): void {
   }
 }
 
+/** What one run of two saves on a fresh core measured, in milliseconds, and the disk calls of its first save. */
+interface SaveRun {
+  readonly first: number;
+  readonly firstCalls: number;
+  readonly second: number;
+  readonly idle: number;
+}
+
+/** The core's file port over another one, counting every call made through it. */
+class CountingFileSystem implements HistoryFileSystem {
+  calls = 0;
+
+  constructor(private readonly inner: HistoryFileSystem) {}
+
+  stat(filePath: string): Promise<EntryStat | undefined> {
+    this.calls += 1;
+    return this.inner.stat(filePath);
+  }
+
+  readFile(filePath: string): Promise<Uint8Array> {
+    this.calls += 1;
+    return this.inner.readFile(filePath);
+  }
+
+  readFileUpTo(filePath: string, limit: number): Promise<Uint8Array> {
+    this.calls += 1;
+    return this.inner.readFileUpTo(filePath, limit);
+  }
+
+  writeFile(filePath: string, data: Uint8Array): Promise<void> {
+    this.calls += 1;
+    return this.inner.writeFile(filePath, data);
+  }
+
+  rename(from: string, to: string, overwrite?: boolean): Promise<void> {
+    this.calls += 1;
+    return this.inner.rename(from, to, overwrite);
+  }
+
+  deleteFile(filePath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.deleteFile(filePath);
+  }
+
+  deleteEmptyFolder(folderPath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.deleteEmptyFolder(folderPath);
+  }
+
+  readDirectory(folderPath: string): Promise<readonly (readonly [string, ListedEntryType])[]> {
+    this.calls += 1;
+    return this.inner.readDirectory(folderPath);
+  }
+
+  createDirectory(folderPath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.createDirectory(folderPath);
+  }
+
+  realPath(somePath: string): Promise<string> {
+    this.calls += 1;
+    return this.inner.realPath(somePath);
+  }
+
+  syncFile(filePath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.syncFile(filePath);
+  }
+
+  syncFolder(folderPath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.syncFolder(folderPath);
+  }
+
+  linkNew(existing: string, newPath: string): Promise<void> {
+    this.calls += 1;
+    return this.inner.linkNew(existing, newPath);
+  }
+
+  createNew(filePath: string, data: Uint8Array): Promise<void> {
+    this.calls += 1;
+    return this.inner.createNew(filePath, data);
+  }
+}
+
 function percentile(sorted: readonly number[], share: number): number {
   return sorted[Math.min(sorted.length - 1, Math.ceil(share * sorted.length) - 1)] ?? Number.NaN;
 }
@@ -92,9 +181,9 @@ describe('Size check benchmark (run by hand)', function () {
   let clock = SAVE_START;
 
   /** A fresh core over the real root, so its first measure of the root is a first one. */
-  function newCore(settings: Partial<StoreSettings> = {}): HistoryCore {
+  function newCore(settings: Partial<StoreSettings> = {}, files: HistoryFileSystem = new NodeFileSystem()): HistoryCore {
     return new HistoryCore({
-      fs: new NodeFileSystem(),
+      fs: files,
       path,
       projects: () => [project],
       settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'project', daysLimit: 0, maxVersionsPerFile: 0, ...settings }),
@@ -112,6 +201,8 @@ describe('Size check benchmark (run by hand)', function () {
     clock += 1000;
     const content = smallContent();
     fs.writeFileSync(source, content);
+    // With `--expose-gc` a collection runs before the timer starts, so no run pays for the garbage of the one before.
+    (globalThis as { gc?: () => void }).gc?.();
     const start = performance.now();
     const outcome = await core.saveVersion(source, { kind: 'save', content });
     const taken = performance.now() - start;
@@ -122,32 +213,50 @@ describe('Size check benchmark (run by hand)', function () {
   }
 
   /**
-   * For each of WARMUPS untimed and ROUNDS timed rounds, on a fresh core: the time of a save, the time of a second save
-   * asked for as soon as the first returned (while the size measure the first set off runs in the background), and the
-   * wait for whenIdle after the second.
+   * One run on a fresh core with `settings`: the time of a save, the disk calls of the core's file port from that save's
+   * call to its resolution, the time of a second save asked for as soon as the first returned (while the size measure
+   * the first set off runs in the background), and the wait for whenIdle after the second.
    */
-  async function saveRounds(settings: Partial<StoreSettings>): Promise<{ readonly save: number[]; readonly second: number[]; readonly idle: number[] }> {
-    const save: number[] = [];
-    const second: number[] = [];
-    const idle: number[] = [];
+  async function saveRun(settings: Partial<StoreSettings>): Promise<SaveRun> {
+    const files = new CountingFileSystem(new NodeFileSystem());
+    const core = newCore(settings, files);
+    try {
+      const before = files.calls;
+      const first = await timedSave(core);
+      const firstCalls = files.calls - before;
+      const second = await timedSave(core);
+      const start = performance.now();
+      await core.whenIdle();
+      return { first, firstCalls, second, idle: performance.now() - start };
+    } finally {
+      core.dispose();
+    }
+  }
+
+  /**
+   * WARMUPS untimed and ROUNDS timed rounds, each running the default limit (A) and `storage.maxSizeMB` 0 (B) in the order
+   * A, B, B, A, so a drift of the disk or the machine falls on both alike. Fails when the first save of a run made a
+   * different number of disk calls with the limit than without: the size measure must not run inside the save.
+   */
+  async function interleavedRounds(): Promise<{ readonly limited: SaveRun[]; readonly unlimited: SaveRun[] }> {
+    const limited: SaveRun[] = [];
+    const unlimited: SaveRun[] = [];
     for (let round = -WARMUPS; round < ROUNDS; round++) {
-      const core = newCore(settings);
-      try {
-        const first = await timedSave(core);
-        const next = await timedSave(core);
-        const start = performance.now();
-        await core.whenIdle();
-        const waited = performance.now() - start;
-        if (round >= 0) {
-          save.push(first);
-          second.push(next);
-          idle.push(waited);
-        }
-      } finally {
-        core.dispose();
+      const a1 = await saveRun({});
+      const b1 = await saveRun({ storageMaxSizeMB: 0 });
+      const b2 = await saveRun({ storageMaxSizeMB: 0 });
+      const a2 = await saveRun({});
+      assert.deepEqual(
+        [a1.firstCalls, a2.firstCalls],
+        [b1.firstCalls, b2.firstCalls],
+        `disk calls of the first save in round ${round}: with the limit ${a1.firstCalls} and ${a2.firstCalls}, without ${b1.firstCalls} and ${b2.firstCalls}`,
+      );
+      if (round >= 0) {
+        limited.push(a1, a2);
+        unlimited.push(b1, b2);
       }
     }
-    return { save, second, idle };
+    return { limited, unlimited };
   }
 
   before(() => {
@@ -185,14 +294,14 @@ describe('Size check benchmark (run by hand)', function () {
     report('first measure of the root, fresh core', taken);
   });
 
-  it('saves one version in that root, with the default limit and with storage.maxSizeMB 0', async () => {
-    const limited = await saveRounds({});
-    const unlimited = await saveRounds({ storageMaxSizeMB: 0 });
-    report('save, default limit (first save of a fresh core)', limited.save);
-    report('save, storage.maxSizeMB 0', unlimited.save);
-    report('second save right after the first, default limit (measure in the background)', limited.second);
-    report('second save right after the first, storage.maxSizeMB 0', unlimited.second);
-    report('whenIdle after the second save, default limit', limited.idle);
-    report('whenIdle after the second save, storage.maxSizeMB 0', unlimited.idle);
+  it('saves one version in that root, with the default limit and with storage.maxSizeMB 0, interleaved', async () => {
+    const { limited, unlimited } = await interleavedRounds();
+    console.log(`      disk calls of the first save: ${limited[0]?.firstCalls ?? Number.NaN} with the limit and without (equal in every run)`);
+    report('save, default limit (first save of a fresh core)', limited.map((run) => run.first));
+    report('save, storage.maxSizeMB 0', unlimited.map((run) => run.first));
+    report('second save right after the first, default limit (measure in the background)', limited.map((run) => run.second));
+    report('second save right after the first, storage.maxSizeMB 0', unlimited.map((run) => run.second));
+    report('whenIdle after the second save, default limit', limited.map((run) => run.idle));
+    report('whenIdle after the second save, storage.maxSizeMB 0', unlimited.map((run) => run.idle));
   });
 });
