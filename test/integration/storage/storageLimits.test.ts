@@ -95,7 +95,7 @@ describe('storage limits: storage.maxSizeMB', function () {
 
     const trigger = await saveTrigger(store, scene);
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, 'no size trim had run once the store was idle after the save');
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; log: ${JSON.stringify(hooks.logged)}`);
 
     const listed = await listedPaths(store, scene);
     return {
@@ -252,7 +252,7 @@ describe('storage limits: storage.maxSizeMB', function () {
     const outcome = await store.saveVersion(source, { kind: 'save', content: randomContent(), time: start, force: true });
     assert.ok(outcome.saved, 'setup: the save was not kept');
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, 'no size trim had run once the store was idle after the first save');
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the first save; log: ${JSON.stringify(hooks.logged)}`);
 
     const onDisk = historyBytesOnDisk(storageRoot);
     assert.ok(onDisk <= LIMIT_BYTES, `the project's history takes ${onDisk} bytes on disk, over the limit of ${LIMIT_BYTES}`);
@@ -270,7 +270,7 @@ describe('storage limits: storage.maxSizeMB', function () {
 
     await saveTrigger(store, scene);
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, 'no size trim had run once the store was idle after the save');
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; log: ${JSON.stringify(hooks.logged)}`);
 
     const onDisk = historyBytesOnDisk(scene.root);
     assert.ok(onDisk <= LIMIT_BYTES, `the project's history takes ${onDisk} bytes on disk, over the limit of ${LIMIT_BYTES}`);

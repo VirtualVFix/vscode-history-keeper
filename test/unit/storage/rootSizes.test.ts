@@ -2,6 +2,7 @@
 // is new to the window, its measure is old, or the known size is over the limit. A stuck project waits for the refresh.
 import * as assert from 'node:assert/strict';
 import { RootSizes, SIZE_REFRESH_MS } from '../../../src/core/storage/rootSizes';
+import type { TrimOrder } from '../../../src/model';
 
 const ROOT = '/w/alpha/.history';
 const OTHER = '/data/alpha-afcf74e2';
@@ -148,5 +149,56 @@ describe('RootSizes', () => {
     const { rootSizes } = sizes();
     rootSizes.measured(ROOT, 900, false);
     assert.equal(rootSizes.needsPass([ROOT], 800), true);
+  });
+});
+
+describe('RootSizes: a stuck or backed-off verdict belongs to the settings it was taken under', () => {
+  const ORDER: TrimOrder = 'newestVersions';
+  /** Still under the stuck size of 1500, so a project at 1500 is over it. */
+  const RAISED = 1200;
+
+  it('holds back the pass of a stuck project under the same limit and order', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, true, LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, ORDER), false);
+  });
+
+  it('asks for a pass for a project stuck under another limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, true, LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], RAISED, ORDER), true);
+  });
+
+  it('asks for a pass for a project stuck under another trim order', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, true, LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, 'oldestVersions'), true);
+  });
+
+  it('holds back the pass of a project in back-off under the same limit and order', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, false, LIMIT, ORDER);
+    rootSizes.backOff([ROOT], LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, ORDER), false);
+  });
+
+  it('asks for a pass for a project in back-off taken under another limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, false, LIMIT, ORDER);
+    rootSizes.backOff([ROOT], LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], RAISED, ORDER), true);
+  });
+
+  it('asks for a pass for a project in back-off taken under another trim order', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 1500, false, LIMIT, ORDER);
+    rootSizes.backOff([ROOT], LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, 'oldestFiles'), true);
+  });
+
+  it('keeps the known size when the limit changes: a measure under the new limit asks for no pass', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 900, false, LIMIT, ORDER);
+    assert.equal(rootSizes.needsPass([ROOT], 2000, 'oldestVersions'), false);
   });
 });
