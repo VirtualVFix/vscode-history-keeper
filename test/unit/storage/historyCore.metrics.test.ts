@@ -427,10 +427,15 @@ function withoutUniqueParts(call: FsCall): FsCall {
   return { ...call, path: fixed(call.path), ...(call.to === undefined ? {} : { to: fixed(call.to) }) };
 }
 
-/** Runs `scenario` on a fresh harness whose source holds `SOURCE_TEXT`, with metrics on (a recording recorder) or off (no source). */
+/**
+ * Runs `scenario` on a fresh harness whose source holds `SOURCE_TEXT`, with metrics on (a recording recorder) or off (no
+ * source). With no size limit: the size check runs in the background after a save, and its disk calls are not what this
+ * compares.
+ */
 async function runScenario(metricsOn: boolean, scenario: Scenario, options: HarnessOptions = {}): Promise<ScenarioRun> {
   const recorder = new RecordingRecorder();
-  const h = harness(metricsOn ? { ...options, metrics: () => recorder } : options);
+  const unlimited: HarnessOptions = { ...options, settings: { ...options.settings, storageMaxSizeMB: 0 } };
+  const h = harness(metricsOn ? { ...unlimited, metrics: () => recorder } : unlimited);
   h.fs.writeOutside(SRC, SOURCE_TEXT);
   const outcomes = await scenario(h);
   return { calls: h.fs.calls.map(withoutUniqueParts), outcomes: outcomes.map((outcome) => plain(outcome)), files: h.fs.snapshot() };

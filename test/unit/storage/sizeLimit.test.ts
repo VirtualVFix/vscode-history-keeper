@@ -3,13 +3,16 @@
 // compaction of zips whose dead bytes keep a project over the limit on disk. Over the fake disk, with `mergeWindow` 0.
 // The size check runs after a save, off its path: a test of what a save trims waits for `whenIdle` before it looks.
 import * as assert from 'node:assert/strict';
+import * as path from 'node:path';
 import { STATE_KEYS } from '../../../src/constants';
 import type { SaveRequest } from '../../../src/contracts';
+import { folderRootName } from '../../../src/core/storage/layout';
 import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
 import { SIZE_REFRESH_MS } from '../../../src/core/storage/rootSizes';
 import type { StoreSettings } from '../../../src/core/storage/historyCore';
 import type { TrimOrder } from '../../../src/model';
 import { track, until } from '../archive/lockTestKit';
+import type { FakeFileSystem } from './fakeFileSystem';
 import {
   ALPHA,
   ALPHA_HASH,
@@ -814,6 +817,20 @@ describe('HistoryCore: a project with two roots after a move that stopped part w
       );
     }
   });
+
+  it('logs the line that it left the size alone once over ten saves, not once per save', async () => {
+    const folderMode: Partial<StoreSettings> = { storageMode: 'folder', storageFolder: NEXT };
+    const h = harness({ settings: limited(5000, 'oldestVersions', folderMode), moveJournal: stoppedMove() });
+    const roots = h.core.storageRoots();
+    assert.ok(roots.includes(FROM_ROOT) && roots.includes(TO_ROOT), `setup: alpha does not have both roots: ${JSON.stringify(roots)}`);
+    for (let index = 0; index < 10; index++) {
+      h.now = NOW + index * SECOND;
+      savedVersion(await save(h, SRC, 100, String.fromCharCode(97 + index)));
+      await h.core.whenIdle();
+    }
+    const lines = h.log.debugs.filter((line) => line.includes('size of the history of alpha'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+  });
 });
 
 describe('HistoryCore: no new size pass within SIZE_REFRESH_MS after a pass that ended over the limit', () => {
@@ -910,6 +927,228 @@ describe('HistoryCore: the held write at the end of a merge window', () => {
     await h.core.whenIdle();
     assert.equal(h.fs.isFile(mainAt(stamp(2026, 12, 4, 12, 0, 5))), true, 'setup: the window end did not write the held version');
     assert.equal(h.trims.length, 1);
+  });
+});
+
+/**
+ * Holds the first listing of `folder` from now on, and only that one: the folder is listed when the call comes, and the
+ * answer waits until the gate opens, as a slow disk that already read the folder would. Later listings go through at once.
+ */
+function holdFirstListing(fs: FakeFileSystem, folder: string): FolderGate {
+  const original = fs.readDirectory.bind(fs);
+  let release: () => void = () => undefined;
+  const opened = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = 0;
+  fs.readDirectory = async (folderPath: string) => {
+    if (folderPath !== folder || held > 0) {
+      return original(folderPath);
+    }
+    held += 1;
+    const entries = await original(folderPath);
+    await opened;
+    return entries;
+  };
+  return { held: () => held, open: () => release() };
+}
+
+/** Two more saves of main.ts, 10 and 20 seconds after NOW, each waited out. */
+async function twoLaterSaves(h: Harness): Promise<void> {
+  for (const [offset, fill] of [
+    [10, 'x'],
+    [20, 'y'],
+  ] as const) {
+    h.now = NOW + offset * SECOND;
+    savedVersion(await save(h, SRC, 1000, fill));
+    await h.core.whenIdle();
+  }
+}
+
+describe('HistoryCore: a size trim already queued when the store drains', () => {
+  const OTHER = '/w/alpha/other/x.ts';
+  const OTHER_DIR = `${ROOT}/other`;
+  /** main.ts at Dec 1 08:00: main.ts is the oldest file of the project. */
+  const M0 = stamp(2026, 12, 1, 8);
+  /** util.ts at Dec 2 09:00. */
+  const UD2 = stamp(2026, 12, 2, 9);
+  /** The version the second save of main.ts writes, a second after NOW. */
+  const SECOND_WRITTEN = mainAt(stamp(2026, 12, 4, 12, 0, 1));
+
+  /**
+   * main.ts at M0, util.ts at U1 and UD2 and other/x.ts at Dec 3 14:00, 1000 bytes each, under a 3000-byte limit.
+   * - A save of main.ts sets off a check whose measure is held at lib.
+   * - A save of other/x.ts holds the write queue at its listing of other, and a second save of main.ts queues behind it.
+   * - The measure ends over the limit, so its trim queues behind that second save.
+   * - The store drains (flushHeld), and only then does the queue go on.
+   */
+  async function drainWithTrimQueued(h: Harness): Promise<void> {
+    seed(h, mainAt(M0));
+    seed(h, utilAt(U1));
+    seed(h, utilAt(UD2));
+    seed(h, `${OTHER_DIR}/x_${stamp(2026, 12, 3, 14)}.ts`);
+    const lib = gateFolderLooks(h.fs, LIB_DIR);
+    let queue: FolderGate | undefined;
+    try {
+      const first = track(save(h, SRC));
+      await until(first.done, 'the first save of main.ts', TURNS);
+      await measureHeld(lib);
+      const holding = holdFirstListing(h.fs, OTHER_DIR);
+      queue = holding;
+      track(save(h, OTHER));
+      await until(() => holding.held() > 0, 'the save of other/x.ts holding the write queue', TURNS);
+      h.now = NOW + SECOND;
+      track(save(h, SRC, 1000, 'x'));
+      lib.open();
+      // The measure ends over the limit and queues its trim behind the second save of main.ts.
+      await settleLonger(200);
+      const flushed = track(h.core.flushHeld());
+      holding.open();
+      await until(flushed.done, 'flushHeld once the queue went on', TURNS);
+    } finally {
+      lib.open();
+      queue?.open();
+      await settleLonger();
+    }
+    await h.core.whenIdle();
+  }
+
+  it('runs the trim that was queued before the drain', async () => {
+    const h = harness({ settings: limited(3000, 'oldestFiles') });
+    await drainWithTrimQueued(h);
+    assert.equal(h.trims.length, 1);
+    assert.equal(h.fs.isFile(mainAt(M0)), false);
+  });
+
+  it('keeps the version of a save that ran during the drain, ahead of the queued trim, under oldestFiles', async () => {
+    const h = harness({ settings: limited(3000, 'oldestFiles') });
+    await drainWithTrimQueued(h);
+    assert.equal(h.trims.length, 1, 'setup: the queued trim did not run');
+    assert.equal(h.fs.isFile(SECOND_WRITTEN), true, JSON.stringify(alphaFiles(h)));
+  });
+});
+
+describe('HistoryCore: the size a check records includes the saves that joined it', () => {
+  it('sees the bytes of a save that joined during the measure on the next save', async () => {
+    const h = harness({ settings: limited(4500) });
+    seed(h, mainAt(M1));
+    seed(h, utilAt(U1));
+    // The measure lists lib first thing and is held there; the save of util.ts then writes into lib, after that listing.
+    const gate = holdFirstListing(h.fs, LIB_DIR);
+    try {
+      const first = track(save(h, SRC));
+      await until(first.done, 'the save of main.ts', TURNS);
+      await measureHeld(gate);
+      h.now = NOW + SECOND;
+      const joined = track(save(h, LIB));
+      await until(joined.done, 'the save of util.ts while the measure was held', TURNS);
+    } finally {
+      gate.open();
+      await settleLonger();
+    }
+    await h.core.whenIdle();
+    assert.deepEqual(h.trims, [], 'setup: 4000 bytes over a 4500-byte limit were trimmed');
+    h.fs.clearCalls();
+    // 4000 bytes known with the joined save, 5000 with this one: over the limit, so this save sets off a pass.
+    h.now = NOW + 2 * SECOND;
+    savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
+    assert.ok(libListings(h) >= 1, 'the save over the limit set off no pass');
+  });
+});
+
+describe('HistoryCore: relocate while a size check is pending', () => {
+  const DATA_ROOT = `${DATA}/alpha-${ALPHA_HASH}`;
+  const OLD_ROOT = `${DATA}/${folderRootName('/w/old', path.posix)}`;
+  const OLD_VERSION = `${OLD_ROOT}/src/main_${stamp(2026, 11, 20, 9)}.ts`;
+
+  it('trims nothing once the measure held over the relocate ends', async () => {
+    const h = harness({ settings: limited(5000, 'oldestVersions', { storageMode: 'folder', storageFolder: DATA }) });
+    const seeded = [...[M1, M2, M3].map((t) => `${DATA_ROOT}/src/main_${t}.ts`), ...[U1, U2].map((t) => `${DATA_ROOT}/lib/util_${t}.ts`)];
+    h.fs.writeOutside(`${DATA_ROOT}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+    for (const versionPath of seeded) {
+      seed(h, versionPath);
+    }
+    h.fs.writeOutside(`${OLD_ROOT}/project.json`, JSON.stringify({ name: 'old', root: '/w/old' }));
+    h.fs.writeOutside(OLD_VERSION, 'old main');
+    const gate = gateFolderLooks(h.fs, `${DATA_ROOT}/lib`);
+    try {
+      const saving = track(save(h, SRC));
+      await until(saving.done, 'the save of main.ts', TURNS);
+      await measureHeld(gate);
+      const relocated = track(h.core.relocate(OLD_ROOT, ALPHA));
+      await until(relocated.done, 'the relocate while a size measure was held', TURNS);
+    } finally {
+      gate.open();
+      await settleLonger();
+    }
+    await h.core.whenIdle();
+    assert.equal(h.fs.isFile(`${DATA_ROOT}/src/main_${stamp(2026, 11, 20, 9)}.ts`), true, 'setup: the relocate did not move the old version');
+    assert.deepEqual(h.trims, []);
+    assert.deepEqual(
+      seeded.filter((versionPath) => !h.fs.isFile(versionPath)),
+      [],
+    );
+  });
+});
+
+describe('HistoryCore: a size measure that fails', () => {
+  /** seedFive and a save over a 5000-byte limit whose measure fails at its listing of lib with `code` (EIO without). */
+  async function failedMeasure(code?: string): Promise<Harness> {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    h.fs.failNext('readDirectory', (call) => call.path === LIB_DIR, code);
+    savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
+    return h;
+  }
+
+  it("logs a warning that it couldn't check the size of the project's history", async () => {
+    const h = await failedMeasure();
+    assert.deepEqual(
+      h.log.warnings.filter((line) => line.startsWith("Couldn't check the size of the history of alpha")).length,
+      1,
+      JSON.stringify(h.log.warnings),
+    );
+  });
+
+  it('lists the project no more on saves within SIZE_REFRESH_MS after the failure', async () => {
+    const h = await failedMeasure();
+    h.fs.clearCalls();
+    await twoLaterSaves(h);
+    assert.equal(libListings(h), 0);
+  });
+});
+
+describe('HistoryCore: a root deleted while its size measure reads it', () => {
+  /** seedFive and a save over a 5000-byte limit; while the measure is held at lib, the root is deleted, and lib is gone. */
+  async function rootGoneDuringMeasure(): Promise<Harness> {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    await withLibHeld(h, async (gate) => {
+      const saving = track(save(h, SRC));
+      await until(saving.done, 'the save of main.ts', TURNS);
+      await measureHeld(gate);
+      h.fs.deleteOutside(ROOT);
+      h.fs.failNext('readDirectory', (call) => call.path === LIB_DIR, 'ENOENT');
+    });
+    await h.core.whenIdle();
+    return h;
+  }
+
+  it("logs no warning that it couldn't check the size", async () => {
+    const h = await rootGoneDuringMeasure();
+    assert.equal(h.fs.isFolder(ROOT), false, 'setup: the root is still there');
+    assert.deepEqual(
+      h.log.warnings.filter((line) => line.startsWith("Couldn't check the size")),
+      [],
+    );
+  });
+
+  it('logs one debug line about the size check of the project', async () => {
+    const h = await rootGoneDuringMeasure();
+    const lines = h.log.debugs.filter((line) => line.includes('size of the history of alpha'));
+    assert.equal(lines.length, 1, JSON.stringify(h.log.debugs));
   });
 });
 

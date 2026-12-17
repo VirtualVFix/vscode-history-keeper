@@ -2,8 +2,9 @@
 // Run it in Docker, after a build:
 //   run-tests.sh bash -c 'npm run compile && npx mocha out/test/unit/storage/size.bench.js'
 // The root holds one monthly zip of 20,000 version entries (some with sidecar entries) and 2,000 plain versions in nested
-// folders. It prints medians and 95th percentiles in milliseconds of the first measure of the root, of one save in it with
-// the default `storage.maxSizeMB` and with 0, and of the wait for `whenIdle` after that save. The disk cache is warm.
+// folders. It prints medians and 95th percentiles in milliseconds of the first measure of the root; and, with the default
+// `storage.maxSizeMB` and with 0, of one save in it, of a second save asked for as soon as the first returned (while the
+// measure the first set off runs), and of the wait for `whenIdle` after that second save. The disk cache is warm.
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -106,33 +107,47 @@ describe('Size check benchmark (run by hand)', function () {
     });
   }
 
-  /** For each of WARMUPS untimed and ROUNDS timed rounds, a save on a fresh core: its time, and the wait for whenIdle after it. */
-  async function saveRounds(settings: Partial<StoreSettings>): Promise<{ readonly save: number[]; readonly idle: number[] }> {
+  /** One save of the source with new content at the next second of the clock: its time in milliseconds. */
+  async function timedSave(core: HistoryCore): Promise<number> {
+    clock += 1000;
+    const content = smallContent();
+    fs.writeFileSync(source, content);
+    const start = performance.now();
+    const outcome = await core.saveVersion(source, { kind: 'save', content });
+    const taken = performance.now() - start;
+    if (!outcome.saved) {
+      throw new Error(`the benchmark save was not written: ${outcome.reason}`);
+    }
+    return taken;
+  }
+
+  /**
+   * For each of WARMUPS untimed and ROUNDS timed rounds, on a fresh core: the time of a save, the time of a second save
+   * asked for as soon as the first returned (while the size measure the first set off runs in the background), and the
+   * wait for whenIdle after the second.
+   */
+  async function saveRounds(settings: Partial<StoreSettings>): Promise<{ readonly save: number[]; readonly second: number[]; readonly idle: number[] }> {
     const save: number[] = [];
+    const second: number[] = [];
     const idle: number[] = [];
     for (let round = -WARMUPS; round < ROUNDS; round++) {
       const core = newCore(settings);
-      clock += 1000;
-      const content = smallContent();
-      fs.writeFileSync(source, content);
       try {
+        const first = await timedSave(core);
+        const next = await timedSave(core);
         const start = performance.now();
-        const outcome = await core.saveVersion(source, { kind: 'save', content });
-        const saved = performance.now();
         await core.whenIdle();
-        const idled = performance.now();
-        if (!outcome.saved) {
-          throw new Error(`the benchmark save was not written: ${outcome.reason}`);
-        }
+        const waited = performance.now() - start;
         if (round >= 0) {
-          save.push(saved - start);
-          idle.push(idled - saved);
+          save.push(first);
+          second.push(next);
+          idle.push(waited);
         }
       } finally {
         core.dispose();
       }
     }
-    return { save, idle };
+    return { save, second, idle };
   }
 
   before(() => {
@@ -175,7 +190,9 @@ describe('Size check benchmark (run by hand)', function () {
     const unlimited = await saveRounds({ storageMaxSizeMB: 0 });
     report('save, default limit (first save of a fresh core)', limited.save);
     report('save, storage.maxSizeMB 0', unlimited.save);
-    report('whenIdle after the save, default limit', limited.idle);
-    report('whenIdle after the save, storage.maxSizeMB 0', unlimited.idle);
+    report('second save right after the first, default limit (measure in the background)', limited.second);
+    report('second save right after the first, storage.maxSizeMB 0', unlimited.second);
+    report('whenIdle after the second save, default limit', limited.idle);
+    report('whenIdle after the second save, storage.maxSizeMB 0', unlimited.idle);
   });
 });
