@@ -13,13 +13,23 @@ import type { HooksTestHooks } from '../../../src/hooks';
 import type { Version } from '../../../src/model';
 import { commandFile, uniqueName, userSetting, writeToTempFolder } from '../commands/helpers';
 import { type Cleanup, waitFor } from '../hooks/helpers';
-import { archiveFilesIn, storeIdleOnce } from './archiveHelpers';
+import { archiveFilesIn, logMark, storeIdleOnce, storeLogLinesSince } from './archiveHelpers';
 
 /** The extension's api, activated: the storage test hooks are under `api.test.storage`. */
 export async function extensionApi(): Promise<HistoryKeeperApi> {
   const extension = extensions.getExtension<HistoryKeeperApi>(EXTENSION_ID);
   assert.ok(extension, 'extension not found');
   return extension.activate();
+}
+
+/**
+ * Marks the log now and gives back what a "no size trim had run" message shows: the store's lines since the mark (the
+ * size check's debug lines are there), then section B's since the mark, then section B's whole log.
+ */
+export async function trimLogFromNow(hooks: HooksTestHooks): Promise<() => string> {
+  const api = await extensionApi();
+  const mark = logMark(api);
+  return () => `store and hooks lines since the scene began: ${JSON.stringify(storeLogLinesSince(api, mark))}; hooks log: ${JSON.stringify(hooks.logged)}`;
 }
 
 /**
@@ -135,6 +145,9 @@ export function assertArchivesOn(): void {
  * no trim runs). Every setting goes back on clean-up.
  */
 export async function seedTrimScene(cleanup: Cleanup, store: HistoryStore, hooks: HooksTestHooks, seedLimitMB = 0): Promise<TrimScene> {
+  // An earlier suite's storage settings may still have a storage switch or an archive question counting down. It would
+  // land mid-scene, move the store off the temp folder and call off the size check, so it ends before the scene starts.
+  await hooks.idle();
   assertArchivesOn();
   await userSetting(cleanup, 'captureExternalChanges', 'off');
   await userSetting(cleanup, 'storage.maxSizeMB', seedLimitMB);

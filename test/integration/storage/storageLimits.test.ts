@@ -30,6 +30,7 @@ import {
   recordTrims,
   saveTrigger,
   seedTrimScene,
+  trimLogFromNow,
   untilSizeChecked,
   VERSION_BYTES,
   type SceneFile,
@@ -62,6 +63,8 @@ describe('storage limits: storage.maxSizeMB', function () {
   });
 
   beforeEach(async () => {
+    // A storage switch or archive question an earlier suite's settings set off ends first: it would call off the check.
+    await hooks.idle();
     await closeAllEditors();
     // The trim notice and the stuck warning are the hooks' tests: here they are answered at once, so no real message waits.
     recordAsk(cleanup, hooks, undefined);
@@ -84,6 +87,7 @@ describe('storage limits: storage.maxSizeMB', function () {
    * and the trim it queued have run.
    */
   async function trimmedScene(order: TrimOrder): Promise<Trimmed> {
+    const logSoFar = await trimLogFromNow(hooks);
     const scene = await seedTrimScene(cleanup, store, hooks);
     assert.ok(historyBytesOnDisk(scene.root) > LIMIT_BYTES, `setup: the seeded history (${historyBytesOnDisk(scene.root)} bytes) is not over the limit`);
     const trims = recordTrims(cleanup, store);
@@ -95,7 +99,7 @@ describe('storage limits: storage.maxSizeMB', function () {
 
     const trigger = await saveTrigger(store, scene);
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; log: ${JSON.stringify(hooks.logged)}`);
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; ${logSoFar()}`);
 
     const listed = await listedPaths(store, scene);
     return {
@@ -230,6 +234,7 @@ describe('storage limits: storage.maxSizeMB', function () {
 
   it('trims plain versions written before this window, in a storage root the window never measured, at the first save in the project', async () => {
     assertArchivesOn();
+    const logSoFar = await trimLogFromNow(hooks);
     await userSetting(cleanup, 'captureExternalChanges', 'off');
     await writeToTempFolder(cleanup, store, hooks, 'size-trim-before');
     await userSetting(cleanup, 'storage.maxSizeMB', LIMIT_MB);
@@ -252,7 +257,7 @@ describe('storage limits: storage.maxSizeMB', function () {
     const outcome = await store.saveVersion(source, { kind: 'save', content: randomContent(), time: start, force: true });
     assert.ok(outcome.saved, 'setup: the save was not kept');
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the first save; log: ${JSON.stringify(hooks.logged)}`);
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the first save; ${logSoFar()}`);
 
     const onDisk = historyBytesOnDisk(storageRoot);
     assert.ok(onDisk <= LIMIT_BYTES, `the project's history takes ${onDisk} bytes on disk, over the limit of ${LIMIT_BYTES}`);
@@ -260,6 +265,7 @@ describe('storage limits: storage.maxSizeMB', function () {
   });
 
   it('trims a project the window measured under a higher storage.maxSizeMB at its next save after the limit is lowered', async () => {
+    const logSoFar = await trimLogFromNow(hooks);
     const scene = await seedTrimScene(cleanup, store, hooks, 100);
     const trims = recordTrims(cleanup, store);
     assert.ok(historyBytesOnDisk(scene.root) > LIMIT_BYTES, 'setup: the seeded history is not over the lower limit');
@@ -270,7 +276,7 @@ describe('storage limits: storage.maxSizeMB', function () {
 
     await saveTrigger(store, scene);
     await untilSizeChecked(hooks);
-    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; log: ${JSON.stringify(hooks.logged)}`);
+    assert.ok(trims.length > 0, `no size trim had run once the store was idle after the save; ${logSoFar()}`);
 
     const onDisk = historyBytesOnDisk(scene.root);
     assert.ok(onDisk <= LIMIT_BYTES, `the project's history takes ${onDisk} bytes on disk, over the limit of ${LIMIT_BYTES}`);
