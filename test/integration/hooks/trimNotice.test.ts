@@ -9,7 +9,7 @@ import * as assert from 'node:assert/strict';
 import { window } from 'vscode';
 import type { HistoryStore, StorageTrim } from '../../../src/contracts';
 import { commandFile, uniqueName, userSetting, writeToTempFolder } from '../commands/helpers';
-import { assertArchivesOn, LIMIT_MB, randomContent, recordTrims, saveTrigger, seedTrimScene, waitForTrims } from '../storage/sizeTrimHelpers';
+import { assertArchivesOn, LIMIT_MB, randomContent, recordTrims, saveTrigger, seedTrimScene, untilSizeChecked, waitForTrims } from '../storage/sizeTrimHelpers';
 import { Cleanup, closeAllEditors, hooksFixture, recordMessages, sleep, waitFor, type HooksFixture, type UiCall } from './helpers';
 import { recordAsk, type AskCall } from './scenario';
 
@@ -19,7 +19,7 @@ const OPEN_SETTINGS = 'Open Settings';
 function noticeText(trim: StorageTrim): string {
   const versions = trim.removed === 1 ? 'version' : 'versions';
   const mb = (trim.bytes / (1024 * 1024)).toFixed(1);
-  return `Removed ${trim.removed} old ${versions} (${mb} MB) from the history of alpha to keep it under ${LIMIT_MB} MB.`;
+  return `Removed ${trim.removed} ${versions} (${mb} MB) from the history of alpha to keep it under ${LIMIT_MB} MB.`;
 }
 
 /** The stuck warning's text for alpha under `LIMIT_MB`. */
@@ -59,7 +59,8 @@ describe('size trim notice', function () {
 
   afterEach(async () => {
     try {
-      await fixture.hooks.idle();
+      // A size check still reading the temp root must end before clean-up removes it.
+      await untilSizeChecked(fixture.hooks);
       await closeAllEditors();
     } finally {
       await cleanup.run();
@@ -71,8 +72,11 @@ describe('size trim notice', function () {
     const scene = await seedTrimScene(cleanup, store, fixture.hooks);
     const trims = recordTrims(cleanup, store);
     await userSetting(cleanup, 'storage.maxSizeMB', LIMIT_MB);
+    assert.equal(trims.length, 0, 'setup: a size trim ran before the save');
     await saveTrigger(store, scene);
-    await waitForTrims(trims, 1, 'the first size trim');
+    // The save resolves before its size check: wait for the check and the trim it queued.
+    await untilSizeChecked(fixture.hooks);
+    assert.equal(trims.length, 1, `setup: ${trims.length} size trims had run once the store was idle after the save`);
     assert.ok((trims[0]?.removed ?? 0) > 0, 'setup: the first trim removed nothing');
     return trims;
   }
@@ -96,9 +100,12 @@ describe('size trim notice', function () {
     const trims = recordTrims(cleanup, store);
     await userSetting(cleanup, 'storage.trimOrder', 'newestVersions');
     await userSetting(cleanup, 'storage.maxSizeMB', LIMIT_MB);
+    assert.equal(trims.length, 0, 'setup: a size trim ran before the save');
     const outcome = await store.saveVersion(sources[0] ?? '', { kind: 'save', content: randomContent(1000), time: start - 1000 * 1000, force: true });
     assert.ok(outcome.saved, 'setup: the older version of the first file was not saved');
-    await waitForTrims(trims, 1, 'the stuck size trim');
+    // The save resolves before its size check: wait for the check and the trim it queued.
+    await untilSizeChecked(fixture.hooks);
+    assert.equal(trims.length, 1, `setup: ${trims.length} size trims had run once the store was idle after the save`);
     assert.equal(trims[0]?.stuck, true, `setup: the trim is not stuck: ${JSON.stringify(trims[0])}`);
     return trims;
   }

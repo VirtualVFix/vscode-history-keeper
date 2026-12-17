@@ -164,6 +164,41 @@ describe('selectSizeTrim: the version just written and the edges', () => {
     });
   }
 
+  /** For each order, the two versions that order would pick first: the versions two saves of one size check wrote. */
+  const FIRST_TWO: Readonly<Record<TrimOrder, readonly SizedVersion[]>> = {
+    oldestVersions: [a1, b2],
+    newestVersions: [a3, b2],
+    oldestFiles: [a1, a3],
+  };
+
+  for (const order of ORDERS) {
+    it(`keeps both paths of a keep set of two under ${order}, even when they would go first`, () => {
+      const keep = new Set(pathsOf(...FIRST_TWO[order]));
+      const pick = selectSizeTrim(project(), order, 10_000, keep);
+      assert.deepEqual(
+        dropped(pick).filter((path) => keep.has(path)),
+        [],
+        JSON.stringify(dropped(pick)),
+      );
+    });
+  }
+
+  it('picks with a keep set of one path as it does with that path alone', () => {
+    const keep = a5.version.versionPath;
+    for (const order of ORDERS) {
+      assert.deepEqual(dropped(selectSizeTrim(project(), order, 250, new Set([keep]))), dropped(selectSizeTrim(project(), order, 250, keep)), order);
+    }
+  });
+
+  it('keeps nothing back for an empty keep set', () => {
+    assert.deepEqual(dropped(selectSizeTrim(project(), 'oldestVersions', 10_000, new Set<string>())), pathsOf(a1, b2, a3, b4, a5));
+  });
+
+  it('reports stuck when the versions a keep set holds back are what was needed', () => {
+    const pick = selectSizeTrim([file(A, a1, a3)], 'oldestVersions', 200, new Set(pathsOf(a1, a3)));
+    assert.deepEqual(pick, { drop: [], freed: 0, stuck: true });
+  });
+
   it('reports stuck, with everything it may remove picked, when that is not enough', () => {
     const pick = selectSizeTrim(project(), 'oldestVersions', 10_000);
     assert.deepEqual(dropped(pick), pathsOf(a1, b2, a3, b4, a5));

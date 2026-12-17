@@ -1,14 +1,20 @@
 // The storage limit in the core: what a project's history weighs (`measureProject`), the size trim after a save and in
 // Purge under each `storage.trimOrder`, the report of each trim, a project that can't get under the limit, and the
 // compaction of zips whose dead bytes keep a project over the limit on disk. Over the fake disk, with `mergeWindow` 0.
+// The size check runs after a save, off its path: a test of what a save trims waits for `whenIdle` before it looks.
 import * as assert from 'node:assert/strict';
+import { STATE_KEYS } from '../../../src/constants';
 import type { SaveRequest } from '../../../src/contracts';
+import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
 import { SIZE_REFRESH_MS } from '../../../src/core/storage/rootSizes';
 import type { StoreSettings } from '../../../src/core/storage/historyCore';
 import type { TrimOrder } from '../../../src/model';
+import { track, until } from '../archive/lockTestKit';
 import {
   ALPHA,
+  ALPHA_HASH,
   BETA,
+  DATA,
   FALLBACK,
   NOW,
   NOW_STAMP,
@@ -21,6 +27,7 @@ import {
   type ArchiveHarness,
   type Harness,
 } from './helpers';
+import { gateFolderLooks, settleLonger, type FolderGate } from './intakeFakes';
 
 /** `storage.maxSizeMB` counts megabytes of 1024 x 1024 bytes, as `maxFileSizeMB` does. */
 const MB = 1024 * 1024;
@@ -206,6 +213,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
       const h = harness({ settings: limited(5000, order) });
       seedFive(h);
       savedVersion(await save(h, SRC));
+      await h.core.whenIdle();
       assert.deepEqual(alphaFiles(h), [...LEFT[order]].sort());
     });
 
@@ -213,6 +221,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
       const h = harness({ settings: limited(5000, order) });
       seedFive(h);
       savedVersion(await save(h, SRC));
+      await h.core.whenIdle();
       const { liveBytes } = await h.core.measureProject(ALPHA);
       assert.ok(liveBytes <= 5000, `${liveBytes} bytes left`);
     });
@@ -221,6 +230,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
       const h = harness({ settings: limited(5000, order) });
       seedFive(h);
       savedVersion(await save(h, SRC));
+      await h.core.whenIdle();
       assert.deepEqual(h.trims, [{ project: ALPHA, removed: 2, bytes: 2000, limitBytes: 5000, stuck: false }]);
     });
   }
@@ -232,6 +242,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     seed(h, utilAt(U1));
     seed(h, utilAt(stamp(2026, 12, 2, 9)));
     const outcome = savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
     assert.equal(outcome.version.versionPath, WRITTEN);
     assert.deepEqual(alphaFiles(h), [WRITTEN]);
   });
@@ -240,6 +251,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     const h = harness({ settings: limited(5000, 'newestVersions') });
     seedFive(h);
     savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
     assert.ok(alphaFiles(h).includes(WRITTEN), JSON.stringify(alphaFiles(h)));
   });
 
@@ -251,6 +263,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     h.fs.writeOutside(mainAt(M1) + META, label);
     seed(h, mainAt(M2), 1000);
     savedVersion(await save(h, SRC, 500));
+    await h.core.whenIdle();
     return { h, label };
   }
 
@@ -273,6 +286,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     seed(h, mainAt(M1));
     seed(h, utilAt(U1));
     savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
     assert.deepEqual(alphaFiles(h), [mainAt(M1), WRITTEN, utilAt(U1)].sort());
     assert.deepEqual(h.trims, []);
   });
@@ -281,6 +295,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     const h = harness({ settings: limited(0) });
     seedFive(h);
     savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
     assert.equal(alphaFiles(h).length, 6);
     assert.deepEqual(h.trims, []);
   });
@@ -291,6 +306,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
       seed(h, mainAt(timestamp));
     }
     savedVersion(await save(h, LIB, 100));
+    await h.core.whenIdle();
     assert.deepEqual(alphaFiles(h), [mainAt(stamp(2026, 12, 3, 12)), utilAt(NOW_STAMP)].sort());
     assert.equal(h.trims.length, 1);
     assert.equal(h.trims[0]?.removed, 3);
@@ -301,6 +317,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     seedFive(h);
     seed(h, betaAt(M1));
     savedVersion(await save(h, '/w/beta/src/main.ts'));
+    await h.core.whenIdle();
     assert.equal(alphaFiles(h).length, 5);
     assert.deepEqual(h.trims, []);
   });
@@ -313,6 +330,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     }
     // 3500 bytes over a 2000-byte limit: 1600 to free, so the two oldest go.
     savedVersion(await save(h, OUTSIDE, 500));
+    await h.core.whenIdle();
     assert.equal(alphaFiles(h).length, 5);
     assert.deepEqual(h.fs.filePaths(EXTERNAL_ROOT), [outsideAt(M3), outsideAt(NOW_STAMP)]);
     assert.deepEqual(h.trims, [{ project: undefined, removed: 2, bytes: 2000, limitBytes: 2000, stuck: false }]);
@@ -329,6 +347,7 @@ describe('HistoryCore: a save that brings a project over storage.maxSizeMB', () 
     const limit = sizeOf(h, NOVEMBER) - 1000;
     h.settings = { ...h.settings, ...limited(limit, 'oldestVersions', { daysLimit: 30 }) };
     savedVersion(await save(h, SRC, 100));
+    await h.core.whenIdle();
     assert.deepEqual(h.trims, []);
     assert.deepEqual(await h.archive.names(NOVEMBER), ['lib/util_20261120100000.ts']);
   });
@@ -341,6 +360,7 @@ describe('HistoryCore: a project the trim cannot bring under the limit', () => {
     seed(h, mainAt(M1));
     seed(h, utilAt(U1));
     savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
     return h;
   }
 
@@ -364,6 +384,7 @@ describe('HistoryCore: a project the trim cannot bring under the limit', () => {
     h.fs.clearCalls();
     h.now = NOW + 10 * SECOND;
     savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
     assert.deepEqual(
       h.fs.callsOf('readDirectory').filter((call) => call.path === `${ROOT}/lib`),
       [],
@@ -377,6 +398,7 @@ describe('HistoryCore: a project the trim cannot bring under the limit', () => {
     h.fs.clearCalls();
     h.now = NOW + SIZE_REFRESH_MS + 10 * SECOND;
     savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
     assert.ok(
       h.fs.callsOf('readDirectory').some((call) => call.path === `${ROOT}/lib`),
       'the save after the refresh time did not list the project',
@@ -465,6 +487,7 @@ describe('HistoryCore: compaction after a size trim', () => {
   it('compacts the zip the trim touched when its dead bytes keep the project over the limit on disk', async () => {
     const { h } = overByOneSave();
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(19, 1000) }));
+    await h.core.whenIdle();
     await h.core.flushHeld();
     assert.equal(await deadBytesOf(h, DECEMBER), 0);
   });
@@ -472,6 +495,7 @@ describe('HistoryCore: compaction after a size trim', () => {
   it('leaves the folder at or under the limit on disk after that compaction', async () => {
     const { h, limit } = overByOneSave();
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(19, 1000) }));
+    await h.core.whenIdle();
     await h.core.flushHeld();
     const { diskBytes } = await h.core.measureProject(ALPHA);
     assert.ok(diskBytes <= limit, `${diskBytes} bytes on disk over a limit of ${limit}`);
@@ -480,6 +504,7 @@ describe('HistoryCore: compaction after a size trim', () => {
   it('removes the bytes of the trimmed versions from the zip and keeps the version just written', async () => {
     const { h } = overByOneSave();
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(19, 1000) }));
+    await h.core.whenIdle();
     await h.core.flushHeld();
     const zip = h.fs.bytes(DECEMBER);
     assert.equal(contains(zip, noise(11, 1000)), false, 'util.ts at U1 is still in the zip');
@@ -497,11 +522,394 @@ describe('HistoryCore: compaction after a size trim', () => {
     seed(h, mainAt('20261115100000'), 4000);
     h.settings = { ...h.settings, ...limited(sizeOf(h, NOVEMBER) + 4000) };
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(29, 100) }));
+    await h.core.whenIdle();
     await h.core.flushHeld();
     assert.deepEqual(await h.archive.names(NOVEMBER), ['lib/util_20261125100000.ts'], 'setup: the trim did not drop the November entry');
     assert.equal(h.fs.isFile(mainAt('20261115100000')), false, 'setup: the trim did not remove the plain version');
     assert.ok((await deadBytesOf(h, NOVEMBER)) > 0, 'the zip was compacted');
     assert.equal(rewroteOver(h, NOVEMBER), false);
+  });
+});
+
+/** alpha's lib folder: the size measure of alpha lists it, a save of main.ts does not. */
+const LIB_DIR = `${ROOT}/lib`;
+
+/** Event-loop turns a test gives a save, a flush or a switch that must not wait for a held size measure. */
+const TURNS = 2000;
+
+/** How many times alpha's lib folder was listed since the call log was last cleared. */
+function libListings(h: Harness, folder = LIB_DIR): number {
+  return h.fs.callsOf('readDirectory').filter((call) => call.path === folder).length;
+}
+
+/** Waits until the size measure set off by a save is held at the gate. */
+async function measureHeld(gate: FolderGate): Promise<void> {
+  await until(() => gate.held() > 0, 'the size measure reaching the held folder', TURNS);
+}
+
+/**
+ * Runs `body` with every listing of alpha's lib folder held, as a slow disk would hold it, then opens the gate and lets
+ * what waited run out, whether `body` passed or failed.
+ */
+async function withLibHeld(h: Harness, body: (gate: FolderGate) => Promise<void>): Promise<void> {
+  const gate = gateFolderLooks(h.fs, LIB_DIR);
+  try {
+    await body(gate);
+  } finally {
+    gate.open();
+    await settleLonger();
+  }
+}
+
+describe('HistoryCore: the size check after a save runs off the save path', () => {
+  it('resolves a save with its version written while the first size measure of its root is held', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    await withLibHeld(h, async () => {
+      const saving = track(save(h, SRC));
+      await until(saving.done, 'the save while its size measure was held', TURNS);
+      assert.equal(h.fs.text(WRITTEN), 'w'.repeat(1000));
+    });
+  });
+
+  it('trims nothing while the size measure is still held after the save resolved', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    await withLibHeld(h, async (gate) => {
+      const saving = track(save(h, SRC));
+      await until(saving.done, 'the save while its size measure was held', TURNS);
+      await measureHeld(gate);
+      assert.equal(alphaFiles(h).length, 6);
+      assert.deepEqual(h.trims, []);
+    });
+  });
+
+  it('trims the project once the held measure ends, by the time whenIdle resolves', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    const gate = gateFolderLooks(h.fs, LIB_DIR);
+    const saving = save(h, SRC);
+    await measureHeld(gate);
+    gate.open();
+    savedVersion(await saving);
+    await h.core.whenIdle();
+    assert.deepEqual(alphaFiles(h), [mainAt(M2), mainAt(M3), WRITTEN, utilAt(U2)].sort());
+    assert.equal(h.trims.length, 1);
+  });
+});
+
+describe('HistoryCore: a save while a size check is pending', () => {
+  /** main.ts at Dec 1 08:00, the oldest version of the project. */
+  const M0 = stamp(2026, 12, 1, 8);
+  /** util.ts at Dec 2 09:00, the newest version of util.ts. */
+  const UD2 = stamp(2026, 12, 2, 9);
+  /** The version the second save writes, a second after NOW. */
+  const SECOND_WRITTEN = mainAt(stamp(2026, 12, 4, 12, 0, 1));
+
+  /**
+   * Saves main.ts at NOW, and again a second later while the size measure the first save set off is held at alpha's lib
+   * folder; then lets the measure go on and waits for whenIdle.
+   */
+  async function twoSavesOneCheck(h: Harness): Promise<void> {
+    await withLibHeld(h, async (gate) => {
+      const first = track(save(h, SRC));
+      await until(first.done, 'the first save while its size measure was held', TURNS);
+      await measureHeld(gate);
+      h.now = NOW + SECOND;
+      const second = track(save(h, SRC, 1000, 'x'));
+      await until(second.done, 'the second save while a size check was pending', TURNS);
+    });
+    await h.core.whenIdle();
+  }
+
+  it('schedules no second size check: the project is measured once', async () => {
+    const h = harness({ settings: limited(5000) });
+    seed(h, mainAt(M1));
+    seed(h, utilAt(U1));
+    await twoSavesOneCheck(h);
+    assert.deepEqual(alphaFiles(h), [mainAt(M1), WRITTEN, SECOND_WRITTEN, utilAt(U1)].sort(), 'setup: the saves did not write');
+    assert.equal(libListings(h), 1);
+  });
+
+  /**
+   * main.ts at M0 and util.ts at U1 and UD2, 1000 bytes each, plus the two saves: 5000 bytes over a 3000-byte limit, so
+   * 2150 bytes must go. Under oldestFiles main.ts is the oldest file and both versions just written belong to it; under
+   * newestVersions the first of them would go first.
+   */
+  const LEFT: Readonly<Record<TrimOrder, readonly string[]>> = {
+    oldestVersions: [WRITTEN, SECOND_WRITTEN],
+    newestVersions: [WRITTEN, SECOND_WRITTEN, utilAt(UD2)],
+    oldestFiles: [WRITTEN, SECOND_WRITTEN],
+  };
+
+  for (const order of ['oldestVersions', 'newestVersions', 'oldestFiles'] as const) {
+    it(`keeps both versions written while the check was pending under ${order}`, async () => {
+      const h = harness({ settings: limited(3000, order) });
+      seed(h, mainAt(M0));
+      seed(h, utilAt(U1));
+      seed(h, utilAt(UD2));
+      await twoSavesOneCheck(h);
+      assert.equal(h.trims.length, 1, 'setup: no trim ran');
+      assert.deepEqual(alphaFiles(h), [...LEFT[order]].sort());
+    });
+  }
+});
+
+describe('HistoryCore: a size check and the end of the window (deactivate)', () => {
+  it('lets flushHeld resolve and dispose return while a first size measure is held', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    await withLibHeld(h, async (gate) => {
+      track(save(h, SRC));
+      await measureHeld(gate);
+      const flushed = track(h.core.flushHeld());
+      await until(flushed.done, 'flushHeld while a size measure was held', TURNS);
+      h.core.dispose();
+    });
+  });
+
+  it('trims nothing and reports nothing when a measure held over flushHeld and dispose ends', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    await withLibHeld(h, async (gate) => {
+      track(save(h, SRC));
+      await measureHeld(gate);
+      const flushed = track(h.core.flushHeld());
+      await until(flushed.done, 'flushHeld while a size measure was held', TURNS);
+      h.core.dispose();
+    });
+    const idle = track(h.core.whenIdle());
+    await until(idle.done, 'whenIdle once the held measure ended after dispose', TURNS);
+    assert.deepEqual(alphaFiles(h), [...[M1, M2, M3].map(mainAt), WRITTEN, ...[U1, U2].map(utilAt)].sort());
+    assert.deepEqual(h.trims, []);
+  });
+
+  it('starts no size check for the held version flushHeld writes', async () => {
+    const h = harness({ settings: limited(0, 'oldestVersions', { mergeWindow: 60 }) });
+    seedFive(h);
+    savedVersion(await save(h, SRC));
+    h.now = NOW + 5 * SECOND;
+    const held = await save(h, SRC, 1000, 'x', { time: NOW + 5 * SECOND });
+    assert.equal(held.saved, false, 'setup: the second save was not held');
+    // Over the limit from here on: only a check the flushed write set off would list the project.
+    h.settings = { ...h.settings, ...limited(5000, 'oldestVersions', { mergeWindow: 60 }) };
+    h.fs.clearCalls();
+    await h.core.flushHeld();
+    await h.core.whenIdle();
+    assert.equal(h.fs.isFile(mainAt(stamp(2026, 12, 4, 12, 0, 5))), true, 'setup: flushHeld did not write the held version');
+    assert.equal(libListings(h), 0);
+    assert.deepEqual(h.trims, []);
+  });
+});
+
+describe('HistoryCore: a storage switch while a size check is pending', () => {
+  /** alpha's storage root in folder mode, under the default storage folder. */
+  const FOLDER_ROOT = `${FALLBACK}/alpha-${ALPHA_HASH}`;
+
+  /**
+   * seedFive and a save of main.ts over a 5000-byte limit; while the size measure of that save is held at alpha's lib
+   * folder, storage switches to folder mode without a move. Then the measure goes on, and whenIdle resolves.
+   */
+  async function switchedWhileHeld(h: Harness): Promise<void> {
+    seedFive(h);
+    await withLibHeld(h, async (gate) => {
+      track(save(h, SRC));
+      await measureHeld(gate);
+      h.settings = { ...h.settings, storageMode: 'folder' };
+      const switched = track(h.core.applyStorageSettings(false));
+      await until(switched.done, 'the switch to folder mode while a size measure was held', TURNS);
+    });
+    await h.core.whenIdle();
+  }
+
+  it('trims nothing in the old root after the switch', async () => {
+    const h = harness({ settings: limited(5000) });
+    await switchedWhileHeld(h);
+    assert.deepEqual(alphaFiles(h), [...[M1, M2, M3].map(mainAt), WRITTEN, ...[U1, U2].map(utilAt)].sort());
+  });
+
+  it('reports no trim of the old root after the switch', async () => {
+    const h = harness({ settings: limited(5000) });
+    await switchedWhileHeld(h);
+    assert.deepEqual(h.trims, []);
+  });
+
+  it('measures the new root on its own on a later save there, without the old root over the limit', async () => {
+    const h = harness({ settings: limited(5000) });
+    await switchedWhileHeld(h);
+    const seeded = [U1, stamp(2026, 12, 2, 9), stamp(2026, 12, 3, 9), stamp(2026, 12, 3, 13)].map((timestamp) => `${FOLDER_ROOT}/lib/util_${timestamp}.ts`);
+    for (const versionPath of seeded) {
+      seed(h, versionPath);
+    }
+    h.fs.clearCalls();
+    h.now = NOW + SECOND;
+    // 4000 bytes and this save: exactly at the limit in the new root, while the old root holds 6000.
+    const outcome = savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
+    assert.ok(outcome.version.versionPath.startsWith(`${FOLDER_ROOT}/`), `setup: saved to ${outcome.version.versionPath}`);
+    assert.equal(libListings(h, `${FOLDER_ROOT}/lib`), 1, 'the save did not measure the new root');
+    assert.deepEqual(h.trims, []);
+  });
+});
+
+describe('HistoryCore: the change event after a size trim', () => {
+  it('names every source file the trim removed versions of', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
+    // Under oldestVersions the trim removes main.ts at M1 and util.ts at U1; the save itself touched main.ts only.
+    assert.equal(h.trims.length, 1, 'setup: no trim ran');
+    const naming = h.changes.filter((change) => change.sourcePaths?.includes(LIB) === true);
+    assert.deepEqual(
+      naming.map((change) => [...(change.sourcePaths ?? [])].sort()),
+      [[LIB, SRC].sort()],
+      JSON.stringify(h.changes),
+    );
+  });
+});
+
+describe('HistoryCore: a project with two roots after a move that stopped part way', () => {
+  const NEXT = '/data2';
+  const FROM_ROOT = `${DATA}/alpha-${ALPHA_HASH}`;
+  const TO_ROOT = `${NEXT}/alpha-${ALPHA_HASH}`;
+  /** main.ts at M1, M2 and M3 in December's zip: the same zip at both places of the move. */
+  const ITEMS = [M1, M2, M3].map((timestamp, index) => ({ name: `src/main_${timestamp}.ts`, data: noise(41 + index, 1000) }));
+
+  /** A journal of a move from /data to /data2 that started on alpha's root and stopped: alpha has a root at both. */
+  function stoppedMove(): MoveJournalPort {
+    const state = new Map<string, unknown>([
+      [STATE_KEYS.pendingStorageMove, { previous: { mode: 'folder', folder: DATA }, next: { mode: 'folder', folder: NEXT }, done: [], started: [ALPHA.root] }],
+    ]);
+    return {
+      read: (): unknown => state.get(STATE_KEYS.pendingStorageMove),
+      write: (value: unknown): Promise<void> => {
+        state.set(STATE_KEYS.pendingStorageMove, value);
+        return Promise.resolve();
+      },
+    };
+  }
+
+  it('trims nothing on a save when only the zip counted at both roots takes the project over the limit', async () => {
+    const folderMode: Partial<StoreSettings> = { storageMode: 'folder', storageFolder: NEXT };
+    const h = harness({ settings: limited(0, 'oldestVersions', folderMode), archive: true, moveJournal: stoppedMove() });
+    for (const root of [FROM_ROOT, TO_ROOT]) {
+      h.fs.writeOutside(`${root}/project.json`, JSON.stringify(ALPHA, null, 2) + '\n');
+      h.archive.plant(`${root}/history-2026-12.zip`, ITEMS);
+    }
+    const zip = sizeOf(h, `${FROM_ROOT}/history-2026-12.zip`);
+    // One zip and the save fit under the limit; the zip counted twice does not.
+    h.settings = { ...h.settings, ...limited(zip + 2000, 'oldestVersions', folderMode) };
+    const roots = h.core.storageRoots();
+    assert.ok(roots.includes(FROM_ROOT) && roots.includes(TO_ROOT), `setup: alpha does not have both roots: ${JSON.stringify(roots)}`);
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(49, 500) }));
+    await h.core.whenIdle();
+    assert.deepEqual(h.trims, []);
+    for (const root of [FROM_ROOT, TO_ROOT]) {
+      const names = (await h.archive.names(`${root}/history-2026-12.zip`)) ?? [];
+      assert.deepEqual(
+        ITEMS.map((item) => item.name).filter((name) => !names.includes(name)),
+        [],
+        `versions gone from ${root}`,
+      );
+    }
+  });
+});
+
+describe('HistoryCore: no new size pass within SIZE_REFRESH_MS after a pass that ended over the limit', () => {
+  /** Two more saves of main.ts, 10 and 20 seconds after NOW, each waited out. */
+  async function twoMoreSaves(h: Harness): Promise<void> {
+    for (const [offset, fill] of [
+      [10, 'x'],
+      [20, 'y'],
+    ] as const) {
+      h.now = NOW + offset * SECOND;
+      savedVersion(await save(h, SRC, 1000, fill));
+      await h.core.whenIdle();
+    }
+  }
+
+  it('lists the project no more after a trim that may not write the zips holding what it would remove', async () => {
+    const h = harness({ settings: limited(3000), archive: { mayWriteArchives: () => false } });
+    h.archive.plant(DECEMBER, [
+      { name: `src/main_${M1}.ts`, data: noise(51, 1000) },
+      { name: `lib/util_${U1}.ts`, data: noise(52, 1000) },
+      { name: `src/main_${M2}.ts`, data: noise(53, 1000) },
+      { name: `src/main_${M3}.ts`, data: noise(54, 1000) },
+      { name: `lib/util_${U2}.ts`, data: noise(55, 1000) },
+    ]);
+    // A plain version in lib, newer than every archived one, so the trim picks only archived versions.
+    seed(h, utilAt(stamp(2026, 12, 3, 12)), 100);
+    savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
+    assert.ok(libListings(h) >= 1, 'setup: the first save did not measure the project');
+    assert.ok((await h.core.measureProject(ALPHA)).liveBytes > 3000, 'setup: the project got under the limit');
+    h.fs.clearCalls();
+    await twoMoreSaves(h);
+    assert.equal(libListings(h), 0);
+  });
+
+  it('lists the project no more after a trim that failed with an error', async () => {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    // The first listing of lib (the measure) works; the next one, inside the trim, fails.
+    const original = h.fs.readDirectory.bind(h.fs);
+    let libLooks = 0;
+    h.fs.readDirectory = async (folderPath: string) => {
+      if (folderPath === LIB_DIR) {
+        libLooks += 1;
+        if (libLooks === 2) {
+          throw new Error(`EIO: injected listing failure: ${folderPath}`);
+        }
+      }
+      return original(folderPath);
+    };
+    savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
+    assert.ok(libLooks >= 2, 'setup: the trim did not list lib a second time');
+    assert.ok(h.log.warnings.length >= 1, 'setup: the failed trim logged nothing');
+    h.fs.clearCalls();
+    await twoMoreSaves(h);
+    assert.equal(libListings(h), 0);
+  });
+});
+
+describe('HistoryCore: what the size check adds for a save that retention offsets', () => {
+  it('measures the project once over ten same-size saves of a file at maxVersionsPerFile, just under the limit', async () => {
+    const h = harness({ settings: limited(4500, 'oldestVersions', { maxVersionsPerFile: 3 }) });
+    for (const timestamp of [M1, M2, M3]) {
+      seed(h, mainAt(timestamp));
+    }
+    seed(h, utilAt(U1));
+    // Each save writes 1000 bytes and retention drops a 1000-byte version: the project stays at 4000 bytes.
+    for (let index = 0; index < 10; index++) {
+      h.now = NOW + index * SECOND;
+      savedVersion(await save(h, SRC, 1000, String.fromCharCode(97 + index)));
+      await h.core.whenIdle();
+      if (index === 0) {
+        assert.ok(libListings(h) >= 1, 'setup: the first save did not measure the project');
+        h.fs.clearCalls();
+      }
+    }
+    assert.equal(alphaFiles(h).length, 4, 'setup: retention did not keep three versions of main.ts');
+    assert.equal(libListings(h), 0);
+  });
+});
+
+describe('HistoryCore: the held write at the end of a merge window', () => {
+  it('sets off a size check like a save, and the project is trimmed', async () => {
+    const h = harness({ settings: limited(0, 'oldestVersions', { mergeWindow: 60 }) });
+    seedFive(h);
+    savedVersion(await save(h, SRC));
+    h.now = NOW + 5 * SECOND;
+    const held = await save(h, SRC, 1000, 'x', { time: NOW + 5 * SECOND });
+    assert.equal(held.saved, false, 'setup: the second save was not held');
+    // Over the limit from here on; the first save, written under no limit, set off no check.
+    h.settings = { ...h.settings, ...limited(5000, 'oldestVersions', { mergeWindow: 60 }) };
+    await h.timers.advanceTo(NOW + 60 * SECOND);
+    await h.core.whenIdle();
+    assert.equal(h.fs.isFile(mainAt(stamp(2026, 12, 4, 12, 0, 5))), true, 'setup: the window end did not write the held version');
+    assert.equal(h.trims.length, 1);
   });
 });
 

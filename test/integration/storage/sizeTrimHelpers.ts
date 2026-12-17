@@ -5,15 +5,32 @@ import * as assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { workspace } from 'vscode';
-import { CONFIG_SECTION } from '../../../src/constants';
-import type { HistoryStore, StorageTrim } from '../../../src/contracts';
+import { extensions, workspace } from 'vscode';
+import { CONFIG_SECTION, EXTENSION_ID } from '../../../src/constants';
+import type { HistoryKeeperApi, HistoryStore, StorageTrim } from '../../../src/contracts';
 import { parseArchiveFileName } from '../../../src/core/archive/names';
 import type { HooksTestHooks } from '../../../src/hooks';
 import type { Version } from '../../../src/model';
 import { commandFile, uniqueName, userSetting, writeToTempFolder } from '../commands/helpers';
 import { type Cleanup, waitFor } from '../hooks/helpers';
-import { archiveFilesIn } from './archiveHelpers';
+import { archiveFilesIn, storeIdleOnce } from './archiveHelpers';
+
+/** The extension's api, activated: the storage test hooks are under `api.test.storage`. */
+export async function extensionApi(): Promise<HistoryKeeperApi> {
+  const extension = extensions.getExtension<HistoryKeeperApi>(EXTENSION_ID);
+  assert.ok(extension, 'extension not found');
+  return extension.activate();
+}
+
+/**
+ * Waits until the size check a save scheduled has run: section B idle, then the storage test hook `idle()`
+ * (`store.whenIdle()`), which waits for the tracked size check and the trim it queued. A save resolves before its size
+ * check runs, so a test that asserts a trim, or its absence, after a save waits here first.
+ */
+export async function untilSizeChecked(hooks: HooksTestHooks): Promise<void> {
+  await hooks.idle();
+  await storeIdleOnce(await extensionApi());
+}
 
 /** The small limit the tests set: 0.05 MB, about 51 KB. */
 export const LIMIT_MB = 0.05;
@@ -139,6 +156,8 @@ export async function seedTrimScene(cleanup: Cleanup, store: HistoryStore, hooks
     const expected = LAYOUT.filter(([seededFile]) => seededFile === file).length;
     assert.equal((await store.listVersions(sources[file])).length, expected, `setup: the store doesn't list the ${expected} seeded versions of ${file}`);
   }
+  // The size checks the seeding saves scheduled run under `seedLimitMB`, not under a limit the test sets next.
+  await untilSizeChecked(hooks);
   return { root, sources, seeded, start };
 }
 
