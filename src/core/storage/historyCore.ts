@@ -208,12 +208,14 @@ interface RemovalReport {
   readonly removed: number;
   /** An archive was busy (its lock, a clash with another window, a moved file): a later try may work. */
   readonly heldBack: boolean;
+  /** The busy archives: the rest of the pass leaves them alone, so a lock is tried once a pass. */
+  readonly heldBackArchives: readonly string[];
   /** Archives that can't be rewritten because they are full: their versions stay, and a trim picks others. */
   readonly fullArchives: readonly string[];
 }
 
 /** What a `removeVersions` of no versions gives. */
-const NOTHING_DROPPED: RemovalReport = { removed: 0, heldBack: false, fullArchives: [] };
+const NOTHING_DROPPED: RemovalReport = { removed: 0, heldBack: false, heldBackArchives: [], fullArchives: [] };
 
 /** What the size messages of the log call the history of `project`: its name, or `_external`. */
 function historyName(project: ProjectInfo | undefined): string {
@@ -326,7 +328,9 @@ export class HistoryCore {
   private readonly rootSizes = new RootSizes(() => this.now());
   /** The size check pending for each project (`project.root`, or `_external`): a save while one is pending joins it. */
   private readonly sizeChecks = new SizeChecks();
-  /** The lines about a size trim that took nothing or skipped a full archive, already said: `<project key>\0<reason>`. */
+  /** The archives a size trim found full, per project key, as they looked then: a trim leaves them alone until they change. */
+  private readonly fullArchives = new Map<string, Map<string, { readonly size: number; readonly mtime: number }>>();
+  /** The lines about a size trim that took nothing, already said: `<project key>\0<reason>`. */
   private readonly trimNotes = new Set<string>();
   /** Whether the debug line about a drain or a dispose was written since the last drain began. */
   private drainNoted = false;
@@ -1006,7 +1010,9 @@ export class HistoryCore {
   /**
    * Picks the versions to take for `needed` bytes and removes them. An archive that answers `full` can't be rewritten:
    * its versions are left out and the rest of the project is picked again in the same pass, until the target is reached
-   * or nothing is left to pick. One info line names each such archive.
+   * or nothing is left to pick. The same goes for an archive another window holds locked: its lock is tried once a pass.
+   * A full archive is remembered per project by its path, size and mtime, so later passes leave it out up front, without a
+   * lock, until it changes. One info line, after the pass, names each full archive found in it.
    */
   private async takeVersions(
     project: ProjectInfo | undefined,
@@ -1018,41 +1024,91 @@ export class HistoryCore {
     const key = project?.root ?? EXTERNAL_FOLDER;
     const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
     const protectedPaths = new Set(typeof keep === 'string' ? [keep] : (keep ?? []));
-    const fullArchives = new Set<string>();
+    /** The archives left out of this pass: full ones, known or found now, and busy ones. */
+    const leftOut = new Set<string>();
+    const foundFull: string[] = [];
     const archivesOf = new Map<string, string>();
     const asked: Version[] = [];
     let removed = 0;
     let heldBack = false;
     let want = needed;
-    for (;;) {
+    let pick: SizeTrimPick;
+    for (let round = 0; ; round++) {
       const { files, archives } = await this.sizedFilesOf(project, roots);
       archives.forEach((archivePath, versionPath) => archivesOf.set(versionPath, archivePath));
-      const pick = selectSizeTrim(files, settings.storageTrimOrder, want, protectedPaths);
-      const result = pick.drop.length === 0 ? NOTHING_DROPPED : await this.removeVersions(pick.drop, true, 'drop', keep === undefined ? {} : { keepPath: keep });
-      removed += result.removed;
-      heldBack = heldBack || result.heldBack;
-      asked.push(...pick.drop);
-      const newlyFull = result.fullArchives.filter((archivePath) => !fullArchives.has(archivePath));
-      if (newlyFull.length === 0) {
-        return { removed, heldBack, pick, touchedArchives: this.archivesOfVersions(asked, archivesOf, fullArchives), sourcePaths: [...new Set(asked.map((version) => version.sourcePath))] };
-      }
-      for (const archivePath of newlyFull) {
-        fullArchives.add(archivePath);
-        if (this.firstNote(key, `full ${archivePath}`)) {
-          this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone and took versions from the rest.`);
-        }
+      const protect = (archivePath: string): void => {
+        leftOut.add(archivePath);
         for (const [versionPath, owner] of archives) {
           if (owner === archivePath) {
             protectedPaths.add(versionPath);
           }
         }
+      };
+      if (round === 0) {
+        (await this.knownFullArchives(key, new Set(archives.values()))).forEach(protect);
+      }
+      pick = selectSizeTrim(files, settings.storageTrimOrder, want, protectedPaths);
+      const result = pick.drop.length === 0 ? NOTHING_DROPPED : await this.removeVersions(pick.drop, true, 'drop', keep === undefined ? {} : { keepPath: keep });
+      removed += result.removed;
+      heldBack = heldBack || result.heldBack;
+      asked.push(...pick.drop);
+      const newlyFull = result.fullArchives.filter((archivePath) => !leftOut.has(archivePath));
+      // A busy archive is left out for the rest of the pass, the compaction after it included: its lock is tried once.
+      result.heldBackArchives.filter((archivePath) => !leftOut.has(archivePath)).forEach(protect);
+      if (newlyFull.length === 0) {
+        break;
+      }
+      for (const archivePath of newlyFull) {
+        foundFull.push(archivePath);
+        await this.rememberFull(key, archivePath);
+        protect(archivePath);
       }
       // Pick again from what is left: what the trim freed so far is out of the target.
       want = bytesToFree(sumOf(await this.measureRoots(roots), 'live'), limitBytes);
       if (want === 0) {
-        return { removed, heldBack, pick, touchedArchives: this.archivesOfVersions(asked, archivesOf, fullArchives), sourcePaths: [...new Set(asked.map((version) => version.sourcePath))] };
+        break;
       }
     }
+    for (const archivePath of foundFull) {
+      if (removed > 0) {
+        this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone and took versions from the rest.`);
+      } else {
+        this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone, and nothing else could be taken.`);
+      }
+    }
+    return { removed, heldBack, pick, touchedArchives: this.archivesOfVersions(asked, archivesOf, leftOut), sourcePaths: [...new Set(asked.map((version) => version.sourcePath))] };
+  }
+
+  /**
+   * The archives of `candidates` that this window knows to be full for the project `key` and that look as they did when
+   * they were found full (same size and mtime). One that changed or is gone is forgotten: the trim tries it again.
+   */
+  private async knownFullArchives(key: string, candidates: ReadonlySet<string>): Promise<string[]> {
+    const known = this.fullArchives.get(key);
+    const still: string[] = [];
+    for (const [archivePath, seen] of [...(known ?? [])]) {
+      if (!candidates.has(archivePath)) {
+        continue;
+      }
+      const stat = await this.fs.stat(archivePath);
+      if (stat !== undefined && stat.size === seen.size && stat.mtime === seen.mtime) {
+        still.push(archivePath);
+      } else {
+        known?.delete(archivePath);
+      }
+    }
+    return still;
+  }
+
+  /** Remembers that `archivePath` was full for the project `key` as it looks now. */
+  private async rememberFull(key: string, archivePath: string): Promise<void> {
+    const stat = await this.fs.stat(archivePath);
+    if (stat === undefined) {
+      return;
+    }
+    const known = this.fullArchives.get(key) ?? new Map<string, { size: number; mtime: number }>();
+    known.set(archivePath, { size: stat.size, mtime: stat.mtime });
+    this.fullArchives.set(key, known);
   }
 
   /** The archives that hold `versions`, less `skip`: the ones a trim touched and may compact. */
@@ -1886,6 +1942,7 @@ export class HistoryCore {
         // The held versions written above may have set off a check on the old roots.
         this.sizeChecks.cancelAll('storageMoved');
         this.rootSizes.clearStuck();
+        this.fullArchives.clear();
         // A move that stopped part way changed where roots sit all the same.
         this.deps.notify({});
       }
@@ -2059,6 +2116,7 @@ export class HistoryCore {
     this.journal = undefined;
     // A project whose move stopped part way was left alone (backed off): once the move ends it is looked at again.
     this.rootSizes.clearStuck();
+    this.fullArchives.clear();
     try {
       await this.deps.moveJournal?.write(undefined);
     } catch (error) {
@@ -2930,7 +2988,7 @@ export class HistoryCore {
     { keepPath, skippedBefore = 0 }: { keepPath?: KeepPaths; skippedBefore?: number } = {},
   ): Promise<RemovalReport> {
     const dirs = new Set<string>();
-    let heldBack = false;
+    const heldBackArchives: string[] = [];
     const fullArchives: string[] = [];
     const store = this.archiveStore;
     const archived = new Map<string, Set<string>>();
@@ -2993,7 +3051,9 @@ export class HistoryCore {
         const twinNames = twinEntries.get(archivePath);
         const result = await store.removeEntries(archivePath, [...listed, ...(twinNames?.keys() ?? [])], mode, twinNames);
         removed += Math.min(result.removed, listed.size);
-        heldBack = heldBack || result.heldBack === true;
+        if (result.heldBack === true) {
+          heldBackArchives.push(archivePath);
+        }
         if (result.full === true) {
           fullArchives.push(archivePath);
         }
@@ -3016,7 +3076,7 @@ export class HistoryCore {
         await removeEmptyFolders(this.folderDeps, dir, root);
       }
     }
-    return { removed, heldBack, fullArchives };
+    return { removed, heldBack: heldBackArchives.length > 0, heldBackArchives, fullArchives };
   }
 
   /**

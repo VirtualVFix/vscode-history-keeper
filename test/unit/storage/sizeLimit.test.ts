@@ -1553,8 +1553,8 @@ describe('HistoryCore: a size trim and a full archive', () => {
   /**
    * November's zip with main.ts at Nov 10, 11 and 12, locked by another window, plain util.ts at U1 and U2, and, with
    * `withFull`, the full October zip with the older versions. A save at NOW takes the project over a 4000-byte limit, so
-   * the first pick reaches into November's zip (after October's, when it is there). The createExclusive calls on
-   * November's lock over that pass.
+   * the first pick reaches into November's zip (after October's, when it is there). The number of tries to lock
+   * November's zip over that pass.
    */
   async function novemberLockTries(withFull: boolean): Promise<number> {
     const h = smallArchives('oldestVersions');
@@ -1566,15 +1566,31 @@ describe('HistoryCore: a size trim and a full archive', () => {
     seed(h, utilAt(U2));
     h.settings = { ...h.settings, ...limited(4000, 'oldestVersions') };
     h.archive.plantLock(NOVEMBER);
+    // One try polls createExclusive as often as real time allows, but writes the same owner token on every poll, and the
+    // fake host hands out a new token per try: the distinct tokens count the tries.
+    const files = h.archive.files;
+    const create = files.createExclusive.bind(files);
+    const tokens = new Set<string>();
+    files.createExclusive = async (filePath, data) => {
+      if (filePath === lockPathOf(NOVEMBER) && data !== undefined) {
+        tokens.add(ownerTokenOf(data));
+      }
+      return create(filePath, data);
+    };
     savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(104, 1000) }));
     await h.core.whenIdle();
-    return h.archive.files.callsOf('createExclusive').filter((call) => call.path === lockPathOf(NOVEMBER)).length;
+    return tokens.size;
+  }
+
+  /** The token in the owner record a lock try writes, or '' when the bytes hold none. */
+  function ownerTokenOf(data: Uint8Array): string {
+    const owner: unknown = JSON.parse(new TextDecoder().decode(data));
+    return typeof owner === 'object' && owner !== null && 'token' in owner && typeof owner.token === 'string' ? owner.token : '';
   }
 
   it('tries a locked zip once in a pass that also met a full zip', async () => {
-    const once = await novemberLockTries(false);
-    assert.ok(once > 0, 'setup: a pass without the full zip did not try the locked one');
-    assert.equal(await novemberLockTries(true), once, `one try of the lock makes ${once} createExclusive call(s)`);
+    assert.equal(await novemberLockTries(false), 1, 'setup: a pass without the full zip did not try the locked zip exactly once');
+    assert.equal(await novemberLockTries(true), 1);
   });
 });
 
