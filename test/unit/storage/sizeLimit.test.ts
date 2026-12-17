@@ -37,26 +37,8 @@ import { gateFolderLooks, settleLonger, type FolderGate } from './intakeFakes';
 /** `storage.maxSizeMB` counts megabytes of 1024 x 1024 bytes, as `maxFileSizeMB` does. */
 const MB = 1024 * 1024;
 
-/** Every operation of the archive port, for a look at all the calls made on one archive. */
-const ALL_ARCHIVE_OPS: readonly ArchiveOp[] = [
-  'openRead',
-  'openWrite',
-  'createExclusive',
-  'stamp',
-  'readSmall',
-  'rename',
-  'link',
-  'unlink',
-  'touch',
-  'list',
-  'syncFolder',
-  'read',
-  'write',
-  'truncate',
-  'sync',
-  'fstat',
-  'close',
-];
+/** The archive port's operations that take a lock or change a file: what a trim does to a zip, and a save's reads don't. */
+const LOCK_OR_WRITE_OPS: readonly ArchiveOp[] = ['createExclusive', 'openWrite', 'link', 'unlink', 'rename'];
 
 /** The `storage.maxSizeMB` that stands for `bytes` bytes. Exact: the divisor is a power of two. */
 function mbFor(bytes: number): number {
@@ -1357,9 +1339,14 @@ describe('HistoryCore: a size trim that removes nothing because the zip is locke
     return h.log.infos.filter((line) => line.includes('removed nothing: the archives') && line.includes('are busy'));
   }
 
-  /** Every call of the archive port on November's zip or a file next to it named after it (its lock among them). */
-  function novemberCalls(h: ArchiveHarness): ArchiveCall[] {
-    return h.archive.files.callsOf(...ALL_ARCHIVE_OPS).filter((call) => call.path.startsWith(NOVEMBER) || (call.to?.startsWith(NOVEMBER) ?? false));
+  /**
+   * The lock and write calls of the archive port on November's zip or a file next to it named after it (its lock among
+   * them): what a trim retry does. A save's own read of the zip's directory (a `stamp`) doesn't count.
+   */
+  function novemberLockOrWriteCalls(h: ArchiveHarness): ArchiveCall[] {
+    return h.archive.files
+      .callsOf(...LOCK_OR_WRITE_OPS)
+      .filter((call) => call.path.startsWith(NOVEMBER) || (call.to?.startsWith(NOVEMBER) ?? false));
   }
 
   // The next save comes past the 30 s a held-back trim waits before it is tried again.
@@ -1379,7 +1366,7 @@ describe('HistoryCore: a size trim that removes nothing because the zip is locke
     assert.deepEqual(h.trims, [], 'setup: a trim was reported while the zip was locked');
     h.archive.files.clearCalls();
     await saveAt(h, NOW + 5 * SECOND, 65);
-    assert.deepEqual(novemberCalls(h), [], 'the save 5 s after a held-back trim reached the locked zip');
+    assert.deepEqual(novemberLockOrWriteCalls(h), [], 'the save 5 s after a held-back trim tried the locked zip again');
     h.fs.deleteOutside(lockPathOf(NOVEMBER));
     await saveAt(h, NOW + 31 * SECOND, 66);
     assert.equal(h.trims.length, 1, 'no trim on the save 31 s after the held-back one, once the lock was released');

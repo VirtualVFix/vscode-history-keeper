@@ -141,8 +141,10 @@ export interface Removal {
   readonly removed: number;
   readonly removedNames: readonly string[];
   readonly compact: boolean;
-  /** A `drop` that the archive's lock, a clash with another window, a moved file or a full part held back: it clears by itself. */
+  /** A `drop` that the archive's lock, a clash with another window or a moved file held back: it clears by itself. */
   readonly heldBack?: boolean;
+  /** A `drop` that a full archive refused: it can't be rewritten, and tries again won't change that. */
+  readonly full?: boolean;
 }
 
 /** `WriteDone` of a removal, with the version entries it removed. */
@@ -158,6 +160,9 @@ const NOTHING_REMOVED: Removal = { removed: 0, removedNames: [], compact: false 
 
 /** What a removal gives when the archive was busy: nothing removed, and a later try may work. */
 const HELD_BACK: Removal = { ...NOTHING_REMOVED, heldBack: true };
+
+/** What a removal gives when the archive is full: nothing removed. */
+const REFUSED_AS_FULL: Removal = { ...NOTHING_REMOVED, full: true };
 
 /**
  * The plain copy of an archived version, as the store looked at it: where it is, and the size and CRC-32 of its bytes and
@@ -1126,7 +1131,10 @@ export class ArchiveStore {
         throw error;
       }
       this.leftForLater(archivePath, error);
-      const clearsByItself = error.kind === 'lockTimeout' || error.kind === 'conflict' || error.kind === 'moved' || error.kind === 'full';
+      if (error.kind === 'full') {
+        return REFUSED_AS_FULL;
+      }
+      const clearsByItself = error.kind === 'lockTimeout' || error.kind === 'conflict' || error.kind === 'moved';
       return clearsByItself ? HELD_BACK : NOTHING_REMOVED;
     }
   }

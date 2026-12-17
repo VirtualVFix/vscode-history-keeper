@@ -92,7 +92,7 @@ import { exceedsSizeLimit, newestFirst, selectPurge, sizeLimitBytes } from './ru
 import { deleteIfFile } from './safeDelete';
 import { MAX_SIDECAR_BYTES, needsSidecar, serializeSidecar } from './sidecar';
 import { SizeChecks, type SizeCheck } from './sizeChecks';
-import { bytesToFree, isKept, selectSizeTrim, type KeepPaths, type SizedFile } from './sizeTrim';
+import { bytesToFree, isKept, selectSizeTrim, type KeepPaths, type SizedFile, type SizeTrimPick } from './sizeTrim';
 import { buildVersion, readMeta, versionsInEntries, walkVersions, withMeta, type FolderDeps } from './versionFolder';
 import { ArchiveUnpacker, emptyTally } from './unpack';
 import { foldFolder } from './volume';
@@ -202,6 +202,18 @@ interface TrimResult {
 
 /** A size trim that removed nothing. */
 const NOTHING_TRIMMED: TrimResult = { removed: 0, sourcePaths: [] };
+
+/** What `removeVersions` says: how many versions went, and which archives held a removal back or were full. */
+interface RemovalReport {
+  readonly removed: number;
+  /** An archive was busy (its lock, a clash with another window, a moved file): a later try may work. */
+  readonly heldBack: boolean;
+  /** Archives that can't be rewritten because they are full: their versions stay, and a trim picks others. */
+  readonly fullArchives: readonly string[];
+}
+
+/** What a `removeVersions` of no versions gives. */
+const NOTHING_DROPPED: RemovalReport = { removed: 0, heldBack: false, fullArchives: [] };
 
 /** What the size messages of the log call the history of `project`: its name, or `_external`. */
 function historyName(project: ProjectInfo | undefined): string {
@@ -314,8 +326,10 @@ export class HistoryCore {
   private readonly rootSizes = new RootSizes(() => this.now());
   /** The size check pending for each project (`project.root`, or `_external`): a save while one is pending joins it. */
   private readonly sizeChecks = new SizeChecks();
-  /** Why the last size trim of each project took nothing, by project key: its line is said once until that changes. */
-  private readonly trimNotes = new Map<string, string>();
+  /** The lines about a size trim that took nothing or skipped a full archive, already said: `<project key>\0<reason>`. */
+  private readonly trimNotes = new Set<string>();
+  /** Whether the debug line about a drain or a dispose was written since the last drain began. */
+  private drainNoted = false;
   /** The version window of each source file that has one open, by `windowKey` of its path. A file that isn't here is idle. */
   private readonly windows = new Map<string, FileWindow>();
   private windowSerial = 0;
@@ -554,6 +568,7 @@ export class HistoryCore {
     // The drain must not wait behind a long migration: batches that haven't started yet don't, and the one running ends
     // when it does (`dispose` follows and cuts its lock waits short).
     this.flushing += 1;
+    this.drainNoted = false;
     // A size check never extends the drain: the measure stops at its next step and the trim is not queued.
     this.sizeChecks.cancelAll('stopping');
     try {
@@ -767,19 +782,18 @@ export class HistoryCore {
     // Before the early return: a trim queued before a drain still runs, and it must keep what a save of the drain wrote.
     const key = loc.project?.root ?? EXTERNAL_FOLDER;
     const joined = this.sizeChecks.join(key, writtenPath, loc.storageRoot, netBytes);
-    const name = historyName(loc.project);
     if (this.disposed || this.flushing > 0) {
-      this.deps.log.debug(`Size check for ${name} not set off: the store is ${this.disposed ? 'disposed' : 'draining'}.`);
+      // Once per drain, not once per held write it lands.
+      if (!this.drainNoted) {
+        this.drainNoted = true;
+        this.deps.log.debug(`Size check for ${historyName(loc.project)} not set off: the store is ${this.disposed ? 'disposed' : 'draining'}.`);
+      }
       return;
     }
-    if (joined) {
-      this.deps.log.debug(`Size check for ${name}: the save joined the one pending.`);
-    } else if (this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB, storageTrimOrder)) {
+    if (!joined && this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB, storageTrimOrder)) {
       const check = this.sizeChecks.start(key, writtenPath);
       // Counted by `whenIdle` from here on. `runSizeCheck` catches everything, so nothing is left to handle.
       void this.tracked(() => this.runSizeCheck(key, loc.project, check));
-    } else {
-      this.deps.log.debug(`Size check for ${name} not due: the size known is under the limit, or the last pass is still waiting.`);
     }
   }
 
@@ -826,6 +840,7 @@ export class HistoryCore {
       }
       if (bytesToFree(sumOf(sizes, 'live'), taken.limitBytes) === 0) {
         this.recordSizes(sizes, false, taken);
+        this.clearTrimNotes(key);
         // The measure may have listed a folder before a save that joined it wrote there: what those saves left is added back.
         for (const [root, bytes] of check.joinedBytes) {
           this.rootSizes.added(root, bytes);
@@ -834,6 +849,11 @@ export class HistoryCore {
       }
       await this.runQueued(() => this.trimQueued(key, project, check));
     } catch (error) {
+      if (check.cancelled) {
+        // The measure was read against roots that have since moved or been drained: its failure says nothing of the new ones.
+        this.deps.log.debug(`Size check for ${name} failed after it was called off, and says nothing more: ${errorText(error)}`);
+        return;
+      }
       await this.reportFailedCheck(project, error);
       this.rootSizes.backOff(this.rootsOf(project), taken.limitBytes, taken.order);
     } finally {
@@ -942,53 +962,121 @@ export class HistoryCore {
     const before = await this.measureRoots(roots);
     const needed = bytesToFree(sumOf(before, 'live'), limitBytes);
     const taken = { limitBytes, order: settings.storageTrimOrder };
+    const key = project?.root ?? EXTERNAL_FOLDER;
     if (needed === 0) {
       this.recordSizes(before, false, taken);
+      this.clearTrimNotes(key);
       this.deps.log.debug(`Size trim for ${historyName(project)} found nothing to take: the project is at or under the limit.`);
       return NOTHING_TRIMMED;
     }
-    const { files, archives } = await this.sizedFilesOf(project, roots);
-    const pick = selectSizeTrim(files, settings.storageTrimOrder, needed, keep);
-    const dropped = pick.drop.length === 0 ? { removed: 0, heldBack: false } : await this.removeVersions(pick.drop, true, 'drop', keep === undefined ? {} : { keepPath: keep });
-    const { removed } = dropped;
+    const taking = await this.takeVersions(project, roots, settings, needed, keep);
+    const { removed, pick } = taking;
     let after = removed === 0 ? before : await this.measureRoots(roots);
     if (removed > 0 && sumOf(after, 'disk') > limitBytes) {
       // Dead bytes of the zips the trim touched still count on disk: take them back now, not at the next compaction.
-      await this.compactNow(new Set(pick.drop.flatMap((version) => archives.get(version.versionPath) ?? [])));
+      await this.compactNow(taking.touchedArchives);
       after = await this.measureRoots(roots);
     }
     // A pass that ends over the limit for any reason (nothing left to take, an untrusted folder, a failure) waits before the
-    // next. Not one that took nothing because an archive was busy or full: that clears by itself, so the next save tries again.
+    // next. Not one that took nothing because an archive was busy: that clears by itself, so the next try comes soon.
     const over = sumOf(after, 'live') > limitBytes;
     const stuck = pick.stuck && over;
-    const heldBack = removed === 0 && dropped.heldBack;
+    const heldBack = removed === 0 && taking.heldBack;
     this.recordSizes(after, over && !heldBack, taken);
-    const key = project?.root ?? EXTERNAL_FOLDER;
-    if (removed > 0) {
-      this.trimNotes.delete(key);
-    } else if (heldBack) {
-      this.noteHeldBackTrim(key, project, 'busy');
-    } else if (!stuck) {
-      this.deps.log.debug(`Size trim for ${historyName(project)} removed nothing and isn't stuck: no version was left to take.`);
+    if (heldBack) {
+      this.rootSizes.holdBack(roots);
+    }
+    if (removed > 0 || !over) {
+      this.clearTrimNotes(key);
+    }
+    if (heldBack) {
+      if (this.firstNote(key, 'busy')) {
+        this.deps.log.info(`The size trim of the history of ${historyName(project)} removed nothing: the archives holding its versions are busy (locked by another window). It tries again in a little while.`);
+      }
+    } else if (removed === 0 && !stuck) {
+      this.deps.log.debug(`Size trim for ${historyName(project)} removed nothing and isn't stuck: the removal was refused or left in place.`);
     }
     if (removed === 0 && !stuck) {
       return NOTHING_TRIMMED;
     }
     this.reportTrim({ project, removed, bytes: Math.max(0, sumOf(before, 'live') - sumOf(after, 'live')), limitBytes, stuck }, settings);
-    return { removed, sourcePaths: [...new Set(pick.drop.map((version) => version.sourcePath))] };
+    return { removed, sourcePaths: taking.sourcePaths };
   }
 
   /**
-   * Says once per project and reason that a size trim took nothing because the archives holding its versions were busy
-   * (locked by another window, or full). The next save tries again; the line comes again only when the
-   * reason changes or a trim has taken something in between.
+   * Picks the versions to take for `needed` bytes and removes them. An archive that answers `full` can't be rewritten:
+   * its versions are left out and the rest of the project is picked again in the same pass, until the target is reached
+   * or nothing is left to pick. One info line names each such archive.
    */
-  private noteHeldBackTrim(key: string, project: ProjectInfo | undefined, reason: 'busy'): void {
-    if (this.trimNotes.get(key) === reason) {
-      return;
+  private async takeVersions(
+    project: ProjectInfo | undefined,
+    roots: readonly string[],
+    settings: StoreSettings,
+    needed: number,
+    keep: KeepPaths | undefined,
+  ): Promise<{ removed: number; heldBack: boolean; pick: SizeTrimPick; touchedArchives: ReadonlySet<string>; sourcePaths: string[] }> {
+    const key = project?.root ?? EXTERNAL_FOLDER;
+    const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
+    const protectedPaths = new Set(typeof keep === 'string' ? [keep] : (keep ?? []));
+    const fullArchives = new Set<string>();
+    const archivesOf = new Map<string, string>();
+    const asked: Version[] = [];
+    let removed = 0;
+    let heldBack = false;
+    let want = needed;
+    for (;;) {
+      const { files, archives } = await this.sizedFilesOf(project, roots);
+      archives.forEach((archivePath, versionPath) => archivesOf.set(versionPath, archivePath));
+      const pick = selectSizeTrim(files, settings.storageTrimOrder, want, protectedPaths);
+      const result = pick.drop.length === 0 ? NOTHING_DROPPED : await this.removeVersions(pick.drop, true, 'drop', keep === undefined ? {} : { keepPath: keep });
+      removed += result.removed;
+      heldBack = heldBack || result.heldBack;
+      asked.push(...pick.drop);
+      const newlyFull = result.fullArchives.filter((archivePath) => !fullArchives.has(archivePath));
+      if (newlyFull.length === 0) {
+        return { removed, heldBack, pick, touchedArchives: this.archivesOfVersions(asked, archivesOf, fullArchives), sourcePaths: [...new Set(asked.map((version) => version.sourcePath))] };
+      }
+      for (const archivePath of newlyFull) {
+        fullArchives.add(archivePath);
+        if (this.firstNote(key, `full ${archivePath}`)) {
+          this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone and took versions from the rest.`);
+        }
+        for (const [versionPath, owner] of archives) {
+          if (owner === archivePath) {
+            protectedPaths.add(versionPath);
+          }
+        }
+      }
+      // Pick again from what is left: what the trim freed so far is out of the target.
+      want = bytesToFree(sumOf(await this.measureRoots(roots), 'live'), limitBytes);
+      if (want === 0) {
+        return { removed, heldBack, pick, touchedArchives: this.archivesOfVersions(asked, archivesOf, fullArchives), sourcePaths: [...new Set(asked.map((version) => version.sourcePath))] };
+      }
     }
-    this.trimNotes.set(key, reason);
-    this.deps.log.info(`The size trim of the history of ${historyName(project)} removed nothing: the archives holding its versions are busy (locked by another window, or full). The next save tries again.`);
+  }
+
+  /** The archives that hold `versions`, less `skip`: the ones a trim touched and may compact. */
+  private archivesOfVersions(versions: readonly Version[], archivesOf: ReadonlyMap<string, string>, skip: ReadonlySet<string>): Set<string> {
+    return new Set(versions.flatMap((version) => archivesOf.get(version.versionPath) ?? []).filter((archivePath) => !skip.has(archivePath)));
+  }
+
+  /** Whether the line for `reason` of the project `key` is due: false when it was said and the project's notes are not cleared yet. */
+  private firstNote(key: string, reason: string): boolean {
+    const id = `${key}\0${reason}`;
+    if (this.trimNotes.has(id)) {
+      return false;
+    }
+    this.trimNotes.add(id);
+    return true;
+  }
+
+  /** Forgets the lines said about the size trims of one project: its next episode says them again. */
+  private clearTrimNotes(key: string): void {
+    for (const id of [...this.trimNotes]) {
+      if (id.startsWith(`${key}\0`)) {
+        this.trimNotes.delete(id);
+      }
+    }
   }
 
   /** Remembers what was measured of each root, for the next save's decision, under the limit and order of the pass. */
@@ -2840,9 +2928,10 @@ export class HistoryCore {
     pruneFolders = true,
     mode: RemoveMode = 'erase',
     { keepPath, skippedBefore = 0 }: { keepPath?: KeepPaths; skippedBefore?: number } = {},
-  ): Promise<{ removed: number; heldBack: boolean }> {
+  ): Promise<RemovalReport> {
     const dirs = new Set<string>();
     let heldBack = false;
+    const fullArchives: string[] = [];
     const store = this.archiveStore;
     const archived = new Map<string, Set<string>>();
     /** The archived versions that go, for the entries of the same version at the other places of a started move. */
@@ -2905,6 +2994,9 @@ export class HistoryCore {
         const result = await store.removeEntries(archivePath, [...listed, ...(twinNames?.keys() ?? [])], mode, twinNames);
         removed += Math.min(result.removed, listed.size);
         heldBack = heldBack || result.heldBack === true;
+        if (result.full === true) {
+          fullArchives.push(archivePath);
+        }
         if (result.compact) {
           this.queueCompaction(store, archivePath);
         }
@@ -2924,7 +3016,7 @@ export class HistoryCore {
         await removeEmptyFolders(this.folderDeps, dir, root);
       }
     }
-    return { removed, heldBack };
+    return { removed, heldBack, fullArchives };
   }
 
   /**

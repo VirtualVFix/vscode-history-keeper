@@ -5,6 +5,9 @@ import type { TrimOrder } from '../../model';
 /** How long a measured root size is trusted before the next save measures it again. */
 export const SIZE_REFRESH_MS = 5 * 60 * 1000;
 
+/** How long a trim that an archive's lock held back waits before the next save asks for a pass again. */
+export const HELD_BACK_RETRY_MS = 30 * 1000;
+
 /** The settings a stuck or back-off verdict was taken under: it says nothing about a trim under other ones. */
 interface VerdictSettings {
   readonly limitBytes: number | undefined;
@@ -16,7 +19,9 @@ interface RootEntry {
   bytes: number;
   readonly measuredAt: number;
   /** A trim that couldn't get under the limit, or a pass that failed, set this: the project waits for SIZE_REFRESH_MS. */
-  stuck: boolean;
+  readonly stuck: boolean;
+  /** Set by `holdBack`: no pass is asked for before this time, though the root is over the limit and not stuck. */
+  retryAt?: number;
   readonly settings: VerdictSettings;
 }
 
@@ -34,20 +39,32 @@ export class RootSizes {
    */
   needsPass(roots: readonly string[], limitBytes: number, order?: TrimOrder): boolean {
     const now = this.now();
-    let stuck = false;
+    let waiting = false;
     for (const root of roots) {
       const entry = this.entries.get(root);
       if (entry === undefined || now - entry.measuredAt > SIZE_REFRESH_MS) {
         return true;
       }
-      if (entry.stuck && !holdsUnder(entry.settings, limitBytes, order)) {
+      const retryWaits = entry.retryAt !== undefined && now < entry.retryAt;
+      if ((entry.stuck || retryWaits) && !holdsUnder(entry.settings, limitBytes, order)) {
         // What the verdict found out was under other settings (and a failed pass knows no size at all): look again.
         return true;
       }
-      stuck = stuck || entry.stuck;
+      // A trim that could not get under the limit would only run again and find the same protected versions; one that an
+      // archive's lock held back is tried again after HELD_BACK_RETRY_MS.
+      waiting = waiting || entry.stuck || retryWaits;
     }
-    // A trim that could not get under the limit would only run again and find the same protected versions.
-    return !stuck && (this.total(roots) ?? 0) > limitBytes;
+    return !waiting && (this.total(roots) ?? 0) > limitBytes;
+  }
+
+  /** Notes that a trim over `roots` was held back by an archive's lock: no pass is asked for until HELD_BACK_RETRY_MS passed. */
+  holdBack(roots: readonly string[]): void {
+    for (const root of roots) {
+      const entry = this.entries.get(root);
+      if (entry !== undefined) {
+        entry.retryAt = this.now() + HELD_BACK_RETRY_MS;
+      }
+    }
   }
 
   /** Whether `root` has a size entry: `added` does nothing before that. */
@@ -73,10 +90,12 @@ export class RootSizes {
     }
   }
 
-  /** Forgets every stuck and back-off verdict, keeping the sizes: the next save over the limit measures again. */
+  /** Forgets every root with a stuck, back-off or retry verdict, so the next save asks for a pass. */
   clearStuck(): void {
-    for (const entry of this.entries.values()) {
-      entry.stuck = false;
+    for (const [root, entry] of [...this.entries]) {
+      if (entry.stuck || entry.retryAt !== undefined) {
+        this.entries.delete(root);
+      }
     }
   }
 
