@@ -67,12 +67,16 @@ export class SizeChecks {
   finish(key: string, check: SizeCheck): void {
     this.settle(key, check);
     const open = this.inFlight.get(key);
-    for (const candidate of open ?? []) {
+    if (open === undefined) {
+      return;
+    }
+    // The set holds the module's own view of `check`, so it is found by identity rather than deleted by it.
+    for (const candidate of open) {
       if (candidate === check) {
-        open?.delete(candidate);
+        open.delete(candidate);
       }
     }
-    if (open?.size === 0) {
+    if (open.size === 0) {
       this.inFlight.delete(key);
     }
   }

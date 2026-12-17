@@ -222,6 +222,30 @@ function historyName(project: ProjectInfo | undefined): string {
   return project?.name ?? EXTERNAL_FOLDER;
 }
 
+/** The key the size checks, trim notes and full archives of `project` are kept under: its root, or `_external`. */
+function projectKey(project: ProjectInfo | undefined): string {
+  return project?.root ?? EXTERNAL_FOLDER;
+}
+
+/** The limit and trim order a size verdict was taken under. */
+interface SizeSettings {
+  readonly limitBytes: number;
+  readonly order: TrimOrder;
+}
+
+/** What one pass of `takeVersions` did. */
+interface TakeResult {
+  readonly removed: number;
+  /** An archive was busy (its lock, a clash with another window, a moved file) at some point of the pass. */
+  readonly heldBack: boolean;
+  /** The last pick, whose `stuck` says whether the trim ran out of versions it may take. */
+  readonly pick: SizeTrimPick;
+  /** The archives the trim removed versions from, the full and busy ones left out: the ones it may compact. */
+  readonly touchedArchives: ReadonlySet<string>;
+  /** The source files of every version the trim asked to remove. */
+  readonly sourcePaths: readonly string[];
+}
+
 /** `items` in chunks of `INTAKE_CHUNK_SIZE`, each one queued task of an intake. */
 function chunksOf<T>(items: readonly T[]): T[][] {
   return Array.from({ length: Math.ceil(items.length / INTAKE_CHUNK_SIZE) }, (_, n) => items.slice(n * INTAKE_CHUNK_SIZE, (n + 1) * INTAKE_CHUNK_SIZE));
@@ -330,8 +354,11 @@ export class HistoryCore {
   private readonly sizeChecks = new SizeChecks();
   /** The archives a size trim found full, per project key, as they looked then: a trim leaves them alone until they change. */
   private readonly fullArchives = new Map<string, Map<string, { readonly size: number; readonly mtime: number }>>();
-  /** The lines about a size trim that took nothing, already said: `<project key>\0<reason>`. */
-  private readonly trimNotes = new Set<string>();
+  /**
+   * The projects (by `projectKey`) whose line about a trim that busy archives held back was said: once an episode, until a
+   * pass takes something or finds the project under the limit.
+   */
+  private readonly busyNoted = new Set<string>();
   /** Whether the debug line about a drain or a dispose was written since the last drain began. */
   private drainNoted = false;
   /** The version window of each source file that has one open, by `windowKey` of its path. A file that isn't here is idle. */
@@ -784,7 +811,7 @@ export class HistoryCore {
       return;
     }
     // Before the early return: a trim queued before a drain still runs, and it must keep what a save of the drain wrote.
-    const key = loc.project?.root ?? EXTERNAL_FOLDER;
+    const key = projectKey(loc.project);
     const joined = this.sizeChecks.join(key, writtenPath, loc.storageRoot, netBytes);
     if (this.disposed || this.flushing > 0) {
       // Once per drain, not once per held write it lands.
@@ -802,7 +829,7 @@ export class HistoryCore {
   }
 
   /** The limit and trim order now, as a size verdict is stamped with them. */
-  private sizeSettings(): { readonly limitBytes: number; readonly order: TrimOrder } {
+  private sizeSettings(): SizeSettings {
     const { storageMaxSizeMB, storageTrimOrder } = this.deps.settings();
     return { limitBytes: storageMaxSizeMB * BYTES_PER_MB, order: storageTrimOrder };
   }
@@ -844,7 +871,7 @@ export class HistoryCore {
       }
       if (bytesToFree(sumOf(sizes, 'live'), taken.limitBytes) === 0) {
         this.recordSizes(sizes, false, taken);
-        this.clearTrimNotes(key);
+        this.busyNoted.delete(key);
         // The measure may have listed a folder before a save that joined it wrote there: what those saves left is added back.
         for (const [root, bytes] of check.joinedBytes) {
           this.rootSizes.added(root, bytes);
@@ -965,11 +992,11 @@ export class HistoryCore {
     }
     const before = await this.measureRoots(roots);
     const needed = bytesToFree(sumOf(before, 'live'), limitBytes);
-    const taken = { limitBytes, order: settings.storageTrimOrder };
-    const key = project?.root ?? EXTERNAL_FOLDER;
+    const taken: SizeSettings = { limitBytes, order: settings.storageTrimOrder };
+    const key = projectKey(project);
     if (needed === 0) {
       this.recordSizes(before, false, taken);
-      this.clearTrimNotes(key);
+      this.busyNoted.delete(key);
       this.deps.log.debug(`Size trim for ${historyName(project)} found nothing to take: the project is at or under the limit.`);
       return NOTHING_TRIMMED;
     }
@@ -987,20 +1014,21 @@ export class HistoryCore {
     const stuck = pick.stuck && over;
     const heldBack = removed === 0 && taking.heldBack;
     this.recordSizes(after, over && !heldBack, taken);
+    if (removed > 0 || !over) {
+      this.busyNoted.delete(key);
+    }
     if (heldBack) {
       this.rootSizes.holdBack(roots);
-    }
-    if (removed > 0 || !over) {
-      this.clearTrimNotes(key);
-    }
-    if (heldBack) {
-      if (this.firstNote(key, 'busy')) {
+      // Once an episode: a project whose archives stay locked would say it with every save after HELD_BACK_RETRY_MS.
+      if (!this.busyNoted.has(key)) {
+        this.busyNoted.add(key);
         this.deps.log.info(`The size trim of the history of ${historyName(project)} removed nothing: the archives holding its versions are busy (locked by another window). It tries again in a little while.`);
       }
-    } else if (removed === 0 && !stuck) {
-      this.deps.log.debug(`Size trim for ${historyName(project)} removed nothing and isn't stuck: the removal was refused or left in place.`);
     }
     if (removed === 0 && !stuck) {
+      if (!heldBack) {
+        this.deps.log.debug(`Size trim for ${historyName(project)} removed nothing and isn't stuck: the removal was refused or left in place.`);
+      }
       return NOTHING_TRIMMED;
     }
     this.reportTrim({ project, removed, bytes: Math.max(0, sumOf(before, 'live') - sumOf(after, 'live')), limitBytes, stuck }, settings);
@@ -1020,15 +1048,25 @@ export class HistoryCore {
     settings: StoreSettings,
     needed: number,
     keep: KeepPaths | undefined,
-  ): Promise<{ removed: number; heldBack: boolean; pick: SizeTrimPick; touchedArchives: ReadonlySet<string>; sourcePaths: string[] }> {
-    const key = project?.root ?? EXTERNAL_FOLDER;
+  ): Promise<TakeResult> {
+    const key = projectKey(project);
     const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
     const protectedPaths = new Set(typeof keep === 'string' ? [keep] : (keep ?? []));
     /** The archives left out of this pass: full ones, known or found now, and busy ones. */
     const leftOut = new Set<string>();
     const foundFull: string[] = [];
+    /** The archive of every archived version listed in this pass, by version path. */
     const archivesOf = new Map<string, string>();
     const asked: Version[] = [];
+    /** Leaves `archivePath` out of the rest of the pass, and every version in it. */
+    const protect = (archivePath: string): void => {
+      leftOut.add(archivePath);
+      for (const [versionPath, owner] of archivesOf) {
+        if (owner === archivePath) {
+          protectedPaths.add(versionPath);
+        }
+      }
+    };
     let removed = 0;
     let heldBack = false;
     let want = needed;
@@ -1036,14 +1074,6 @@ export class HistoryCore {
     for (let round = 0; ; round++) {
       const { files, archives } = await this.sizedFilesOf(project, roots);
       archives.forEach((archivePath, versionPath) => archivesOf.set(versionPath, archivePath));
-      const protect = (archivePath: string): void => {
-        leftOut.add(archivePath);
-        for (const [versionPath, owner] of archives) {
-          if (owner === archivePath) {
-            protectedPaths.add(versionPath);
-          }
-        }
-      };
       if (round === 0) {
         (await this.knownFullArchives(key, new Set(archives.values()))).forEach(protect);
       }
@@ -1092,13 +1122,8 @@ export class HistoryCore {
         known?.delete(archivePath);
         continue;
       }
-      let stat: EntryStat | undefined;
-      try {
-        stat = await this.fs.stat(archivePath);
-      } catch {
-        // A stat that fails says nothing of the archive: it counts as changed.
-        stat = undefined;
-      }
+      // A stat that fails says nothing of the archive: it counts as changed.
+      const stat = await this.statIfPossible(archivePath);
       if (stat !== undefined && stat.size === seen.size && stat.mtime === seen.mtime) {
         still.push(archivePath);
       } else {
@@ -1110,12 +1135,7 @@ export class HistoryCore {
 
   /** Remembers that `archivePath` was full for the project `key` as it looks now. One that can't be looked at isn't remembered. */
   private async rememberFull(key: string, archivePath: string): Promise<void> {
-    let stat: EntryStat | undefined;
-    try {
-      stat = await this.fs.stat(archivePath);
-    } catch {
-      return;
-    }
+    const stat = await this.statIfPossible(archivePath);
     if (stat === undefined) {
       return;
     }
@@ -1124,32 +1144,22 @@ export class HistoryCore {
     this.fullArchives.set(key, known);
   }
 
+  /** The stat of `filePath`, or undefined when nothing is there or the stat fails. */
+  private async statIfPossible(filePath: string): Promise<EntryStat | undefined> {
+    try {
+      return await this.fs.stat(filePath);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The archives that hold `versions`, less `skip`: the ones a trim touched and may compact. */
   private archivesOfVersions(versions: readonly Version[], archivesOf: ReadonlyMap<string, string>, skip: ReadonlySet<string>): Set<string> {
     return new Set(versions.flatMap((version) => archivesOf.get(version.versionPath) ?? []).filter((archivePath) => !skip.has(archivePath)));
   }
 
-  /** Whether the line for `reason` of the project `key` is due: false when it was said and the project's notes are not cleared yet. */
-  private firstNote(key: string, reason: string): boolean {
-    const id = `${key}\0${reason}`;
-    if (this.trimNotes.has(id)) {
-      return false;
-    }
-    this.trimNotes.add(id);
-    return true;
-  }
-
-  /** Forgets the lines said about the size trims of one project: its next episode says them again. */
-  private clearTrimNotes(key: string): void {
-    for (const id of [...this.trimNotes]) {
-      if (id.startsWith(`${key}\0`)) {
-        this.trimNotes.delete(id);
-      }
-    }
-  }
-
   /** Remembers what was measured of each root, for the next save's decision, under the limit and order of the pass. */
-  private recordSizes(sizes: readonly RootSize[], stuck: boolean, taken: { readonly limitBytes: number; readonly order: TrimOrder }): void {
+  private recordSizes(sizes: readonly RootSize[], stuck: boolean, taken: SizeSettings): void {
     for (const { root, live } of sizes) {
       this.rootSizes.measured(root, live, stuck, taken.limitBytes, taken.order);
     }
