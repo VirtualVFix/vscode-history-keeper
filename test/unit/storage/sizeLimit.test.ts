@@ -12,7 +12,8 @@ import type { MoveJournalPort } from '../../../src/core/storage/moveJournal';
 import { SIZE_REFRESH_MS } from '../../../src/core/storage/rootSizes';
 import type { StoreSettings } from '../../../src/core/storage/historyCore';
 import type { TrimOrder } from '../../../src/model';
-import { track, until } from '../archive/lockTestKit';
+import { track, until, zipBytes } from '../archive/lockTestKit';
+import type { ArchiveCall, ArchiveOp } from './fakeArchiveFiles';
 import type { FakeFileSystem } from './fakeFileSystem';
 import {
   ALPHA,
@@ -35,6 +36,27 @@ import { gateFolderLooks, settleLonger, type FolderGate } from './intakeFakes';
 
 /** `storage.maxSizeMB` counts megabytes of 1024 x 1024 bytes, as `maxFileSizeMB` does. */
 const MB = 1024 * 1024;
+
+/** Every operation of the archive port, for a look at all the calls made on one archive. */
+const ALL_ARCHIVE_OPS: readonly ArchiveOp[] = [
+  'openRead',
+  'openWrite',
+  'createExclusive',
+  'stamp',
+  'readSmall',
+  'rename',
+  'link',
+  'unlink',
+  'touch',
+  'list',
+  'syncFolder',
+  'read',
+  'write',
+  'truncate',
+  'sync',
+  'fstat',
+  'close',
+];
 
 /** The `storage.maxSizeMB` that stands for `bytes` bytes. Exact: the divisor is a power of two. */
 function mbFor(bytes: number): number {
@@ -1330,19 +1352,64 @@ describe('HistoryCore: a size trim that removes nothing because the zip is locke
     await h.core.whenIdle();
   }
 
-  /** The lines of every level that say a size trim (or size check) was held back by a lock. */
+  /** The info lines of the size trim that say it removed nothing because the archives holding the versions are busy. */
   function busyLockLines(h: Harness): string[] {
-    return [...h.log.errors, ...h.log.warnings, ...h.log.infos, ...h.log.debugs].filter((line) => /trim|size/i.test(line) && /lock|busy/i.test(line));
+    return h.log.infos.filter((line) => line.includes('removed nothing: the archives') && line.includes('are busy'));
   }
 
+  /** Every call of the archive port on November's zip or a file next to it named after it (its lock among them). */
+  function novemberCalls(h: ArchiveHarness): ArchiveCall[] {
+    return h.archive.files.callsOf(...ALL_ARCHIVE_OPS).filter((call) => call.path.startsWith(NOVEMBER) || (call.to?.startsWith(NOVEMBER) ?? false));
+  }
+
+  // The next save comes past the 30 s a held-back trim waits before it is tried again.
   it('trims on the next save once the lock is released, though the trim while it was held removed nothing', async () => {
     const h = lockedOverLimit();
     await saveAt(h, NOW, 64);
     assert.deepEqual(h.trims, [], 'setup: a trim was reported while the zip was locked');
     assert.equal((await h.archive.names(NOVEMBER))?.length, 3, 'setup: the locked zip lost versions');
     h.fs.deleteOutside(lockPathOf(NOVEMBER));
-    await saveAt(h, NOW + 10 * SECOND, 65);
+    await saveAt(h, NOW + 31 * SECOND, 65);
     assert.equal(h.trims.length, 1, `no trim on the save after the lock was released; log: ${JSON.stringify([...h.log.warnings, ...h.log.debugs])}`);
+  });
+
+  it('waits 30 s before it tries a held-back trim again: no pass at +5 s, a trim at +31 s once the lock is released', async () => {
+    const h = lockedOverLimit();
+    await saveAt(h, NOW, 64);
+    assert.deepEqual(h.trims, [], 'setup: a trim was reported while the zip was locked');
+    h.archive.files.clearCalls();
+    await saveAt(h, NOW + 5 * SECOND, 65);
+    assert.deepEqual(novemberCalls(h), [], 'the save 5 s after a held-back trim reached the locked zip');
+    h.fs.deleteOutside(lockPathOf(NOVEMBER));
+    await saveAt(h, NOW + 31 * SECOND, 66);
+    assert.equal(h.trims.length, 1, 'no trim on the save 31 s after the held-back one, once the lock was released');
+  });
+
+  it('logs the busy line again for a second busy episode, after a purge found the project under the limit in between', async () => {
+    const h = harness({ settings: limited(0, 'newestVersions', { daysLimit: 30 }), archive: true });
+    // main.ts at Nov 10 to 13 can go under newestVersions; util.ts at Nov 15 is the newest of its file and stays.
+    h.archive.plant(NOVEMBER, [
+      ...[10, 11, 12, 13].map((day, index) => ({ name: `src/main_202611${day}100000.ts`, data: noise(71 + index, 1000) })),
+      { name: 'lib/util_20261115100000.ts', data: noise(75, 1000) },
+    ]);
+    // The only version of its file, so the trim keeps it; expired, so Purge removes it.
+    seed(h, `${ROOT}/old/gone_20261001100000.ts`, 3000);
+    const limit = sizeOf(h, NOVEMBER) + 1500;
+    h.settings = { ...h.settings, ...limited(limit, 'newestVersions', { daysLimit: 30 }) };
+    h.archive.plantLock(NOVEMBER);
+    await saveAt(h, NOW, 76);
+    assert.equal(busyLockLines(h).length, 1, `setup: episode 1 logged no busy line: ${JSON.stringify(h.log.infos)}`);
+    await h.core.purge();
+    await h.core.whenIdle();
+    assert.equal(h.fs.isFile(`${ROOT}/old/gone_20261001100000.ts`), false, 'setup: the purge did not remove the expired version');
+    assert.ok((await h.core.measureProject(ALPHA)).liveBytes <= limit, 'setup: the purge left the project over the limit');
+    // Episode 2 saves util.ts: main.ts at NOW is now the newest of its file, so every version the trim may take is in the
+    // locked zip again.
+    h.now = NOW + 40 * SECOND;
+    savedVersion(await h.core.saveVersion(LIB, { kind: 'save', content: noise(77, 1000) }));
+    await h.core.whenIdle();
+    assert.deepEqual(h.trims, [], `setup: episode 2 trimmed something: ${JSON.stringify(h.log.infos)}`);
+    assert.equal(busyLockLines(h).length, 2, JSON.stringify(h.log.infos));
   });
 
   it('logs one line about the busy lock over two saves while it is held', async () => {
@@ -1351,6 +1418,188 @@ describe('HistoryCore: a size trim that removes nothing because the zip is locke
     await saveAt(h, NOW + 10 * SECOND, 65);
     assert.equal(h.trims.length, 0, 'setup: a trim was reported while the zip was locked');
     assert.equal(busyLockLines(h).length, 1, JSON.stringify([...h.log.warnings, ...h.log.infos, ...h.log.debugs]));
+  });
+});
+
+describe('HistoryCore: a size trim and a full archive', () => {
+  const OCTOBER = `${ROOT}/history-2026-10.zip`;
+  /** A small archive capacity for the whole store: a zip over it can't be rewritten, so a drop from it is refused as full. */
+  const CAPACITY = 3000;
+
+  /**
+   * October's zip in a layout that can't be changed in place (it has an end comment, as another tool may write), so a drop
+   * from it means a rewrite: six versions of main.ts of 1000 raw bytes, which the capacity refuses.
+   */
+  function plantFullOctober(h: ArchiveHarness): void {
+    const items = [1, 2, 3, 4, 5, 6].map((day) => ({ name: `src/main_2026100${day}100000.ts`, data: noise(80 + day, 1000) }));
+    h.fs.writeOutside(OCTOBER, zipBytes(items, { comment: 'written by another tool' }));
+  }
+
+  /** A store whose archives hold at most CAPACITY bytes, with `order`, and no limit yet. */
+  function smallArchives(order: TrimOrder): ArchiveHarness {
+    return harness({ settings: limited(0, order), archive: { tunables: { maxBytes: CAPACITY } } });
+  }
+
+  /**
+   * The full October zip (the oldest versions), November's zip with main.ts at Nov 10 and 11, and plain util.ts at U1 and
+   * U2, under a limit of what they weigh: a save of 1000 bytes takes the project over, and the oldest versions, the first
+   * the trim picks, are in the full zip.
+   */
+  async function fullAndOthers(): Promise<{ readonly h: ArchiveHarness; readonly limit: number }> {
+    const h = smallArchives('oldestVersions');
+    plantFullOctober(h);
+    h.archive.plant(NOVEMBER, [
+      { name: 'src/main_20261110100000.ts', data: noise(91, 1000) },
+      { name: 'src/main_20261111100000.ts', data: noise(92, 1000) },
+    ]);
+    seed(h, utilAt(U1));
+    seed(h, utilAt(U2));
+    const limit = (await h.core.measureProject(ALPHA)).liveBytes;
+    h.settings = { ...h.settings, ...limited(limit, 'oldestVersions') };
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(93, 1000) }));
+    await h.core.whenIdle();
+    return { h, limit };
+  }
+
+  it('brings the project under the limit with the other zip and the plain versions when the oldest are in a full zip', async () => {
+    const { h, limit } = await fullAndOthers();
+    const { liveBytes } = await h.core.measureProject(ALPHA);
+    assert.ok(liveBytes <= limit, `${liveBytes} bytes left over a limit of ${limit}; log: ${JSON.stringify([...h.log.warnings, ...h.log.infos])}`);
+  });
+
+  it('leaves every version in the full zip', async () => {
+    const { h } = await fullAndOthers();
+    assert.equal((await h.archive.names(OCTOBER))?.length, 6);
+  });
+
+  it('logs an info line that names the full zip', async () => {
+    const { h } = await fullAndOthers();
+    assert.equal(h.log.infos.filter((line) => line.includes(OCTOBER)).length, 1, JSON.stringify(h.log.infos));
+  });
+
+  it('stays over the limit and waits SIZE_REFRESH_MS when only a full zip holds versions the trim may take', async () => {
+    // newestVersions: util.ts at U1 is the only version of its file and stays; main.ts's versions are all in October's zip.
+    const h = smallArchives('newestVersions');
+    plantFullOctober(h);
+    seed(h, utilAt(U1));
+    const limit = (await h.core.measureProject(ALPHA)).liveBytes;
+    h.settings = { ...h.settings, ...limited(limit, 'newestVersions') };
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(94, 1000) }));
+    await h.core.whenIdle();
+    assert.ok((await h.core.measureProject(ALPHA)).liveBytes > limit, 'setup: the project got under the limit');
+    assert.equal((await h.archive.names(OCTOBER))?.length, 6, 'setup: the full zip lost versions');
+    h.fs.clearCalls();
+    // Past the 30 s a held-back trim waits, well within SIZE_REFRESH_MS.
+    h.now = NOW + 60 * SECOND;
+    savedVersion(await h.core.saveVersion(SRC, { kind: 'save', content: noise(95, 1000) }));
+    await h.core.whenIdle();
+    assert.equal(libListings(h), 0, 'the save within SIZE_REFRESH_MS set off another pass');
+  });
+});
+
+describe('HistoryCore: no size-check line per save', () => {
+  it('logs at most one size-check debug line over ten saves under the limit', async () => {
+    const h = harness({ settings: limited(5000) });
+    seed(h, mainAt(M1));
+    seed(h, utilAt(U1));
+    for (let index = 0; index < 10; index++) {
+      h.now = NOW + index * SECOND;
+      savedVersion(await save(h, SRC, 100, String.fromCharCode(97 + index)));
+      await h.core.whenIdle();
+    }
+    const lines = h.log.debugs.filter((line) => line.startsWith('Size check for '));
+    assert.ok(lines.length <= 1, JSON.stringify(lines));
+  });
+
+  it('logs one "draining" line for a drain that writes three held versions', async () => {
+    const h = harness({ settings: limited(5000, 'oldestVersions', { mergeWindow: 60 }) });
+    const files = [SRC, LIB, '/w/alpha/src/other.ts'];
+    for (const file of files) {
+      savedVersion(await save(h, file, 100, 'a'));
+    }
+    await h.core.whenIdle();
+    h.now = NOW + 5 * SECOND;
+    for (const file of files) {
+      const held = await save(h, file, 100, 'b', { time: NOW + 5 * SECOND });
+      assert.equal(held.saved, false, `setup: the second save of ${file} was not held`);
+    }
+    await h.core.flushHeld();
+    await h.core.whenIdle();
+    const lines = h.log.debugs.filter((line) => line.includes('draining'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+  });
+});
+
+describe('HistoryCore: the size check once a stopped move ends', () => {
+  const NEXT = '/data2';
+  const TO_ROOT = `${NEXT}/alpha-${ALPHA_HASH}`;
+
+  it('measures the root on the next save, with no clock advance, after the move ended through applyStorageSettings', async () => {
+    const state = new Map<string, unknown>([
+      [STATE_KEYS.pendingStorageMove, { previous: { mode: 'folder', folder: DATA }, next: { mode: 'folder', folder: NEXT }, done: [], started: [ALPHA.root] }],
+    ]);
+    const moveJournal: MoveJournalPort = {
+      read: (): unknown => state.get(STATE_KEYS.pendingStorageMove),
+      write: (value: unknown): Promise<void> => {
+        if (value === undefined) {
+          state.delete(STATE_KEYS.pendingStorageMove);
+        } else {
+          state.set(STATE_KEYS.pendingStorageMove, value);
+        }
+        return Promise.resolve();
+      },
+    };
+    const h = harness({ settings: limited(5000, 'oldestVersions', { storageMode: 'folder', storageFolder: NEXT }), moveJournal });
+    seed(h, `${TO_ROOT}/lib/util_${U1}.ts`);
+    // Two roots: the check backs off.
+    savedVersion(await save(h, SRC));
+    await h.core.whenIdle();
+    await h.core.applyStorageSettings(false);
+    assert.deepEqual(h.core.storageRoots().filter((root) => root.includes('alpha')), [TO_ROOT], 'setup: the move did not end');
+    h.fs.clearCalls();
+    savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
+    assert.ok(libListings(h, `${TO_ROOT}/lib`) >= 1, 'the save after the move ended did not measure the root');
+  });
+});
+
+describe('HistoryCore: a size check called off whose measure then fails', () => {
+  const FOLDER_ROOT = `${FALLBACK}/alpha-${ALPHA_HASH}`;
+
+  /**
+   * seedFive over a 5000-byte limit, and a version in the folder mode root, so that root exists. A save's measure is held
+   * at lib, storage switches to folder mode, then the held listing of lib fails with EPERM.
+   */
+  async function switchedThenFailed(): Promise<Harness> {
+    const h = harness({ settings: limited(5000) });
+    seedFive(h);
+    seed(h, `${FOLDER_ROOT}/lib/util_${U1}.ts`);
+    await withLibHeld(h, async (gate) => {
+      const saving = track(save(h, SRC));
+      await until(saving.done, 'the save of main.ts', TURNS);
+      await measureHeld(gate);
+      h.settings = { ...h.settings, storageMode: 'folder' };
+      const switched = track(h.core.applyStorageSettings(false));
+      await until(switched.done, 'the switch to folder mode while a size measure was held', TURNS);
+      h.fs.failNext('readDirectory', (call) => call.path === LIB_DIR, 'EPERM');
+    });
+    await h.core.whenIdle();
+    return h;
+  }
+
+  it('logs no warning', async () => {
+    const h = await switchedThenFailed();
+    assert.deepEqual(h.log.warnings, []);
+  });
+
+  it('measures the new root on the first save there', async () => {
+    const h = await switchedThenFailed();
+    h.fs.clearCalls();
+    h.now = NOW + SECOND;
+    const outcome = savedVersion(await save(h, SRC, 1000, 'x'));
+    await h.core.whenIdle();
+    assert.ok(outcome.version.versionPath.startsWith(`${FOLDER_ROOT}/`), `setup: saved to ${outcome.version.versionPath}`);
+    assert.ok(libListings(h, `${FOLDER_ROOT}/lib`) >= 1, 'the first save in the new root did not measure it');
   });
 });
 

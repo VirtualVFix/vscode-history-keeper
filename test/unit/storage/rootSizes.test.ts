@@ -196,6 +196,20 @@ describe('RootSizes: a stuck or backed-off verdict belongs to the settings it wa
     assert.equal(rootSizes.needsPass([ROOT], LIMIT, 'oldestFiles'), true);
   });
 
+  it('asks for a pass after clearStuck for a stuck project whose known size is under the limit', () => {
+    const { rootSizes } = sizes();
+    rootSizes.measured(ROOT, 400, true, LIMIT, ORDER);
+    rootSizes.clearStuck();
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, ORDER), true);
+  });
+
+  it('asks for a pass after clearStuck for a root in back-off that was never measured', () => {
+    const { rootSizes } = sizes();
+    rootSizes.backOff([ROOT], LIMIT, ORDER);
+    rootSizes.clearStuck();
+    assert.equal(rootSizes.needsPass([ROOT], LIMIT, ORDER), true);
+  });
+
   it('keeps the known size when the limit changes: a measure under the new limit asks for no pass', () => {
     const { rootSizes } = sizes();
     rootSizes.measured(ROOT, 900, false, LIMIT, ORDER);
