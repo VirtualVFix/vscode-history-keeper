@@ -7,7 +7,7 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
-import { commands, Uri, window, workspace } from 'vscode';
+import { commands, RelativePattern, Uri, window, workspace } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
 import { formatVersionTime } from '../../../src/core/rules/timeFormat';
 import { DEFAULT_SETTINGS, type Version } from '../../../src/model';
@@ -25,6 +25,8 @@ import {
   versionText,
   type HooksFixture,
 } from './helpers';
+import { logMark, storeLogLinesSince } from '../storage/archiveHelpers';
+import { extensionApi } from '../storage/sizeTrimHelpers';
 import { freshFolder, untilWatched, waitForDiskVersion } from './outsideWatch';
 import { kindsOf, only, recordAsk, settle, uniqueName } from './scenario';
 
@@ -229,11 +231,44 @@ describe('dot files and the default excludes', function () {
       await cleanup.setting('captureExternalChanges', 'all');
       const report = fileAt('report\\.draft.txt', 'draft 1\n');
       await settle(hooks, 3500);
+      const reported = watchReported(report);
+      const api = await extensionApi();
+      const mark = logMark(api);
 
       fs.writeFileSync(report, 'draft 2 from another program\n');
 
-      await waitForDiskVersion(store, report, 'draft 2 from another program\n');
+      try {
+        await waitForDiskVersion(store, report, 'draft 2 from another program\n');
+      } catch (error) {
+        // Where the change got lost: VS Code never reported it, or the hooks or the store saw it and left it.
+        const lines = storeLogLinesSince(api, mark);
+        const naming = lines.filter((line) => line.includes(nodePath.basename(report)));
+        const shown = naming.length > 0 ? `the store and hooks lines since the write that name the file: ${JSON.stringify(naming)}` : `no store or hooks line since the write names the file; all of them: ${JSON.stringify(lines)}`;
+        assert.fail(`${error instanceof Error ? error.message : String(error)}\n${reported()}\n${shown}`);
+      }
     });
+
+    /**
+     * A watcher of the test's own on the folder of `path`, started before the change on disk. It counts the change and
+     * create events VS Code reports for exactly that path, so a failure can say whether the change reached the window.
+     * The name holds a backslash, a glob escape, so the watcher takes every file of the folder and compares paths.
+     */
+    function watchReported(path: string): () => string {
+      const counts = { change: 0, create: 0 };
+      const watcher = workspace.createFileSystemWatcher(new RelativePattern(Uri.file(nodePath.dirname(path)), '*'), false, false, true);
+      cleanup.defer(() => watcher.dispose());
+      watcher.onDidChange((uri) => {
+        if (uri.fsPath === path) {
+          counts.change++;
+        }
+      });
+      watcher.onDidCreate((uri) => {
+        if (uri.fsPath === path) {
+          counts.create++;
+        }
+      });
+      return () => `the test's own watcher saw ${counts.change} change and ${counts.create} create event(s) for ${path}`;
+    }
   });
 
   describe('Restore Version... of a dot file', () => {
