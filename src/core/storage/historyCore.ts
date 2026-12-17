@@ -43,7 +43,7 @@ import { BoundaryFileSystem } from './boundary';
 import { countEligibilityChange } from '../metrics/eligibilityCount';
 import { eligibilityOfVerdict } from './eligibility';
 import { fileHolds, fileMatchesIdentity } from './fileBytes';
-import type { EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
+import type { EntryStat, EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
 import { BYTES_PER_MB, measureRootSizes, plainVersionBytes, sumOf, writtenFootprint, type RootSize, type SizeDeps } from './historySize';
@@ -1081,16 +1081,24 @@ export class HistoryCore {
 
   /**
    * The archives of `candidates` that this window knows to be full for the project `key` and that look as they did when
-   * they were found full (same size and mtime). One that changed or is gone is forgotten: the trim tries it again.
+   * they were found full (same size and mtime). One that changed, is gone, is no longer among `candidates` (the archives
+   * of this pass) or can't be looked at is forgotten: the trim tries it again.
    */
   private async knownFullArchives(key: string, candidates: ReadonlySet<string>): Promise<string[]> {
     const known = this.fullArchives.get(key);
     const still: string[] = [];
     for (const [archivePath, seen] of [...(known ?? [])]) {
       if (!candidates.has(archivePath)) {
+        known?.delete(archivePath);
         continue;
       }
-      const stat = await this.fs.stat(archivePath);
+      let stat: EntryStat | undefined;
+      try {
+        stat = await this.fs.stat(archivePath);
+      } catch {
+        // A stat that fails says nothing of the archive: it counts as changed.
+        stat = undefined;
+      }
       if (stat !== undefined && stat.size === seen.size && stat.mtime === seen.mtime) {
         still.push(archivePath);
       } else {
@@ -1100,9 +1108,14 @@ export class HistoryCore {
     return still;
   }
 
-  /** Remembers that `archivePath` was full for the project `key` as it looks now. */
+  /** Remembers that `archivePath` was full for the project `key` as it looks now. One that can't be looked at isn't remembered. */
   private async rememberFull(key: string, archivePath: string): Promise<void> {
-    const stat = await this.fs.stat(archivePath);
+    let stat: EntryStat | undefined;
+    try {
+      stat = await this.fs.stat(archivePath);
+    } catch {
+      return;
+    }
     if (stat === undefined) {
       return;
     }
