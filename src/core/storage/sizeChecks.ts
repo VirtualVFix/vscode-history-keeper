@@ -11,6 +11,8 @@ export interface SizeCheck {
   readonly cancelled: boolean;
   /** Set when the storage moved: a trim already queued does nothing either. One queued before a drain finishes. */
   readonly stale: boolean;
+  /** The net bytes of the saves that joined the check while it was pending, by storage root. */
+  readonly joinedBytes: ReadonlyMap<string, number>;
 }
 
 /** `SizeCheck` as this module changes it. */
@@ -18,24 +20,39 @@ interface OpenCheck {
   readonly keep: Set<string>;
   cancelled: boolean;
   stale: boolean;
+  readonly joinedBytes: Map<string, number>;
 }
 
 /** The pending size check of each project, by a key the caller picks (`project.root`, or `_external`). */
 export class SizeChecks {
   /** A check leaves this map when it is called off, settled, or its trim starts. */
   private readonly pending = new Map<string, OpenCheck>();
+  /**
+   * Every check from its start until its measure and its queued trim are over, called off or not: a save that runs while
+   * a trim waits in the queue (a drain does not drop that trim) still has to be kept by it.
+   */
+  private readonly inFlight = new Map<string, Set<OpenCheck>>();
 
-  /** Adds `writtenPath` to the check pending for `key`, so the trim keeps it. False when none is pending. */
-  join(key: string, writtenPath: string): boolean {
+  /**
+   * A save of `key` that wrote `writtenPath` and left `netBytes` in `root`: its path goes into the keep set of every check
+   * in flight for `key`, and its bytes into the one still pending. False when none is pending.
+   */
+  join(key: string, writtenPath: string, root: string, netBytes: number): boolean {
+    for (const check of this.inFlight.get(key) ?? []) {
+      check.keep.add(writtenPath);
+    }
     const check = this.pending.get(key);
-    check?.keep.add(writtenPath);
+    check?.joinedBytes.set(root, (check.joinedBytes.get(root) ?? 0) + netBytes);
     return check !== undefined;
   }
 
   /** A new pending check for `key`, keeping `writtenPath`. */
   start(key: string, writtenPath: string): SizeCheck {
-    const check: OpenCheck = { keep: new Set([writtenPath]), cancelled: false, stale: false };
+    const check: OpenCheck = { keep: new Set([writtenPath]), cancelled: false, stale: false, joinedBytes: new Map() };
     this.pending.set(key, check);
+    const open = this.inFlight.get(key) ?? new Set<OpenCheck>();
+    open.add(check);
+    this.inFlight.set(key, open);
     return check;
   }
 
@@ -43,6 +60,20 @@ export class SizeChecks {
   settle(key: string, check: SizeCheck): void {
     if (this.pending.get(key) === check) {
       this.pending.delete(key);
+    }
+  }
+
+  /** Ends `check`: it leaves the pending ones and the ones in flight. */
+  finish(key: string, check: SizeCheck): void {
+    this.settle(key, check);
+    const open = this.inFlight.get(key);
+    for (const candidate of open ?? []) {
+      if (candidate === check) {
+        open?.delete(candidate);
+      }
+    }
+    if (open?.size === 0) {
+      this.inFlight.delete(key);
     }
   }
 

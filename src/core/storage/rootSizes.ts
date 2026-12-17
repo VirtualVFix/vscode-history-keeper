@@ -35,6 +35,11 @@ export class RootSizes {
     return !stuck && (this.total(roots) ?? 0) > limitBytes;
   }
 
+  /** Whether `root` has a size entry: `added` does nothing before that. */
+  knows(root: string): boolean {
+    return this.entries.has(root);
+  }
+
   /** Adds the net bytes a save left (what it wrote less what retention removed). No effect on a root not measured yet. */
   added(root: string, bytes: number): void {
     const entry = this.entries.get(root);

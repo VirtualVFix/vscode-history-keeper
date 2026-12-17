@@ -760,11 +760,13 @@ export class HistoryCore {
       return;
     }
     this.rootSizes.added(loc.storageRoot, netBytes);
+    // Before the early return: a trim queued before a drain still runs, and it must keep what a save of the drain wrote.
+    const key = loc.project?.root ?? EXTERNAL_FOLDER;
+    const joined = this.sizeChecks.join(key, writtenPath, loc.storageRoot, netBytes);
     if (this.disposed || this.flushing > 0) {
       return;
     }
-    const key = loc.project?.root ?? EXTERNAL_FOLDER;
-    if (!this.sizeChecks.join(key, writtenPath) && this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB)) {
+    if (!joined && this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB)) {
       const check = this.sizeChecks.start(key, writtenPath);
       // Counted by `whenIdle` from here on. `runSizeCheck` catches everything, so nothing is left to handle.
       void this.tracked(() => this.runSizeCheck(key, loc.project, check));
@@ -778,8 +780,8 @@ export class HistoryCore {
    */
   private async runSizeCheck(key: string, project: ProjectInfo | undefined, check: SizeCheck): Promise<void> {
     try {
-      // One turn of the event loop first: whatever the save's caller does next goes ahead of the first disk call of the
-      // measure, so the order of the store's own calls doesn't depend on a check that happens to be due.
+      // One turn of the event loop first, on purpose: the measure starts in the background, after whatever the save's caller
+      // does next, and not as part of the save's own run of disk calls.
       await new Promise<void>((resolve) => setImmediate(resolve));
       const limitBytes = this.deps.settings().storageMaxSizeMB * BYTES_PER_MB;
       const roots = this.rootsOf(project);
@@ -793,15 +795,44 @@ export class HistoryCore {
       }
       if (bytesToFree(sumOf(sizes, 'live'), limitBytes) === 0) {
         this.recordSizes(sizes, false);
+        // The measure may have listed a folder before a save that joined it wrote there: what those saves left is added back.
+        for (const [root, bytes] of check.joinedBytes) {
+          this.rootSizes.added(root, bytes);
+        }
         return;
       }
       await this.runQueued(() => this.trimQueued(key, project, check));
     } catch (error) {
-      this.deps.log.warn(`Couldn't check the size of the history of ${historyName(project)}: ${errorText(error)}`);
+      await this.reportFailedCheck(project, error);
       this.rootSizes.backOff(this.rootsOf(project));
     } finally {
-      this.sizeChecks.settle(key, check);
+      this.sizeChecks.finish(key, check);
     }
+  }
+
+  /** Logs a size measure that failed: a warning, unless a root of the project is gone, which is a debug line. */
+  private async reportFailedCheck(project: ProjectInfo | undefined, error: unknown): Promise<void> {
+    const name = historyName(project);
+    if (await this.anyRootGone(this.rootsOf(project))) {
+      // Something deleted the history under the measure (a cleanup, the user): nothing is left to measure, nothing is wrong.
+      this.deps.log.debug(`Didn't check the size of the history of ${name}: its storage is gone (${errorText(error)}).`);
+      return;
+    }
+    this.deps.log.warn(`Couldn't check the size of the history of ${name}: ${errorText(error)}`);
+  }
+
+  /** Whether the folder of one of `roots` no longer exists. A root that can't be looked at counts as there. */
+  private async anyRootGone(roots: readonly string[]): Promise<boolean> {
+    try {
+      for (const root of roots) {
+        if ((await this.fs.stat(root)) === undefined) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
   }
 
   /** The trim of a size check, as a task of the write queue: the check leaves the pending ones, and the view hears of what went. */
@@ -828,6 +859,8 @@ export class HistoryCore {
       return false;
     }
     this.deps.log.debug(`Didn't check the size of the history of ${historyName(project)}: a storage move stopped part way, and it sits at ${roots.length} places.`);
+    // The next saves don't ask again, so the line comes once, not with every save, until SIZE_REFRESH_MS passes.
+    this.rootSizes.backOff(roots);
     return true;
   }
 
@@ -2380,8 +2413,9 @@ export class HistoryCore {
     const dropped = selectPurge(counted, this.now(), settings, writtenPath);
     // What was really removed: an archive that can't be reached keeps its versions, and the save is done all the same.
     // The version just written stays even when it is a plain copy folded into an archived row that goes (`keepPath`).
-    // What retention frees is looked at before it deletes, and only while a size limit is on.
-    const freeable = dropped.length > 0 && settings.storageMaxSizeMB > 0 ? await this.retentionBytes(dropped, after.archived) : 0;
+    // What retention frees is looked at before it deletes, and only while a size limit is on and the root has a known size
+    // to take it off (the first measure of a root counts what is left).
+    const freeable = dropped.length > 0 && settings.storageMaxSizeMB > 0 && this.rootSizes.knows(loc.storageRoot) ? await this.retentionBytes(dropped, after.archived) : 0;
     const { removed } = await this.removeVersions(dropped, false, 'drop', { keepPath: writtenPath });
     // The size check, if one is due, runs after this save returns and never holds it up. What it is told is what the
     // root really grew by: the version written less the ones retention removed with it. When retention kept some, it isn't
