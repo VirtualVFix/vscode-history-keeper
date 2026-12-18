@@ -3,6 +3,7 @@
 // reports and names what it removed. Lists that long are passed to no function as spread arguments, which overflow the
 // stack (a RangeError) at about 120,000.
 import * as assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import { selectSizeTrim, type SizedVersion } from '../../../src/core/storage/sizeTrim';
 import { zipBytes, type ZipItem } from '../archive/lockTestKit';
 import { NOW, NOW_STAMP, harness, savedVersion, stamp } from './helpers';
@@ -76,6 +77,7 @@ describe('HistoryCore: a size trim that removes 150,000 archived versions across
 
   it('counts, reports and names to the view every version it removed, and keeps the version just written', async () => {
     assert.equal(spreadsOverflow(FILES * STAMPS), true, `setup: a spread of ${FILES * STAMPS} items doesn't overflow the stack here; raise STAMPS`);
+    const setupStart = performance.now();
     const h = harness({ settings: limited(LIMIT, 'oldestVersions', { storageArchive: 'off' }), archive: true });
     let items: ZipItem[] = [];
     let part = 1;
@@ -91,8 +93,11 @@ describe('HistoryCore: a size trim that removes 150,000 archived versions across
       }
     }
     assert.equal(part - 1, PARTS, `setup: not ${PARTS} parts`);
+    const trimStart = performance.now();
     savedVersion(await save(h, SRC));
     await h.core.whenIdle();
+    // Where the test's time goes, for tuning it: building the zips (in memory, on the fake disk) against the save and trim.
+    console.log(`      HK-86 core test: building the ${PARTS} zips ${(trimStart - setupStart).toFixed(0)} ms, save and trim ${(performance.now() - trimStart).toFixed(0)} ms`);
     const last = h.changes[h.changes.length - 1];
     assert.deepEqual(
       {

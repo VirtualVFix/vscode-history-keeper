@@ -342,13 +342,15 @@ interface PhaseTotal {
 }
 
 /**
- * Where a Purge's time goes: the size measures, the listing of the versions, the pick, the archive removals, the
- * compactions and the plain file calls on version paths, by op. Phases nest (a measure stats plain files): only the
- * outermost one is counted, so the phases never overlap and what's left of the Purge's time is "other".
+ * Where a Purge's time goes: the size measures, the listings, the pick, the archive removals, the twin lookups, the folder
+ * pruning, the compactions and the plain file calls on version paths, by op. Every call of a phase is counted with its
+ * whole time, the phases inside it included, so the counts show what runs per version. Phases nest (a removal looks up
+ * twins): only the outermost ones add up to the timed share, and what's left of the Purge's time is "other".
  */
 class PhaseClock {
   private readonly totals = new Map<string, PhaseTotal>();
   private depth = 0;
+  private outermostMs = 0;
 
   /** Whether no phase is running. */
   get idle(): boolean {
@@ -358,6 +360,7 @@ class PhaseClock {
   /** Forgets every total. */
   reset(): void {
     this.totals.clear();
+    this.outermostMs = 0;
   }
 
   /** The calls counted for `phase`. */
@@ -365,49 +368,48 @@ class PhaseClock {
     return this.totals.get(phase)?.count ?? 0;
   }
 
-  /** Runs `run` as one call of `phase`, unless another phase is running. */
+  /** Runs `run` as one call of `phase`. */
   async time<T>(phase: string, run: () => Promise<T>): Promise<T> {
-    if (this.depth > 0) {
-      return run();
-    }
+    const outermost = this.depth === 0;
     this.depth += 1;
     const start = performance.now();
     try {
       return await run();
     } finally {
       this.depth -= 1;
-      this.add(phase, performance.now() - start);
+      this.add(phase, performance.now() - start, outermost);
     }
   }
 
   /** `time` for a synchronous call. */
   timeSync<T>(phase: string, run: () => T): T {
-    if (this.depth > 0) {
-      return run();
-    }
+    const outermost = this.depth === 0;
+    this.depth += 1;
     const start = performance.now();
     try {
       return run();
     } finally {
-      this.add(phase, performance.now() - start);
+      this.depth -= 1;
+      this.add(phase, performance.now() - start, outermost);
     }
   }
 
-  /** Prints each phase, and what's left of `totalMs` as other. */
+  /** Prints each phase, and what the outermost phases leave of `totalMs` as other. */
   print(totalMs: number): void {
-    let timed = 0;
     for (const [phase, total] of [...this.totals].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      timed += total.ms;
       console.log(`        ${phase}: ${total.count} call(s), ${total.ms.toFixed(1)} ms`);
     }
-    console.log(`        other: ${(totalMs - timed).toFixed(1)} ms`);
+    console.log(`        other (outside every phase): ${(totalMs - this.outermostMs).toFixed(1)} ms`);
   }
 
-  private add(phase: string, ms: number): void {
+  private add(phase: string, ms: number, outermost: boolean): void {
     const total = this.totals.get(phase) ?? { count: 0, ms: 0 };
     total.count += 1;
     total.ms += ms;
     this.totals.set(phase, total);
+    if (outermost) {
+      this.outermostMs += ms;
+    }
   }
 }
 
@@ -618,8 +620,13 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
   const pick = trimModule.selectSizeTrim;
   trimModule.selectSizeTrim = (...args) => clock.timeSync('pick', () => pick(...args));
   const restores = [
-    wrapMethod(HistoryCore.prototype, 'sizedFilesOf', clock, 'listing'),
-    wrapMethod(ArchiveStore.prototype, 'removeEntries', clock, 'archive removals', firstBatchBegins),
+    wrapMethod(HistoryCore.prototype, 'versionGroups', clock, 'version groups (versionGroups: Purge age and count step, and inside the size listing)'),
+    wrapMethod(HistoryCore.prototype, 'shownVersions', clock, 'version merging (shownVersions, in both listings)'),
+    wrapMethod(HistoryCore.prototype, 'sizedFilesOf', clock, 'size trim listing (sizedFilesOf)'),
+    wrapMethod(ArchiveStore.prototype, 'removeEntries', clock, 'archive removals (removeEntries)', firstBatchBegins),
+    wrapMethod(ArchiveStore.prototype, 'plainTwinOf', clock, 'twin lookups (plainTwinOf)'),
+    wrapMethod(HistoryCore.prototype, 'twinsAtOtherPlaces', clock, 'twin lookups (twinsAtOtherPlaces)'),
+    wrapMethod(HistoryCore.prototype, 'pruneEmptyFolders', clock, 'folder pruning (pruneEmptyFolders)'),
     wrapMethod(ArchiveStore.prototype, 'compact', clock, 'compaction'),
   ];
   let limitMB = 0;
