@@ -1,7 +1,7 @@
 // Identity of archived versions: the month a version belongs to, its entry name in the archive, the path through the
 // archive that stands for it, and the way back from such a path. Pure string work over the platform's path rules.
 import type { PlatformPath } from 'node:path';
-import { archiveFileName, leftoverOf, parseArchiveFileName } from '../archive/names';
+import { archiveFileName, leftoverOf, lockPathOf, parseArchiveFileName } from '../archive/names';
 
 /** `YYYY-MM` of a 14-digit version timestamp: the month of the version's own time, not of the day it was written. */
 export function monthOf(timestamp: string): string {
@@ -37,6 +37,21 @@ export function folderToRelative(folder: string, path: PlatformPath): string {
 /** The path of the archive of `month` and `part` directly in `storageRoot`. */
 export function archivePathOf(storageRoot: string, month: string, part: number, path: PlatformPath): string {
   return path.join(storageRoot, archiveFileName(month, part));
+}
+
+/**
+ * The name of the pseudo archive whose lock is a storage root's size lock: one size trim per root at a time, across
+ * windows. The archive itself never exists. It is named like a month's archive, and its month is one no version can have
+ * (a version is saved in the year it was made, never in year 0), so the file is never taken for history. The lock is an
+ * ordinary archive lock, `history-0000-01.zip.hk-lock`, so version 0.3.0 of the extension reads it as an archive's lock
+ * and leaves it alone, and the archive layer keeps it fresh, breaks it when stale and cleans its leftovers as it does for
+ * any archive.
+ */
+export const SIZE_LOCK_ARCHIVE_NAME = 'history-0000-01.zip';
+
+/** The path of the size lock file of `storageRoot`. */
+export function sizeLockPath(storageRoot: string, path: PlatformPath): string {
+  return lockPathOf(path.join(storageRoot, SIZE_LOCK_ARCHIVE_NAME));
 }
 
 /** The path through an archive that stands for the entry `entryName`. */

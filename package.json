@@ -33,7 +33,14 @@
   ],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "In Restricted Mode History Keeper uses only your own values of the settings that decide what history it deletes, so a workspace can't set them before you trust it.",
+      "restrictedConfigurations": [
+        "historyKeeper.daysLimit",
+        "historyKeeper.maxVersionsPerFile",
+        "historyKeeper.storage.maxSizeMB",
+        "historyKeeper.storage.trimOrder"
+      ]
     },
     "virtualWorkspaces": {
       "supported": false,

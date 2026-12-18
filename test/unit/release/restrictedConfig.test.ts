@@ -1477,10 +1477,12 @@ describe('HK-24 (63a7ee6): the restricted test config', () => {
 });
 
 // VS Code applies `capabilities.untrustedWorkspaces` only to installed extensions, which the unit tests never start. This
-// stands in for that gate here; the restricted integration run checks it in a real window.
+// stands in for that gate here; the restricted integration run checks it in a real window. Since HK-79 the support is
+// `limited` (four settings read only from the user), which still runs the extension in Restricted Mode.
 describe('HK-24 (63a7ee6): the manifest declares Restricted Mode support', () => {
-  it('HK-24 (63a7ee6): package.json sets capabilities.untrustedWorkspaces.supported to true, standing in for the trust gate in unit tests', () => {
+  it('HK-24 (63a7ee6): package.json sets capabilities.untrustedWorkspaces.supported to true or limited, standing in for the trust gate in unit tests', () => {
     const manifest = readManifest<{ capabilities?: { untrustedWorkspaces?: { supported?: unknown } } }>(ROOT);
-    assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, true);
+    const supported = manifest.capabilities?.untrustedWorkspaces?.supported;
+    assert.ok(supported === true || supported === 'limited', `supported is ${JSON.stringify(supported)}`);
   });
 });

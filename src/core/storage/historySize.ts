@@ -140,14 +140,46 @@ async function fileBytes(fs: HistoryFileSystem, filePath: string): Promise<numbe
   return stat?.type === 'file' ? stat.size : 0;
 }
 
-/** The bytes removing the plain versions at `versionPaths` frees, each its file and its sidecar, `STAT_BATCH` versions at a time. */
-export async function plainVersionBytes(fs: HistoryFileSystem, versionPaths: readonly string[]): Promise<number[]> {
-  const bytes: number[] = [];
+/** What a stat said of a file: its size and mtime, which tell a later look whether another program replaced it. */
+export interface PlainStamp {
+  readonly size: number;
+  readonly mtime: number;
+}
+
+/** A plain version as a listing found it: the bytes removing it frees, and the stamps of its file and its sidecar (none when missing). */
+export interface PlainStats {
+  readonly bytes: number;
+  readonly file: PlainStamp | undefined;
+  readonly sidecar: PlainStamp | undefined;
+}
+
+/** The stamp of the file at `filePath`, undefined for anything else. */
+async function stampOf(fs: HistoryFileSystem, filePath: string): Promise<PlainStamp | undefined> {
+  const stat = await fs.stat(filePath);
+  return stat?.type === 'file' ? { size: stat.size, mtime: stat.mtime } : undefined;
+}
+
+/** What the plain versions at `versionPaths` weigh and how their files looked, `STAT_BATCH` versions at a time. */
+export async function plainVersionStats(fs: HistoryFileSystem, versionPaths: readonly string[]): Promise<PlainStats[]> {
+  const stats: PlainStats[] = [];
   for (let at = 0; at < versionPaths.length; at += STAT_BATCH) {
     const batch = versionPaths.slice(at, at + STAT_BATCH);
-    bytes.push(...(await Promise.all(batch.map(async (versionPath) => (await fileBytes(fs, versionPath)) + (await fileBytes(fs, versionPath + META_SUFFIX))))));
+    stats.push(
+      ...(await Promise.all(
+        batch.map(async (versionPath): Promise<PlainStats> => {
+          const file = await stampOf(fs, versionPath);
+          const sidecar = await stampOf(fs, versionPath + META_SUFFIX);
+          return { bytes: (file?.size ?? 0) + (sidecar?.size ?? 0), file, sidecar };
+        }),
+      )),
+    );
   }
-  return bytes;
+  return stats;
+}
+
+/** The bytes removing the plain versions at `versionPaths` frees, each its file and its sidecar, `STAT_BATCH` versions at a time. */
+export async function plainVersionBytes(fs: HistoryFileSystem, versionPaths: readonly string[]): Promise<number[]> {
+  return (await plainVersionStats(fs, versionPaths)).map((stats) => stats.bytes);
 }
 
 /**

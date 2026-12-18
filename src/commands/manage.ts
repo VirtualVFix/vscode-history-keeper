@@ -88,7 +88,7 @@ async function deleteFileHistory(deps: CommandDeps, arg: unknown): Promise<void>
 
 async function purge(deps: CommandDeps): Promise<void> {
   const deleted = await deps.store.purge();
-  deps.ui.info(deleted === 0 ? 'No versions to purge.' : `Purged ${deleted} old ${deleted === 1 ? 'version' : 'versions'}.`);
+  deps.ui.info(deleted === 0 ? 'No versions to purge.' : `Purged ${deleted} ${deleted === 1 ? 'version' : 'versions'}.`);
 }
 
 async function relocateProject(deps: CommandDeps): Promise<void> {

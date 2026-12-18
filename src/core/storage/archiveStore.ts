@@ -17,7 +17,7 @@ import { EntryReader } from './archiveEntryReader';
 import { indexOf, type ArchiveIndex, type IndexedVersion } from './archiveIndex';
 import { contentIdentityOf } from './contentIdentity';
 import { syncArchiveUpToRoot } from './durable';
-import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, versionPathOfEntry } from './archivePaths';
+import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, SIZE_LOCK_ARCHIVE_NAME, versionPathOfEntry } from './archivePaths';
 import { readMeasured } from './fileBytes';
 import type { HistoryFileSystem } from './fileSystem';
 import { orphanSidecarNames } from './names';
@@ -150,6 +150,11 @@ export interface Removal {
 /** `WriteDone` of a removal, with the version entries it removed. */
 interface RemoveDone extends WriteDone {
   readonly removedNames: readonly string[];
+}
+
+/** The size lock of a storage root, while a size trim holds it. */
+export interface SizeLockHold {
+  release(): Promise<void>;
 }
 
 /** A save that leaves the version to the caller as a plain file. */
@@ -366,6 +371,26 @@ export class ArchiveStore {
     return this.deps.config.mayWriteArchives(storageRoot);
   }
 
+  /**
+   * Takes the size lock of `storageRoot`: the lock of the pseudo archive `SIZE_LOCK_ARCHIVE_NAME`, held by the one size trim
+   * that runs on the root at a time, across windows. With `once` it is tried one time (a stale lock is still broken); with
+   * `wait` it is waited for up to the lock wait. `busy` when another window holds it. A root this store may not write
+   * (an untrusted workspace's) has no lock: nothing there is written but plain files, as before.
+   */
+  async lockSize(storageRoot: string, wait: 'once' | 'wait'): Promise<SizeLockHold | 'busy'> {
+    if (!this.mayWrite(storageRoot)) {
+      return { release: () => Promise.resolve() };
+    }
+    try {
+      return await this.archives.lockOnly(this.deps.path.join(storageRoot, SIZE_LOCK_ARCHIVE_NAME), wait);
+    } catch (error) {
+      if (error instanceof ArchiveError && error.kind === 'lockTimeout') {
+        return 'busy';
+      }
+      throw error;
+    }
+  }
+
   /** The rules of the volume of `storageRoot`. */
   rulesOf(storageRoot: string): Promise<VolumeRules> {
     return this.volumes.rulesOf(storageRoot);
@@ -376,6 +401,16 @@ export class ArchiveStore {
     const rules = this.volumes.known(storageRoot);
     const { path } = this.deps;
     return rules !== undefined && path.basename(a) === path.basename(b) && foldFolder(path.dirname(a), rules) === foldFolder(path.dirname(b), rules);
+  }
+
+  /**
+   * How the volume of `storageRoot` tells source files apart: a function that gives one key to every spelling of a source
+   * path (folders folded as the volume folds them, the file name exact), as the groups of a listing are keyed.
+   */
+  async sourceKeyOf(storageRoot: string): Promise<(sourcePath: string) => string> {
+    const rules = await this.volumes.rulesOf(storageRoot);
+    const { path } = this.deps;
+    return (sourcePath) => `${foldFolder(path.dirname(sourcePath), rules)}\0${path.basename(sourcePath)}`;
   }
 
   // Reading

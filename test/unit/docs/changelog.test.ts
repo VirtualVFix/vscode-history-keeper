@@ -496,12 +496,13 @@ describe('HK-60: the release that carries the dot-file settings and the metrics 
 const LIMIT_SETTINGS = ['`historyKeeper.storage.maxSizeMB`', '`historyKeeper.storage.trimOrder`'];
 
 /**
- * The section that carries the storage limits and the built-in excludes: the first section after Links, `## Unreleased`
- * or a version, whose body names `historyKeeper.storage.maxSizeMB`. Found by what it says, so the tests hold before the
- * release, right after it, and once a later `## Unreleased` sits above it (HK-60).
+ * The section that carries the storage limits and the built-in excludes: the oldest section after Links, `## Unreleased`
+ * or a version, whose body names `historyKeeper.storage.maxSizeMB`, which is the last one in file order. The release that
+ * introduced the setting is the home; a later section that only names it, like a one-line fix, is not. Found by what it
+ * says, so the tests hold before the release, right after it, and once a later `## Unreleased` sits above it (HK-60).
  */
 function limitsHome(text: string): ChangelogSection | undefined {
-  return dotFileHomes(text).find((section) => section.body.includes('`historyKeeper.storage.maxSizeMB`'));
+  return [...dotFileHomes(text)].reverse().find((section) => section.body.includes('`historyKeeper.storage.maxSizeMB`'));
 }
 
 /** What the section that carries the storage limits lacks, one line per missing entry. Empty when it has them all. */

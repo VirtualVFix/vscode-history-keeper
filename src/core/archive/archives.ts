@@ -6,7 +6,7 @@ import type { Log, RecorderSource } from '../../contracts';
 import { asDirectory, closeQuietly, DirectoryCache, Hold, isKind, noop, viaPort } from './hold';
 import type { ArchiveDirectory, ArchiveWriter, HoldEnv } from './hold';
 import { LeftoverCleaner } from './leftovers';
-import { LockWaitLimit } from './lock';
+import { ArchiveLock, LockWaitLimit } from './lock';
 import { ARCHIVE_TUNABLES, ArchiveError } from './ports';
 import type { ArchiveFiles, ArchiveHandle, ArchiveHost, ArchiveTunables } from './ports';
 import { readArchive, readEntryData } from './reader';
@@ -96,6 +96,24 @@ export class Archives {
    */
   update<T>(archivePath: string, task: (w: ArchiveWriter) => Promise<T>, landed?: Landed<T>): Promise<T> {
     return this.exclusive(archivePath, () => this.withReruns(archivePath, task, landed));
+  }
+
+  /**
+   * Takes the lock of `archivePath` and hands it to the caller, who holds it across several steps and releases it. The
+   * archive file is never opened or written: a root's size lock is the lock of an archive that doesn't exist. With `once`
+   * the lock is tried one time (a lock that is stale is still broken); with `wait` the wait runs up to `lockWaitMs` and
+   * ends with `limitLockWaits`. Throws `lockTimeout` while another window holds the lock.
+   */
+  async lockOnly(archivePath: string, wait: 'once' | 'wait'): Promise<ArchiveLock> {
+    const { files, host, tunables, log, onLockBusy, lockLimit } = this.env;
+    const limit = wait === 'wait' ? lockLimit : new LockWaitLimit(host);
+    if (wait === 'once') {
+      limit.limit(0);
+    }
+    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, limit));
+    // Under the lock, like the cleanup of a real archive: a stale lock moved aside by a break that stopped half way goes.
+    await this.leftovers.cleanIfDue(archivePath);
+    return lock;
   }
 
   /**
