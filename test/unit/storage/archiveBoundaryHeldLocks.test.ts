@@ -240,6 +240,60 @@ describe('GuardedArchiveFiles: a release after another window took the lock over
   });
 });
 
+/** Which step of the release fails with EIO after the lock went aside to its staged name. */
+type ReleaseFault = 'link' | 'readSmall';
+
+/**
+ * This window takes the lock of ARCHIVE through a guard, its root leaves the allowed roots, another window's lock (token
+ * 00000000000000ff) is written at the lock path, and this window releases: the lock goes aside to its staged name and
+ * `fault` fails with EIO (the put-back's link, or the read of the staged file). Gives the guard and the staged name.
+ */
+async function releaseWithFault(fault: ReleaseFault): Promise<{ readonly w: GuardWorld; readonly guard: GuardedArchiveFiles; readonly staged: string }> {
+  const w = guardWorld();
+  const guard = w.guard();
+  const lock = await ArchiveLock.acquire({ files: guard, host: new FakeHost(w.clock, 4242, 'test-host', new Set(), 'a'), tunables: SMALL_TUNABLES, log: w.log }, ARCHIVE);
+  const staged = stagedLockPath(ARCHIVE, lock.owner.token);
+  w.roots = [];
+  w.files.put(LOCK, utf8(JSON.stringify({ pid: 5151, host: 'test-host', token: '00000000000000ff', time: w.clock.time })));
+  const eio = Object.assign(new Error(`EIO: i/o error, ${fault}`), { code: 'EIO' });
+  const target = fault === 'link' ? LOCK : staged;
+  w.files.failNext(fault, new ArchiveError('io', target, `Could not ${fault} ${target}: EIO`, eio), fault === 'link' ? undefined : staged);
+  await lock.release();
+  assert.ok(w.files.has(staged), 'setup: the release never moved the lock aside, or the faulted step did not fail');
+  assert.equal(w.files.has(LOCK), false, 'setup: the lock path should be empty after the failed release');
+  return { w, guard, staged };
+}
+
+describe('GuardedArchiveFiles: a put-back whose link fails (recheck of 583d48e)', () => {
+  it('refuses a create or a write of the lock path afterwards', async () => {
+    const { w, guard } = await releaseWithFault('link');
+    await assert.rejects(guard.createExclusive(LOCK, OWNER), refusal('write'));
+    await assert.rejects(guard.openWrite(LOCK), refusal('write'));
+    assert.equal(w.files.has(LOCK), false);
+  });
+
+  it('refuses a second link of the staged name back to the lock path', async () => {
+    const { w, guard, staged } = await releaseWithFault('link');
+    await assert.rejects(guard.link(staged, LOCK), refusal('move'));
+    assert.equal(w.files.has(LOCK), false);
+  });
+});
+
+describe('GuardedArchiveFiles: a release whose read of the staged file fails (recheck of 583d48e)', () => {
+  it('refuses a create or a write of the lock path afterwards', async () => {
+    const { w, guard } = await releaseWithFault('readSmall');
+    await assert.rejects(guard.createExclusive(LOCK, OWNER), refusal('write'));
+    await assert.rejects(guard.openWrite(LOCK), refusal('write'));
+    assert.equal(w.files.has(LOCK), false);
+  });
+
+  it('refuses a link of the staged name back to the lock path', async () => {
+    const { w, guard, staged } = await releaseWithFault('readSmall');
+    await assert.rejects(guard.link(staged, LOCK), refusal('move'));
+    assert.equal(w.files.has(LOCK), false);
+  });
+});
+
 describe('GuardedArchiveFiles: two guards on the same files', () => {
   it('opens nothing through the other guard for a lock one guard holds', async () => {
     const w = guardWorld();
