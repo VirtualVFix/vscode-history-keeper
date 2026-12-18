@@ -943,3 +943,153 @@ describe('Size trim benchmark: plain and archived picks alternating by time (run
     });
   }
 });
+
+// The save's own count retention (review of 882c7d7, OT): one file with RETENTION_ARCHIVED versions in November's zip and no
+// plain copies of them, in two roots of their own. In one, maxVersionsPerFile is one under that, so each save drops one
+// archived version (two the first time); in the other it is 0 and drops nothing. The saves of the two run interleaved per
+// round (dropping, keeping, keeping, dropping), each on one warm core for the whole case, with archiving off so the saves
+// write plain versions. It prints the median and p95 of each kind of save, and per save the plain twin lookups
+// (`ArchiveStore.plainTwinOf`) and the real path lookups through the core's file port (the boundary guard resolving paths),
+// counted from the save's call until the core is idle. It asserts only that the dropping saves dropped and the others didn't.
+
+/** Archived versions of the one file in each retention root. */
+const RETENTION_ARCHIVED = 100;
+/** Each retention root's month zip. */
+const RETENTION_ZIP = 'history-2026-11.zip';
+
+/** The core's file port, counting calls and, apart, its real path lookups: the boundary guard's. */
+class RealPathCounter extends CountingFileSystem {
+  realPaths = 0;
+
+  override realPath(somePath: string): Promise<string> {
+    this.realPaths += 1;
+    return super.realPath(somePath);
+  }
+}
+
+/** One root of the retention case, its core and what its timed saves did. */
+interface RetentionSide {
+  readonly label: string;
+  readonly core: HistoryCore;
+  readonly files: RealPathCounter;
+  readonly source: string;
+  readonly times: number[];
+  saves: number;
+  purged: number;
+  twinLookups: number;
+  realPaths: number;
+}
+
+describe('Save benchmark: the count retention of a file with 100 archived versions (run by hand)', function () {
+  this.timeout(600000);
+  let dir = '';
+  let benchNow = SAVE_START;
+  let twinCalls = 0;
+  let restoreTwins: () => void = () => undefined;
+  const sides: RetentionSide[] = [];
+
+  /** A root of its own with the one file's RETENTION_ARCHIVED versions in November's zip, and a warm core over it. */
+  function retentionSide(label: string, maxVersionsPerFile: number): RetentionSide {
+    const project: ProjectInfo = { name: label, root: path.join(dir, label) };
+    const root = path.join(project.root, '.history');
+    const source = path.join(project.root, 'src', 'main.ts');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    const start = localTime(2026, 11, 1, 0, 0, 0);
+    const items: ZipItem[] = Array.from({ length: RETENTION_ARCHIVED }, (_, index) => ({
+      name: `src/main_${timestampOf(start + index * 60_000)}.ts`,
+      data: smallContent(),
+    }));
+    fs.writeFileSync(path.join(root, RETENTION_ZIP), zipBytes(items));
+    const files = new RealPathCounter(new NodeFileSystem());
+    const core = new HistoryCore({
+      fs: files,
+      path,
+      projects: () => [project],
+      settings: () => ({
+        ...defaultStoreSettings(),
+        mergeWindow: 0,
+        storageMode: 'project',
+        storageArchive: 'off',
+        daysLimit: 0,
+        maxVersionsPerFile,
+        storageMaxSizeMB: 0,
+      }),
+      home: os.homedir(),
+      fallbackFolder: path.join(dir, 'global-storage', 'history'),
+      now: () => benchNow,
+      log,
+      notify: () => undefined,
+      archive: { files: new NodeArchiveFiles(), host: nodeArchiveHost(), mayWriteArchives: () => true },
+    });
+    return { label, core, files, source, times: [], saves: 0, purged: 0, twinLookups: 0, realPaths: 0 };
+  }
+
+  /** One save on `side` with new content at the next second; timed and counted unless `warmup`. */
+  async function retentionSave(side: RetentionSide, warmup: boolean): Promise<void> {
+    benchNow += 1000;
+    const content = smallContent();
+    fs.writeFileSync(side.source, content);
+    (globalThis as { gc?: () => void }).gc?.();
+    const twinsBefore = twinCalls;
+    const realPathsBefore = side.files.realPaths;
+    const start = performance.now();
+    const outcome = await side.core.saveVersion(side.source, { kind: 'save', content });
+    const taken = performance.now() - start;
+    await side.core.whenIdle();
+    if (!outcome.saved) {
+      throw new Error(`the benchmark save was not written: ${outcome.reason}`);
+    }
+    if (!warmup) {
+      side.times.push(taken);
+      side.saves += 1;
+      side.purged += outcome.purged;
+      side.twinLookups += twinCalls - twinsBefore;
+      side.realPaths += side.files.realPaths - realPathsBefore;
+    }
+  }
+
+  before(() => {
+    dir = makeTempDir('hk-retention-bench-');
+    const original: unknown = Reflect.get(ArchiveStore.prototype, 'plainTwinOf');
+    if (typeof original === 'function') {
+      Reflect.set(ArchiveStore.prototype, 'plainTwinOf', function (this: unknown, ...args: unknown[]): unknown {
+        twinCalls += 1;
+        return Reflect.apply(original, this, args);
+      });
+      restoreTwins = () => Reflect.set(ArchiveStore.prototype, 'plainTwinOf', original);
+    } else {
+      console.log('      (no plainTwinOf to count)');
+    }
+    sides.push(retentionSide('dropping', RETENTION_ARCHIVED - 1), retentionSide('keeping', 0));
+    console.log(`      machine: ${process.arch}, ${os.cpus()[0]?.model ?? 'unknown cpu'}, node ${process.version}, ${process.platform}`);
+  });
+
+  after(() => {
+    restoreTwins();
+    sides.forEach((side) => side.core.dispose());
+    sides.length = 0;
+    removeTempDir(dir);
+  });
+
+  it(`saves a file with ${RETENTION_ARCHIVED} archived versions, with maxVersionsPerFile ${RETENTION_ARCHIVED - 1} and 0, interleaved`, async () => {
+    const [dropping, keeping] = sides;
+    assert.ok(dropping !== undefined && keeping !== undefined, 'setup: the two roots were not built');
+    for (let round = -WARMUPS; round < ROUNDS; round++) {
+      const warmup = round < 0;
+      await retentionSave(dropping, warmup);
+      await retentionSave(keeping, warmup);
+      await retentionSave(keeping, warmup);
+      await retentionSave(dropping, warmup);
+    }
+    for (const side of [dropping, keeping]) {
+      report(`save, ${side.label === 'dropping' ? `maxVersionsPerFile ${RETENTION_ARCHIVED - 1} (drops one)` : 'maxVersionsPerFile 0 (drops nothing)'}`, side.times);
+      console.log(
+        `        per save: ${(side.purged / side.saves).toFixed(2)} version(s) dropped, ${(side.twinLookups / side.saves).toFixed(1)} plain twin lookup(s), ` +
+          `${(side.realPaths / side.saves).toFixed(1)} real path lookup(s) through the file port`,
+      );
+    }
+    assert.ok(dropping.purged >= dropping.saves, `the dropping saves dropped ${dropping.purged} version(s) in ${dropping.saves} saves`);
+    assert.equal(keeping.purged, 0, `the keeping saves dropped ${keeping.purged} version(s)`);
+  });
+});
