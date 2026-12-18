@@ -181,8 +181,9 @@ describe('HistoryCore: plain copies the listing folded into the rows that go (OT
   it('removes the labeled copy and its sidecar with the row a size trim takes', async () => {
     const h = labeledCopy(limited(0, 'oldestVersions', { storageArchive: 'off' }));
     const total = (await h.core.measureProject(ALPHA)).liveBytes;
-    // Asks for 100 bytes: the oldest row, with its folded copy, and nothing else.
-    h.settings = { ...h.settings, ...limited(Math.ceil((total - 100) / TRIM_TARGET_RATIO), 'oldestVersions', { storageArchive: 'off' }) };
+    // A limit just under the total: the trim asks for 5 % of it, more than the one row and its folded copy hold, so the row
+    // goes with its copy and the keeper, no version, stays.
+    h.settings = { ...h.settings, ...limited(total - 1, 'oldestVersions', { storageArchive: 'off' }) };
     await h.core.purge();
     assert.deepEqual(
       { entries: (await h.archive.names(NOVEMBER)) ?? [], copy: h.fs.isFile(COPY), sidecar: h.fs.isFile(COPY + META), keeper: h.fs.isFile(KEEPER) },

@@ -57,12 +57,12 @@ export class RootSizes {
     return !waiting && (this.total(roots) ?? 0) > limitBytes;
   }
 
-  /** Notes that a trim over `roots` was held back by an archive's lock: no pass is asked for until HELD_BACK_RETRY_MS passed. */
-  holdBack(roots: readonly string[]): void {
+  /** Notes that a trim over `roots` was held back by an archive's lock: no pass is asked for until `waitMs` (HELD_BACK_RETRY_MS) passed. */
+  holdBack(roots: readonly string[], waitMs: number = HELD_BACK_RETRY_MS): void {
     for (const root of roots) {
       const entry = this.entries.get(root);
       if (entry !== undefined) {
-        entry.retryAt = this.now() + HELD_BACK_RETRY_MS;
+        entry.retryAt = this.now() + waitMs;
       }
     }
   }

@@ -147,6 +147,8 @@ export interface Removal {
   readonly removedNames: readonly string[];
   /** Entries named in `expected` that stayed because they no longer have the size and CRC-32 they were listed with. */
   readonly changedNames?: readonly string[];
+  /** Entries named in the call that the archive no longer held under the lock: another window removed them first. */
+  readonly goneNames?: readonly string[];
   readonly compact: boolean;
   /** The live bytes the archive lost, from its directory before and after the removal. 0 when nothing was removed. */
   readonly freedLiveBytes?: number;
@@ -161,6 +163,8 @@ interface RemoveDone extends WriteDone {
   readonly removedNames: readonly string[];
   /** The entries that stayed because they changed since the caller listed them. */
   readonly changedNames?: readonly string[];
+  /** The entries asked for that the archive no longer held. */
+  readonly goneNames?: readonly string[];
 }
 
 /** What a background size scan sizes archives with: see `ArchiveStore.sizeScan`. */
@@ -1254,6 +1258,7 @@ export class ArchiveStore {
         removed: done.removedNames.length,
         removedNames: done.removedNames,
         changedNames: done.changedNames ?? [],
+        goneNames: done.goneNames ?? [],
         compact: done.compact,
         freedLiveBytes: done.freedLiveBytes ?? 0,
       };
@@ -1287,9 +1292,11 @@ export class ArchiveStore {
     const asked = [...new Set(entryNames)].filter((name) => live.has(name));
     const versions = asked.filter((name) => unchanged(name));
     const changedNames = asked.filter((name) => !unchanged(name));
+    // Another window got to these first: they are not a failure, and they count as progress for a size trim.
+    const goneNames = [...new Set(entryNames)].filter((name) => !live.has(name));
     const names = versions.flatMap((name) => [name, name + META_SUFFIX]).filter((name) => live.has(name));
     if (names.length === 0) {
-      return { entries: writer.directory.entries, touched: [], compact: false, removedNames: [], changedNames };
+      return { entries: writer.directory.entries, touched: [], compact: false, removedNames: [], changedNames, goneNames };
     }
     // Sidecar entries of versions that are gone label nothing: they don't keep an archive alive, and go with it.
     const leaving = new Set(names);
@@ -1299,7 +1306,7 @@ export class ArchiveStore {
     const liveBefore = writer.directory.fileSize - writer.directory.deadBytes;
     if (names.length + orphans.length === writer.directory.records.length) {
       await writer.deleteArchive();
-      return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions, changedNames, freedLiveBytes: liveBefore };
+      return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions, changedNames, goneNames, freedLiveBytes: liveBefore };
     }
     if (mode === 'drop') {
       await writer.drop(names);
@@ -1313,6 +1320,7 @@ export class ArchiveStore {
       compact: needsCompaction(writer.directory, this.tunables),
       removedNames: versions,
       changedNames,
+      goneNames,
       freedLiveBytes: Math.max(0, liveBefore - liveAfter),
     };
   }
