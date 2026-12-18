@@ -98,8 +98,13 @@ function pickedInOrder(files: readonly SizedFile[], order: TrimOrder, keep: Keep
   // oldest time is found once, not in every comparison of the sort.
   const oldest = new Map<SizedFile, number>();
   for (const file of files) {
-    if (file.versions.length > 0) {
-      oldest.set(file, Math.min(...file.versions.map((entry) => entry.version.time)));
+    // A loop, not `Math.min(...times)`: a file can hold more versions than a call takes as arguments.
+    let first: number | undefined;
+    for (const entry of file.versions) {
+      first = first === undefined ? entry.version.time : Math.min(first, entry.version.time);
+    }
+    if (first !== undefined) {
+      oldest.set(file, first);
     }
   }
   return [...oldest.keys()]

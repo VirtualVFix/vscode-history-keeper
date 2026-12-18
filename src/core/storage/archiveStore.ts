@@ -6,7 +6,7 @@ import type { CensusArchive, CensusCancel, ContentIdentity, Log, RecorderSource 
 import { META_SUFFIX, type FileLocation, type Version, type VersionMeta } from '../../model';
 import { Archives, needsCompaction, type ArchiveDirectory, type ArchiveEntry, type ArchiveWriter, type NewEntry } from '../archive/archives';
 import { crc32 } from '../archive/crc32';
-import { LOCAL_EXTRA_LENGTH, LOCAL_HEADER_LENGTH } from '../archive/format';
+import { CENTRAL_HEADER_LENGTH, LOCAL_EXTRA_LENGTH, LOCAL_HEADER_LENGTH } from '../archive/format';
 import { parseArchiveFileName } from '../archive/names';
 import { ARCHIVE_TUNABLES, ArchiveError, type ArchiveFiles, type ArchiveHandle, type ArchiveHost, type ArchiveTunables, type FileStamp } from '../archive/ports';
 import { exceedsReadLimits } from '../archive/reader';
@@ -19,6 +19,7 @@ import { contentIdentityOf } from './contentIdentity';
 import { syncArchiveUpToRoot } from './durable';
 import { archivePathOf, entryFileName, entryFolderOf, folderToRelative, monthOf, SIZE_LOCK_ARCHIVE_NAME, versionPathOfEntry } from './archivePaths';
 import { readMeasured } from './fileBytes';
+import { maxOf } from './lists';
 import type { HistoryFileSystem } from './fileSystem';
 import { orphanSidecarNames } from './names';
 import { buildVersion } from './versionFolder';
@@ -111,7 +112,7 @@ export interface ArchiveSaveRequest {
  * same second already holds the version at `versionPath` that is not plain (only for a `refuseProtected` request).
  */
 export type ArchiveSaveResult =
-  | { readonly outcome: 'archived'; readonly archivePath: string }
+  | { readonly outcome: 'archived'; readonly archivePath: string; readonly addedLiveBytes: number }
   | { readonly outcome: 'plain' }
   | { readonly outcome: 'refused'; readonly versionPath: string };
 
@@ -131,6 +132,10 @@ interface WriteDone {
   readonly entries: readonly ArchiveEntry[];
   readonly touched: readonly string[];
   readonly compact: boolean;
+  /** The live bytes the archive gained by the write (a replaced entry's bytes taken off), when the write says. */
+  readonly addedLiveBytes?: number;
+  /** The live bytes the archive lost by the write, from its directory before and after (the whole archive when its file went). */
+  readonly freedLiveBytes?: number;
 }
 
 /**
@@ -140,7 +145,11 @@ interface WriteDone {
 export interface Removal {
   readonly removed: number;
   readonly removedNames: readonly string[];
+  /** Entries named in `expected` that stayed because they no longer have the size and CRC-32 they were listed with. */
+  readonly changedNames?: readonly string[];
   readonly compact: boolean;
+  /** The live bytes the archive lost, from its directory before and after the removal. 0 when nothing was removed. */
+  readonly freedLiveBytes?: number;
   /** A `drop` that the archive's lock, a clash with another window or a moved file held back: it clears by itself. */
   readonly heldBack?: boolean;
   /** A `drop` that a full archive refused: it can't be rewritten, and tries again won't change that. */
@@ -150,11 +159,23 @@ export interface Removal {
 /** `WriteDone` of a removal, with the version entries it removed. */
 interface RemoveDone extends WriteDone {
   readonly removedNames: readonly string[];
+  /** The entries that stayed because they changed since the caller listed them. */
+  readonly changedNames?: readonly string[];
+}
+
+/** What a background size scan sizes archives with: see `ArchiveStore.sizeScan`. */
+export interface ScanSizer {
+  /** The sizes of the archives of `storageRoot`, undefined once `stopped` says so. An archive it couldn't read counts nothing and sets `incomplete`. */
+  sizeOfArchives(storageRoot: string, stopped: () => boolean): Promise<{ readonly live: number; readonly disk: number } | undefined>;
+  /** Whether an archive the scan met couldn't be read: the sizes it gave are a floor, not a measure. */
+  readonly incomplete: boolean;
 }
 
 /** The size lock of a storage root, while a size trim holds it. */
 export interface SizeLockHold {
   release(): Promise<void>;
+  /** False once the heartbeat found the lock gone or taken by another window: nothing may be removed under it any more. */
+  readonly held: boolean;
 }
 
 /** A save that leaves the version to the caller as a plain file. */
@@ -244,9 +265,10 @@ function entriesByName(entries: readonly ArchiveEntry[]): Map<string, ArchiveEnt
   return new Map(entries.map((entry) => [entry.name, entry]));
 }
 
-/** The bytes `entry` takes where it sits in the file: its local header, name, extra field and data. */
+/** The bytes `entry` takes in the file: its local header, name, extra field and data, and its central record. */
 function localLength(entry: ArchiveEntry): number {
-  return LOCAL_HEADER_LENGTH + Buffer.byteLength(entry.name, 'utf8') + LOCAL_EXTRA_LENGTH + entry.compressedSize;
+  const nameLength = Buffer.byteLength(entry.name, 'utf8');
+  return LOCAL_HEADER_LENGTH + nameLength + LOCAL_EXTRA_LENGTH + entry.compressedSize + CENTRAL_HEADER_LENGTH + nameLength + LOCAL_EXTRA_LENGTH;
 }
 
 /** Records each of `pairs` as `kept`: it stays plain. */
@@ -374,14 +396,14 @@ export class ArchiveStore {
   /**
    * Takes the size lock of `storageRoot`: the lock of the pseudo archive `SIZE_LOCK_ARCHIVE_NAME`, held by the one size trim
    * that runs on the root at a time, across windows. With `once` it is tried one time (a stale lock is still broken); with
-   * `wait` it is waited for up to the lock wait. `busy` when another window holds it. A root this store may not write
-   * (an untrusted workspace's) has no lock: nothing there is written but plain files, as before.
+   * `wait` it is waited for up to the lock wait. `busy` when another window holds it.
    */
   async lockSize(storageRoot: string, wait: 'once' | 'wait'): Promise<SizeLockHold | 'busy'> {
-    if (!this.mayWrite(storageRoot)) {
-      return { release: () => Promise.resolve() };
-    }
     try {
+      // The same call whether or not this window may write archives in the root. There is one lock format, so a trusted
+      // and an untrusted window on one folder respect each other's trim. `lockOnly` opens and writes no archive, only the
+      // lock file and the leftovers of the pseudo archive. A lock file with malformed content reads as busy or as stale by
+      // the normal rules of `ArchiveLock` (its age on the archive clock), and never throws.
       return await this.archives.lockOnly(this.deps.path.join(storageRoot, SIZE_LOCK_ARCHIVE_NAME), wait);
     } catch (error) {
       if (error instanceof ArchiveError && error.kind === 'lockTimeout') {
@@ -450,6 +472,55 @@ export class ArchiveStore {
    * without a further read: the guard and the retry wait of the host both stop at it.
    */
   censusArchives(listing: HistoryFileSystem, cancel: CensusCancel): (storageRoot: string) => AsyncGenerator<CensusArchive> {
+    const reader = this.readOnlyReader(cancel);
+    return (storageRoot) => this.censusIndexes(reader, listing, cancel, storageRoot);
+  }
+
+  /**
+   * What a background size scan reads archives through: the same private, read-only reader as a count has (an archive guard
+   * of its own, a directory cache of its own, no lock, no recovery, no write), and `listing` to find the archives of a root.
+   * An archive that can't be read (damaged, unreadable, refused by the guard) makes the scan `incomplete`: its size is
+   * unknown, not zero, and the trim queued behind the scan reads it in the write queue, where it may be repaired.
+   */
+  sizeScan(listing: HistoryFileSystem, cancel: CensusCancel): ScanSizer {
+    const reader = this.readOnlyReader(cancel);
+    let incomplete = false;
+    return {
+      get incomplete() {
+        return incomplete;
+      },
+      sizeOfArchives: async (storageRoot, stopped) => {
+        let live = 0;
+        let disk = 0;
+        for (const { archivePath } of (await this.layoutOf(storageRoot, listing)).archives) {
+          if (stopped()) {
+            return undefined;
+          }
+          try {
+            const directory = await reader.read(archivePath);
+            if (directory !== undefined) {
+              live += directory.fileSize - directory.deadBytes;
+              disk += directory.fileSize;
+            }
+          } catch {
+            // A cancel surfaces as any error of the port or the retry wait: it ends the scan without a size.
+            if (stopped()) {
+              return undefined;
+            }
+            incomplete = true;
+          }
+        }
+        return { live, disk };
+      },
+    };
+  }
+
+  /**
+   * A reader that shares no decision with the store's operations: a new archive guard (its refusals are logged once per
+   * session through the store's shared set) and a new read-only `Archives` with its own directory cache and no metrics.
+   * Once `cancel` is set it reads nothing further: the guard and the retry wait of the host both stop at it.
+   */
+  private readOnlyReader(cancel: CensusCancel): Archives {
     const { config, rawFs, path, log } = this.deps;
     const guard = new GuardedArchiveFiles({ files: config.files, fs: rawFs, path, log, roots: this.deps.roots, warned: this.guardWarned });
     const host: ArchiveHost = {
@@ -466,8 +537,7 @@ export class ArchiveStore {
         }
       },
     };
-    const reader = new Archives({ files: stoppedBy(guard, cancel), host, log, ...(config.tunables === undefined ? {} : { tunables: config.tunables }) });
-    return (storageRoot) => this.censusIndexes(reader, listing, cancel, storageRoot);
+    return new Archives({ files: stoppedBy(guard, cancel), host, log, ...(config.tunables === undefined ? {} : { tunables: config.tunables }) });
   }
 
   /** The archives of `storageRoot` as one count reads them with `reader`: see `censusArchives`. */
@@ -782,12 +852,29 @@ export class ArchiveStore {
     if (stat === undefined) {
       return false;
     }
-    const candidates = archived.filter((found) => found.entry.size === stat.size && sameMeta(found.version, version));
-    if (candidates.length === 0) {
+    // A listing that read names alone gives an archived row no label: an entry with a sidecar is read here, and only when its
+    // size matches the plain file's, so a labeled checkpoint held twice is one version whichever way it was listed.
+    const sized = archived.filter((entry) => entry.entry.size === stat.size);
+    if (sized.length === 0) {
       return false;
     }
+    // The plain side is read the same way, from its sidecar file: a listing of names alone gives the plain version no label either.
     const sidecar = await fs.stat(version.versionPath + META_SUFFIX);
     if (sidecar !== undefined && (sidecar.type !== 'file' || sidecar.size > MAX_SIDECAR_BYTES)) {
+      return false;
+    }
+    const plainMeta: VersionMeta | undefined = sidecar === undefined ? { kind: 'save' } : (await this.plainLabelOf(version.versionPath))?.meta;
+    if (plainMeta === undefined) {
+      return false;
+    }
+    const candidates: ArchivedVersion[] = [];
+    for (const found of sized) {
+      const labeled = found.indexed.hasSidecar ? await this.withMeta(found) : found.version;
+      if (sameMeta(labeled, plainMeta)) {
+        candidates.push(found);
+      }
+    }
+    if (candidates.length === 0) {
       return false;
     }
     let bytes: Uint8Array | undefined;
@@ -922,7 +1009,7 @@ export class ArchiveStore {
     const month = monthOf(request.timestamp);
     const layout = await this.layoutOf(storageRoot);
     const ofMonth = layout.archives.filter((ref) => ref.month === month);
-    let part = Math.max(1, ...ofMonth.map((ref) => ref.part));
+    let part = maxOf(1, ofMonth.map((ref) => ref.part));
     for (let tried = 0; tried < MAX_PARTS_TRIED; tried += 1) {
       const archivePath = archivePathOf(storageRoot, month, part, this.deps.path);
       if (layout.folders.has(this.deps.path.basename(archivePath))) {
@@ -938,9 +1025,10 @@ export class ArchiveStore {
         this.keptPlain(request.sourcePath, archivePath, 'lockTimeout');
         return PLAIN_RESULT;
       }
+      let done: WriteDone;
       try {
         await this.ensureRoot(storageRoot);
-        const done = await this.archives.update(archivePath, (writer) => this.append(writer, request, archivePath, ofMonth));
+        done = await this.archives.update(archivePath, (writer) => this.append(writer, request, archivePath, ofMonth));
         this.advanceBaseline(archivePath, done.entries, done.touched);
       } catch (error) {
         if (error instanceof ProtectedVersionFound) {
@@ -960,7 +1048,7 @@ export class ArchiveStore {
         return PLAIN_RESULT;
       }
       await this.dropFromOtherParts(ofMonth, archivePath, request.entryName, request.refuseProtected === true);
-      return { outcome: 'archived', archivePath };
+      return { outcome: 'archived', archivePath, addedLiveBytes: done.addedLiveBytes ?? 0 };
     }
     this.keptPlain(request.sourcePath, archivePathOf(storageRoot, month, part, this.deps.path), 'full');
     return PLAIN_RESULT;
@@ -983,8 +1071,10 @@ export class ArchiveStore {
       // The replaced version's label must not stay on the new one, and a replace in one write can't also delete it.
       items.push({ name: sidecarName, data: encoder.encode(serializeSidecar({ kind: 'save' })), mtimeMs: time });
     }
+    const liveBefore = writer.directory.fileSize - writer.directory.deadBytes;
     await writer.append(items, 'replace');
-    return { entries: writer.directory.entries, touched: items.map((item) => item.name), compact: false };
+    const liveAfter = writer.directory.fileSize - writer.directory.deadBytes;
+    return { entries: writer.directory.entries, touched: items.map((item) => item.name), compact: false, addedLiveBytes: liveAfter - liveBefore };
   }
 
   /**
@@ -1160,7 +1250,13 @@ export class ArchiveStore {
     try {
       const done = await this.archives.update(archivePath, (writer) => this.removeUnderLock(writer, entryNames, mode, expected));
       this.advanceBaseline(archivePath, done.entries, done.touched);
-      return { removed: done.removedNames.length, removedNames: done.removedNames, compact: done.compact };
+      return {
+        removed: done.removedNames.length,
+        removedNames: done.removedNames,
+        changedNames: done.changedNames ?? [],
+        compact: done.compact,
+        freedLiveBytes: done.freedLiveBytes ?? 0,
+      };
     } catch (error) {
       if (mode === 'erase' || !(error instanceof ArchiveError)) {
         throw error;
@@ -1188,26 +1284,37 @@ export class ArchiveStore {
       const now = entryOf.get(name);
       return wanted === undefined || (now !== undefined && now.size === wanted.size && now.crc32 === wanted.crc32);
     };
-    const versions = [...new Set(entryNames)].filter((name) => live.has(name) && unchanged(name));
+    const asked = [...new Set(entryNames)].filter((name) => live.has(name));
+    const versions = asked.filter((name) => unchanged(name));
+    const changedNames = asked.filter((name) => !unchanged(name));
     const names = versions.flatMap((name) => [name, name + META_SUFFIX]).filter((name) => live.has(name));
     if (names.length === 0) {
-      return { entries: writer.directory.entries, touched: [], compact: false, removedNames: [] };
+      return { entries: writer.directory.entries, touched: [], compact: false, removedNames: [], changedNames };
     }
     // Sidecar entries of versions that are gone label nothing: they don't keep an archive alive, and go with it.
     const leaving = new Set(names);
     const orphans = orphanSidecarNames(live, leaving);
     // Records the layer can't read, and foreign records (a `.meta.json` that is no version's sidecar), stay in the file, so
     // only an archive with nothing but our entries is deleted.
+    const liveBefore = writer.directory.fileSize - writer.directory.deadBytes;
     if (names.length + orphans.length === writer.directory.records.length) {
       await writer.deleteArchive();
-      return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions };
+      return { entries: [], touched: [...names, ...orphans], compact: false, removedNames: versions, changedNames, freedLiveBytes: liveBefore };
     }
     if (mode === 'drop') {
       await writer.drop(names);
     } else {
       await writer.rewrite({ drop: names });
     }
-    return { entries: writer.directory.entries, touched: names, compact: needsCompaction(writer.directory, this.tunables), removedNames: versions };
+    const liveAfter = writer.directory.fileSize - writer.directory.deadBytes;
+    return {
+      entries: writer.directory.entries,
+      touched: names,
+      compact: needsCompaction(writer.directory, this.tunables),
+      removedNames: versions,
+      changedNames,
+      freedLiveBytes: Math.max(0, liveBefore - liveAfter),
+    };
   }
 
   /**
@@ -1267,8 +1374,8 @@ export class ArchiveStore {
 
   /**
    * The bytes removing each of `versions` frees from its archive: the entry as it sits in the file (local header, name,
-   * extra and data) and its sidecar entry's, by version path. The central records aren't counted, so the sum is a little
-   * under what a compaction gets back. Only directories are read.
+   * extra and data) and its central record, and the same for its sidecar entry, by version path: what a compaction gets
+   * back. Only directories are read.
    */
   async localFootprints(versions: readonly ArchivedVersion[]): Promise<Map<string, number>> {
     const sizes = new Map<string, number>();
@@ -1311,7 +1418,7 @@ export class ArchiveStore {
     const layout = await this.layoutOf(storageRoot);
     const ofMonth = layout.archives.filter((ref) => ref.month === month);
     const todo = await this.settleInHeldParts(storageRoot, ofMonth, pairs, results, control);
-    let part = Math.max(1, ...ofMonth.map((ref) => ref.part));
+    let part = maxOf(1, ofMonth.map((ref) => ref.part));
     // Batches still to write, in order: the whole `todo` first, and the halves of a batch that no empty part holds.
     const batches: PairEntry[][] = todo.length === 0 ? [] : [todo];
     for (let tried = 0; tried < MAX_PARTS_TRIED && batches.length > 0 && !control.stopped(); tried += 1) {

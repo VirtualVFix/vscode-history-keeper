@@ -67,6 +67,15 @@ export class RootSizes {
     }
   }
 
+  /** Whether a pass over `roots` was held back (`holdBack`) and its retry time has not come yet. */
+  isHeldBack(roots: readonly string[]): boolean {
+    const now = this.now();
+    return roots.some((root) => {
+      const retryAt = this.entries.get(root)?.retryAt;
+      return retryAt !== undefined && now < retryAt;
+    });
+  }
+
   /** Whether `root` has a size entry: `added` does nothing before that. */
   knows(root: string): boolean {
     return this.entries.has(root);
@@ -97,6 +106,21 @@ export class RootSizes {
         this.entries.delete(root);
       }
     }
+  }
+
+  /**
+   * Forgets what is known of `roots`: history was moved into or out of them by something this window's saves didn't count,
+   * so the next save measures them again instead of trusting a size from before the move.
+   */
+  forget(roots: readonly string[]): void {
+    for (const root of roots) {
+      this.entries.delete(root);
+    }
+  }
+
+  /** Forgets every root, as `forget` does for the roots a storage move touched (any of them, source or destination). */
+  forgetAll(): void {
+    this.entries.clear();
   }
 
   /** Records a full measure of `root`, and whether the project's last trim was stuck, under `limitBytes` and `order`. */

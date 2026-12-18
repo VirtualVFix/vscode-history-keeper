@@ -16,6 +16,7 @@ import type { AppendedEntry, ArchiveStore, HeldPair, PairClaimer, PairEntry } fr
 import { fileHolds, readMeasured } from './fileBytes';
 import type { EntryStat, HistoryFileSystem } from './fileSystem';
 import { listedAt, removeEmptyFolders } from './folderMove';
+import { pushAll } from './lists';
 import { parseVersionFileName, tempFileName, TEMP_SUFFIX, versionNameOfSidecar } from './names';
 import { MAX_SIDECAR_BYTES, parseSidecar } from './sidecar';
 import type { FolderDeps } from './versionFolder';
@@ -544,7 +545,7 @@ export class ArchiveIntake {
     const moved: string[] = [];
     for (const group of groupsByBytes(measured, this.maxBatchBytes)) {
       const done = await this.runGroup(root, group);
-      moved.push(...done.moved);
+      pushAll(moved, done.moved);
       stayed += done.stayed;
     }
     return { moved, stayed };
@@ -583,7 +584,7 @@ export class ArchiveIntake {
         } else if (outcome === 'stayed') {
           stayed += 1;
         } else if (appended) {
-          remove.push(...appendedEntriesOf(entry));
+          pushAll(remove, appendedEntriesOf(entry));
         }
       }
       return remove;

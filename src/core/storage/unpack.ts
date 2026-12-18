@@ -15,6 +15,7 @@ import { fileHolds } from './fileBytes';
 import type { ListedEntryType } from './fileSystem';
 import { listedAt, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
+import { pushAll } from './lists';
 import { orphanSidecarNames, parseVersionFileName } from './names';
 import type { FolderDeps } from './versionFolder';
 
@@ -106,7 +107,10 @@ export class ArchiveUnpacker {
         tally.extracted += 1;
       }
     }
-    tally.left.push(...done.left.map((stayed) => stayed.path));
+    pushAll(
+      tally.left,
+      done.left.map((stayed) => stayed.path),
+    );
   }
 
   /**

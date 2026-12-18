@@ -14,6 +14,7 @@ import { addFoldersUpToRoot, errnoOf, flushed, syncArchiveUpToRoot, syncFoldersN
 import { fileHolds } from './fileBytes';
 import { deleteEmptyFolderQuietly, listedAt, placeNew, takeBackLabelCopy } from './folderMove';
 import { isInside } from './layout';
+import { maxOf, pushAll } from './lists';
 import { orphanSidecarNames, parseVersionFileName, versionFileName } from './names';
 import { sameBytes } from './rules';
 import type { FolderDeps } from './versionFolder';
@@ -327,7 +328,7 @@ export class ArchiveMover {
           }
         }
         if (alike) {
-          drop.push(...entryNamesOf(plan));
+          pushAll(drop, entryNamesOf(plan));
           if (elsewhere !== undefined) {
             copiesIn.add(elsewhere.archivePath);
           }
@@ -554,7 +555,10 @@ export class ArchiveMover {
         for (let tried = 0; pending.length > 0 && tried < MAX_PARTS_TRIED; tried += 1) {
           const archivePath = archivePathOf(toRoot, month, part, this.deps.path);
           if (layout.folders.has(this.deps.path.basename(archivePath))) {
-            landing.clashed.push(...pending.map((plan) => ({ plan, why: `${archivePath} is a folder of history, not an archive.` })));
+            pushAll(
+              landing.clashed,
+              pending.map((plan) => ({ plan, why: `${archivePath} is a folder of history, not an archive.` })),
+            );
             pending = [];
             break;
           }
@@ -565,15 +569,19 @@ export class ArchiveMover {
           }
           const current = pending;
           const result = await this.kit.archives.update(archivePath, (w) => this.appendUnderLock(w, archivePath, current, data));
-          landing.gone.push(...result.same, ...result.added);
+          pushAll(landing.gone, result.same);
+          pushAll(landing.gone, result.added);
           if (result.same.length > 0) {
             landing.copiesIn.add(archivePath);
           }
-          landing.clashed.push(...result.clashed);
+          pushAll(landing.clashed, result.clashed);
           pending = result.full ? result.free : [];
           part += result.full ? 1 : 0;
         }
-        landing.clashed.push(...pending.map((plan) => ({ plan, why: `${month} has no room left in ${toRoot}.` })));
+        pushAll(
+          landing.clashed,
+          pending.map((plan) => ({ plan, why: `${month} has no room left in ${toRoot}.` })),
+        );
       }
     }
   }
@@ -806,7 +814,7 @@ export class ArchiveMover {
           this.left(`${source}/${plan.from}`, 'it changed while the history moved, so it stays here.');
           left?.push(`${source}/${plan.from}`);
         } else {
-          drop.push(...entryNamesOf(plan));
+          pushAll(drop, entryNamesOf(plan));
           removed += 1;
         }
       }
@@ -1080,5 +1088,8 @@ export class ArchiveMover {
 
 /** The latest part of `month` that `layout` holds, or the first one. */
 function latestPart(layout: RootLayout, month: string): number {
-  return Math.max(1, ...layout.archives.filter((ref) => ref.month === month).map((ref) => ref.part));
+  return maxOf(
+    1,
+    layout.archives.filter((ref) => ref.month === month).map((ref) => ref.part),
+  );
 }

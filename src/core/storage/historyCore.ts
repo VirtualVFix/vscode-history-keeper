@@ -54,6 +54,7 @@ import { eligibilityOfVerdict } from './eligibility';
 import { fileHolds, fileMatchesIdentity } from './fileBytes';
 import type { EntryStat, EntryType, HistoryFileSystem, ListedEntryType } from './fileSystem';
 import { listedAt, type MergeContext, removeEmptyFolders } from './folderMove';
+import { pushAll } from './lists';
 import { moveFileVersions, moveFolderVersions, moveStorageRoot, removeEmptiedRoot, type RootMove } from './historyMoves';
 import { BYTES_PER_MB, measureRootSizes, plainVersionBytes, plainVersionStats, sumOf, writtenFootprint, type PlainStamp, type PlainStats, type RootSize, type SizeDeps } from './historySize';
 import {
@@ -221,6 +222,36 @@ interface RemovalReport {
   readonly heldBackArchives: readonly string[];
   /** Archives that can't be rewritten because they are full: their versions stay, and a trim picks others. */
   readonly fullArchives: readonly string[];
+  /** Versions that were not there to remove (another window or program got there first): no removal of this call, and no failure. */
+  readonly gone: number;
+  /** The live bytes the removals really freed: each archive's directory before and after, the stamps of the plain files. */
+  readonly freedBytes: number;
+  /** The source files of the versions that really went. */
+  readonly sourcePaths: readonly string[];
+  /** The version paths found changed at delete time (another program wrote there, another window replaced the entry): they stay. */
+  readonly changed: readonly string[];
+}
+
+/** What a `removeVersions` call has done so far, kept outside it so a failure part way still leaves it known. */
+interface RemovalProgress {
+  removed: number;
+  gone: number;
+  freedBytes: number;
+  readonly sourcePaths: Set<string>;
+  readonly changed: string[];
+  readonly dirs: Set<string>;
+  readonly heldBackArchives: string[];
+  readonly fullArchives: string[];
+}
+
+/** A removal that failed part way: `report` says what went before the failure, `failure` is the error. */
+class PartialRemoval extends Error {
+  constructor(
+    readonly report: RemovalReport,
+    readonly failure: unknown,
+  ) {
+    super(errorText(failure));
+  }
 }
 
 /** What the size messages of the log call the history of `project`: its name, or `_external`. */
@@ -248,12 +279,23 @@ interface TakeResult {
   readonly pick: SizeTrimPick;
   /** The pass stopped short with a version left out only because it is too recent (`RECENT_SAVE_GRACE_MS`). */
   readonly graceHeld: boolean;
-  /** What the pass measured last, after every batch it removed: what the project weighs now. */
+  /** What the pass measured first, under the lock: what the project weighed when the trim began. */
+  readonly firstSizes: readonly RootSize[];
+  /** What the pass measured last, at the end of its last round: what the project weighs now. */
   readonly lastSizes: readonly RootSize[];
   /** The archives the trim removed versions from, the full and busy ones left out: the ones it may compact. */
   readonly touchedArchives: ReadonlySet<string>;
-  /** The source files of every version the trim asked to remove. */
+  /** The source files of the versions the trim really removed. */
   readonly sourcePaths: readonly string[];
+  /** The error that stopped the pass part way, when a removal failed: what went before it is counted. */
+  readonly failure?: { readonly error: unknown };
+  /** The size lock was lost (taken or broken by another window) and the pass stopped. */
+  readonly lockLost: boolean;
+}
+
+/** The size lock a trim holds. A pass that loses it takes it again, once, and what is held then is in `current`. */
+interface SizeLockRef {
+  current: SizeLockHold;
 }
 
 /** Most plain versions one batch of a size trim removes before it measures again. */
@@ -276,23 +318,37 @@ interface ListedIdentities {
 }
 
 /**
- * The first batch of a pick, in its order: the longest run of picks that sit in one container. An archive is one container
- * (one lock, one rewrite); the plain files together are another, at most `PLAIN_BATCH_SIZE` of them.
+ * A pick grouped by container, each group a batch: one batch for each archive (one lock, one rewrite), and the plain files
+ * together in chunks of `PLAIN_BATCH_SIZE`. The batches are ordered by their earliest pick, and a group keeps the order of its picks.
  */
-function firstBatch(drop: readonly Version[], archiveOf: (version: Version) => string | undefined): Version[] {
-  const first = drop[0];
-  if (first === undefined) {
-    return [];
-  }
-  const container = archiveOf(first);
-  const batch: Version[] = [];
-  for (const version of drop) {
-    if (archiveOf(version) !== container || (container === undefined && batch.length >= PLAIN_BATCH_SIZE)) {
-      break;
+function batchesByContainer(drop: readonly Version[], archiveOf: (version: Version) => string | undefined): Version[][] {
+  const groups = new Map<string, Version[]>();
+  const plain: Version[] = [];
+  /** The first place each container was picked at, plain files included. */
+  const earliest = new Map<string, number>();
+  drop.forEach((version, at) => {
+    const archivePath = archiveOf(version);
+    const key = archivePath === undefined ? '' : `a${archivePath}`;
+    if (!earliest.has(key)) {
+      earliest.set(key, at);
     }
-    batch.push(version);
+    if (archivePath === undefined) {
+      plain.push(version);
+    } else {
+      const group = groups.get(key) ?? [];
+      group.push(version);
+      groups.set(key, group);
+    }
+  });
+  const placed: { readonly at: number; readonly batches: Version[][] }[] = [...groups].map(([key, versions]) => ({ at: earliest.get(key) ?? 0, batches: [versions] }));
+  if (plain.length > 0) {
+    const chunks: Version[][] = [];
+    for (let from = 0; from < plain.length; from += PLAIN_BATCH_SIZE) {
+      chunks.push(plain.slice(from, from + PLAIN_BATCH_SIZE));
+    }
+    placed.push({ at: earliest.get('') ?? 0, batches: chunks });
   }
-  return batch;
+  return placed.sort((a, b) => a.at - b.at).flatMap((group) => group.batches);
 }
 
 /** Whether two stamps are the same file as far as a stat tells (both missing counts). */
@@ -409,10 +465,12 @@ export class HistoryCore {
   /** The archives a size trim found full, per project key, as they looked then: a trim leaves them alone until they change. */
   private readonly fullArchives = new Map<string, Map<string, { readonly size: number; readonly mtime: number }>>();
   /**
-   * The projects (by `projectKey`) whose line about a trim that busy archives held back was said: once an episode, until a
-   * pass takes something or finds the project under the limit.
+   * The reason (by `projectKey`) of the last line about a trim that was held back (the size lock, busy archives, versions of
+   * the last minute): one line per reason in an episode, until a pass takes something or finds the project under the limit.
    */
-  private readonly busyNoted = new Set<string>();
+  private readonly busyNoted = new Map<string, string>();
+  /** The zips whose forced compaction after a size trim failed, by project (`projectKey`): the next eligible pass or a Purge compacts them. */
+  private readonly compactionsOwed = new Map<string, Set<string>>();
   /** Whether the debug line about a drain or a dispose was written since the last drain began. */
   private drainNoted = false;
   /** The version window of each source file that has one open, by `windowKey` of its path. A file that isn't here is idle. */
@@ -788,7 +846,11 @@ export class HistoryCore {
         return group;
       };
       for (const [sourcePath, versions] of await walkVersions(this.folderDeps, root, sourceDirOf)) {
-        groupOf(sourcePath).plain.push(...versions);
+        // Pushed one by one: a file's versions can outnumber what a call takes as arguments.
+        const group = groupOf(sourcePath);
+        for (const version of versions) {
+          group.plain.push(version);
+        }
       }
       const here = store === undefined ? [] : await store.versionsIn(root, sourceDirOf, withMeta);
       for (const archived of here.filter((found) => !seen.has(archivedKey(found)))) {
@@ -809,11 +871,22 @@ export class HistoryCore {
         // is deleted as a file.
         const dropped: Version[] = [];
         for (const group of await this.versionGroups([root], false)) {
-          dropped.push(...selectPurge(await this.shownVersions(group.plain, group.archived), now, limits));
+          pushAll(dropped, selectPurge(await this.shownVersions(group.plain, group.archived), now, limits));
         }
         if (dropped.length > 0) {
           // Counts what was removed: an archive that is locked, or may not be written, keeps its versions.
-          deleted += (await this.removeVersions(dropped, true, 'drop')).removed;
+          try {
+            deleted += (await this.removeVersions(dropped, true, 'drop', { reportPartial: true })).removed;
+          } catch (error) {
+            if (!(error instanceof PartialRemoval)) {
+              throw error;
+            }
+            // What went before the failure is reported and shown, and the failure goes on to the caller.
+            if (deleted + error.report.removed > 0) {
+              this.deps.notify({});
+            }
+            throw error.failure;
+          }
         }
       }
       // After the age and count limits, so the trim only takes what those left; each project and `_external` on its own.
@@ -867,7 +940,9 @@ export class HistoryCore {
     }
     // Before the early return: a trim queued before a drain still runs, and it must keep what a save of the drain wrote.
     const key = projectKey(loc.project);
-    // The save is kept by what it is (its file and second), not where it sits: a rename or an intake moves the version.
+    // The save is kept by what it is (its file and second), not where it sits: a rename or an intake moves the version. The
+    // pair (folded source, second) is enough to name it: a file has at most one version per second, plus its plain twin (the
+    // copy of the same version that an archive holds too), and a twin is the same save.
     const saved: ProtectedSave = { source: loc.sourcePath, timestamp };
     const joined = this.sizeChecks.join(key, writtenPath, loc.storageRoot, netBytes, saved);
     if (this.disposed || this.flushing > 0) {
@@ -878,7 +953,10 @@ export class HistoryCore {
       }
       return;
     }
-    if (!joined && this.rootSizes.needsPass(this.rootsOf(loc.project), storageMaxSizeMB * BYTES_PER_MB, storageTrimOrder)) {
+    const roots = this.rootsOf(loc.project);
+    // A zip that owes a compaction asks for a pass once the retry time has passed, though the live bytes fit the limit.
+    const compactionDue = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && !this.rootSizes.isHeldBack(roots);
+    if (!joined && (this.rootSizes.needsPass(roots, storageMaxSizeMB * BYTES_PER_MB, storageTrimOrder) || compactionDue)) {
       const check = this.sizeChecks.start(key, writtenPath, saved);
       // Counted by `whenIdle` from here on. `runSizeCheck` catches everything, so nothing is left to handle.
       void this.tracked(() => this.runSizeCheck(key, loc.project, check));
@@ -899,6 +977,8 @@ export class HistoryCore {
   private async runSizeCheck(key: string, project: ProjectInfo | undefined, check: SizeCheck): Promise<void> {
     const name = historyName(project);
     let taken = this.sizeSettings();
+    /** The file guard of this scan: what it reads, and what a failure of it looks at. */
+    let scanFs: HistoryFileSystem | undefined;
     try {
       // One turn of the event loop first, on purpose: the measure starts in the background, after whatever the save's caller
       // does next, and not as part of the save's own run of disk calls.
@@ -918,20 +998,27 @@ export class HistoryCore {
       }
       // The trim this check queues runs only against the roots it measured.
       this.sizeChecks.measured(check, roots);
-      this.beginOperation();
+      // The scan only reads, and reads through guards of its own: it never begins the store's guards (that would clear the
+      // decisions of an operation running in the write queue), and no other scan shares them.
+      scanFs = new BoundaryFileSystem({ fs: this.deps.fs, path: this.path, log: this.deps.log, roots: () => this.authorizedRoots(), warned: this.boundaryWarned });
+      const sizer = this.archiveStore?.sizeScan(scanFs, check);
       const gone: string[] = [];
-      const sizes = await measureRootSizes(this.sizeDeps(), roots, () => check.cancelled, (folder) => gone.push(folder));
+      const sizes = await measureRootSizes({ fs: scanFs, path: this.path, archiveStore: sizer }, roots, () => check.cancelled, (folder) => gone.push(folder));
       if (sizes === undefined || check.cancelled) {
         this.deps.log.debug(`Size check for ${name} ended part way: it was called off, and records nothing.`);
         return;
       }
       if (gone.length > 0) {
-        await this.reportVanished(project, roots, gone);
+        await this.reportVanished(project, roots, gone, scanFs);
       }
       // A save that joined after the measure listed its folder may have written there unseen: when what it left takes the project
       // over the limit, the trim (which measures again in the queue) decides, instead of this measure recording "under".
       const unseen = Math.max(0, [...check.joinedBytes.values()].reduce((sum, bytes) => sum + bytes, 0));
-      if (bytesToFree(sumOf(sizes, 'live') + unseen, taken.limitBytes) === 0) {
+      // A zip the scan couldn't read counts nothing here: the sizes are a floor, and the queued trim, which reads in the write
+      // queue and may repair, decides. A zip that owes a compaction asks for the trim too.
+      const incomplete = sizer?.incomplete === true;
+      const compactionOwed = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && sumOf(sizes, 'disk') > taken.limitBytes;
+      if (!incomplete && !compactionOwed && bytesToFree(sumOf(sizes, 'live') + unseen, taken.limitBytes) === 0) {
         this.recordSizes(sizes, false, taken);
         this.busyNoted.delete(key);
         // The measure may have listed a folder before a save that joined it wrote there: what those saves left is added back.
@@ -947,7 +1034,7 @@ export class HistoryCore {
         this.deps.log.debug(`Size check for ${name} failed after it was called off, and says nothing more: ${errorText(error)}`);
         return;
       }
-      await this.reportFailedCheck(project, error);
+      await this.reportFailedCheck(project, error, scanFs);
       this.rootSizes.backOff(this.rootsOf(project), taken.limitBytes, taken.order);
     } finally {
       this.sizeChecks.finish(key, check);
@@ -955,9 +1042,9 @@ export class HistoryCore {
   }
 
   /** Logs a size measure that failed: a warning, unless a root of the project is gone, which is a debug line. */
-  private async reportFailedCheck(project: ProjectInfo | undefined, error: unknown): Promise<void> {
+  private async reportFailedCheck(project: ProjectInfo | undefined, error: unknown, scanFs?: HistoryFileSystem): Promise<void> {
     const name = historyName(project);
-    if (await this.anyRootGone(this.rootsOf(project))) {
+    if (await this.anyRootGone(this.rootsOf(project), scanFs)) {
       // Something deleted the history under the measure (a cleanup, the user): nothing is left to measure, nothing is wrong.
       this.deps.log.debug(`Didn't check the size of the history of ${name}: its storage is gone (${errorText(error)}).`);
       return;
@@ -969,9 +1056,9 @@ export class HistoryCore {
    * Says, at debug level, that folders went away while the size measure walked `roots`: the whole root (a cleanup, the
    * user), or a folder under it (a prune by another save). Both are counted as empty, and neither is a failure.
    */
-  private async reportVanished(project: ProjectInfo | undefined, roots: readonly string[], gone: readonly string[]): Promise<void> {
+  private async reportVanished(project: ProjectInfo | undefined, roots: readonly string[], gone: readonly string[], scanFs: HistoryFileSystem): Promise<void> {
     const name = historyName(project);
-    if (await this.anyRootGone(roots)) {
+    if (await this.anyRootGone(roots, scanFs)) {
       this.deps.log.debug(`Didn't check the size of the history of ${name}: its storage is gone.`);
     } else {
       this.deps.log.debug(`Measured the size of the history of ${name} with ${gone.length} folder(s) gone under it, counted as empty.`);
@@ -979,10 +1066,10 @@ export class HistoryCore {
   }
 
   /** Whether the folder of one of `roots` no longer exists. A root that can't be looked at counts as there. */
-  private async anyRootGone(roots: readonly string[]): Promise<boolean> {
+  private async anyRootGone(roots: readonly string[], listing: HistoryFileSystem = this.fs): Promise<boolean> {
     try {
       for (const root of roots) {
-        if ((await this.fs.stat(root)) === undefined) {
+        if ((await listing.stat(root)) === undefined) {
           return true;
         }
       }
@@ -1063,9 +1150,12 @@ export class HistoryCore {
     const needed = bytesToFree(sumOf(before, 'live'), limitBytes);
     const taken: SizeSettings = { limitBytes, order: settings.storageTrimOrder };
     const key = projectKey(project);
-    if (needed === 0) {
+    // Live bytes fit, but a zip that owes a compaction keeps the disk over the limit: the pass goes on to compact it.
+    const compactionOwed = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && sumOf(before, 'disk') > limitBytes;
+    if (needed === 0 && !compactionOwed) {
       this.recordSizes(before, false, taken);
       this.busyNoted.delete(key);
+      this.compactionsOwed.delete(key);
       this.deps.log.debug(`Size trim for ${historyName(project)} found nothing to take: the project is at or under the limit.`);
       return NOTHING_TRIMMED;
     }
@@ -1075,10 +1165,12 @@ export class HistoryCore {
     if (lock === undefined) {
       return NOTHING_TRIMMED;
     }
+    // The pass may have to take the lock again (see `takeVersions`): what is released at the end is the one it holds then.
+    const held: SizeLockRef = { current: lock };
     try {
-      return await this.trimUnderLock(project, roots, settings, before, options);
+      return await this.trimUnderLock(project, roots, settings, options, held);
     } finally {
-      await lock.release();
+      await held.current.release();
     }
   }
 
@@ -1097,7 +1189,7 @@ export class HistoryCore {
   ): Promise<SizeLockHold | undefined> {
     const root = roots[0];
     if (this.archiveStore === undefined || root === undefined) {
-      return { release: () => Promise.resolve() };
+      return { release: () => Promise.resolve(), held: true };
     }
     const lock = await this.archiveStore.lockSize(root, wait);
     if (lock !== 'busy') {
@@ -1120,8 +1212,9 @@ export class HistoryCore {
   private holdBackPass(project: ProjectInfo | undefined, roots: readonly string[], why: string): void {
     this.rootSizes.holdBack(roots);
     const key = projectKey(project);
-    if (!this.busyNoted.has(key)) {
-      this.busyNoted.add(key);
+    // One line per reason: a pass held back for another reason in the same episode says so again.
+    if (this.busyNoted.get(key) !== why) {
+      this.busyNoted.set(key, why);
       this.deps.log.info(`The size trim of the history of ${historyName(project)} removed nothing: ${why}. It tries again in a little while.`);
     }
   }
@@ -1131,24 +1224,32 @@ export class HistoryCore {
     project: ProjectInfo | undefined,
     roots: readonly string[],
     settings: StoreSettings,
-    before: readonly RootSize[],
     options: TrimOptions,
+    lock: SizeLockRef,
   ): Promise<TrimResult> {
     const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
     const taken: SizeSettings = { limitBytes, order: settings.storageTrimOrder };
     const key = projectKey(project);
-    const taking = await this.takeVersions(project, roots, settings, options);
-    const { removed, pick } = taking;
-    let after: readonly RootSize[] = taking.lastSizes;
-    if (removed > 0 && sumOf(after, 'disk') > limitBytes) {
+    const name = historyName(project);
+    const taking = await this.takeVersions(project, roots, settings, options, lock);
+    const { removed, pick, failure } = taking;
+    // What the pass measured last. A compaction takes back dead bytes, which the live bytes never counted, so it changes no
+    // live figure and the pass measures nothing more after it.
+    const after: readonly RootSize[] = taking.lastSizes;
+    // Zips whose forced compaction failed in an earlier pass still owe it: their live bytes fit, their bytes on disk don't.
+    const owed = this.compactionsOwed.get(key) ?? new Set<string>();
+    if ((removed > 0 || owed.size > 0) && sumOf(after, 'disk') > limitBytes) {
       // Dead bytes of the zips the trim touched still count on disk: take them back now, not at the next compaction.
-      await this.compactNow(taking.touchedArchives);
-      after = await this.measureRoots(roots);
+      const failed = await this.compactNow(new Set([...taking.touchedArchives, ...owed]));
+      this.setOwed(key, failed);
+    } else {
+      this.compactionsOwed.delete(key);
     }
     // A pass that ends over the limit for any reason (nothing left to take, an untrusted folder, a failure) waits before the
     // next. Not one that took nothing because an archive was busy, or only because the versions left are too recent to take:
     // that clears by itself, so the next try comes soon.
-    const over = sumOf(after, 'live') > limitBytes;
+    const liveAfter = sumOf(after, 'live');
+    const over = liveAfter > limitBytes;
     const graceHeld = taking.graceHeld && over;
     // Not stuck while a busy archive was left out: the versions in it may be enough, and it clears by itself.
     const stuck = pick.stuck && over && !graceHeld && !taking.heldBack;
@@ -1161,30 +1262,67 @@ export class HistoryCore {
       this.holdBackPass(project, roots, 'the archives holding its versions are busy (locked by another window)');
     } else if (graceHeld && removed === 0) {
       this.holdBackPass(project, roots, 'the versions it could take were saved in the last minute');
-    } else if (graceHeld) {
+    } else if (graceHeld || (this.compactionsOwed.get(key)?.size ?? 0) > 0) {
+      // A compaction that failed clears by itself, like a busy archive: the next pass after the retry time tries it again.
       this.rootSizes.holdBack(roots);
     }
+    if (failure !== undefined) {
+      // The same line as a trim that failed before it began: what went before the failure is reported by the trim's own line.
+      this.deps.log.warn(`Couldn't trim the history of ${name}: ${errorText(failure.error)}`);
+      this.rootSizes.backOff(roots, limitBytes, taken.order);
+    }
+    if (over && removed > 0 && !stuck && !graceHeld && !heldBack && failure === undefined) {
+      // The zips the trim rewrote came out larger than its count of them (headers, extra fields it adds): the pass ends over.
+      this.deps.log.info(`The history of ${name} is ${liveAfter - limitBytes} bytes over its limit after the size trim: the archives it rewrote took more room than counted.`);
+    }
     if (removed === 0 && !stuck) {
-      if (!heldBack) {
-        this.deps.log.debug(`Size trim for ${historyName(project)} removed nothing and isn't stuck: the removal was refused or left in place.`);
+      if (!heldBack && failure === undefined) {
+        if (bytesToFree(sumOf(taking.firstSizes, 'live'), limitBytes) === 0) {
+          // Another window trimmed the root between the measure before the lock and the one under it.
+          this.deps.log.debug(`Size trim for ${name} found nothing to take: the project is at or under the limit.`);
+        } else {
+          this.deps.log.debug(`Size trim for ${name} removed nothing and isn't stuck: the removal was refused or left in place.`);
+        }
       }
       return NOTHING_TRIMMED;
     }
-    this.reportTrim({ project, removed, bytes: Math.max(0, sumOf(before, 'live') - sumOf(after, 'live')), limitBytes, stuck }, settings);
+    // The bytes reported are what this trim freed, from its first measure under the lock.
+    const bytes = Math.max(0, sumOf(taking.firstSizes, 'live') - liveAfter);
+    this.reportTrim({ project, removed, bytes, limitBytes, stuck }, settings);
     return { removed, sourcePaths: taking.sourcePaths };
   }
 
+  /** Remembers which zips of the project `key` still owe a compaction, or that none does. */
+  private setOwed(key: string, archivePaths: ReadonlySet<string>): void {
+    if (archivePaths.size === 0) {
+      this.compactionsOwed.delete(key);
+    } else {
+      this.compactionsOwed.set(key, new Set(archivePaths));
+    }
+  }
+
   /**
-   * Takes versions off the project under the size lock, one batch at a time, until the target is reached or nothing is left
-   * to pick. Each batch starts from a fresh measure and a fresh pick, and removes the first run of picks that sit in one
-   * container: one archive, or up to `PLAIN_BATCH_SIZE` plain files. A version is removed only while it is still the one
-   * listed (see `removeVersions`). An archive that answers `full` can't be rewritten: its versions are left out and the rest
-   * of the project is picked again in the same pass. The same goes for an archive another window holds locked: its lock is
-   * tried once a pass.
+   * Takes versions off the project under the size lock, in rounds, until the target is reached or nothing is left to pick.
+   * A round is one fresh measure and one pick. The pick is committed grouped by container (one removal for each archive,
+   * the plain files in chunks of `PLAIN_BATCH_SIZE`), the containers in the order of their earliest pick, and a version is
+   * removed only while it is still the one listed (see `removeVersions`). Before each batch the pass checks, from what the
+   * measure said and what the earlier batches really freed, whether the target is reached, and stops there. A new round
+   * (a fresh measure and a fresh pick) follows only when a batch came back short (an archive that is full or busy, entries
+   * gone or changed) or when the measure at the end of the round is still over. A full archive can't be rewritten: its
+   * versions are left out of the next pick. The same goes for an archive another window holds locked: its lock is tried
+   * once a pass, and so is a version found changed at delete time. A lost size lock ends the round at once: the pass takes
+   * the lock again, once, and goes on from a fresh measure, or ends held back when another window holds it. A removal that
+   * fails part way ends the pass, with what went before counted.
    * A full archive is remembered per project by its path, size and mtime, so later passes leave it out up front, without a
    * lock, until it changes. One info line, after the pass, names each full archive found in it.
    */
-  private async takeVersions(project: ProjectInfo | undefined, roots: readonly string[], settings: StoreSettings, options: TrimOptions): Promise<TakeResult> {
+  private async takeVersions(
+    project: ProjectInfo | undefined,
+    roots: readonly string[],
+    settings: StoreSettings,
+    options: TrimOptions,
+    lock: SizeLockRef,
+  ): Promise<TakeResult> {
     const key = projectKey(project);
     const limitBytes = settings.storageMaxSizeMB * BYTES_PER_MB;
     /** The archives left out of this pass: full ones, known or found now, and busy ones. */
@@ -1193,15 +1331,24 @@ export class HistoryCore {
     /** The archive of every archived version listed in this pass, by version path. */
     const archivesOf = new Map<string, string>();
     const asked: Version[] = [];
+    const sourcePaths = new Set<string>();
+    /** The versions found changed at delete time: left out for the rest of the pass. */
+    const changedVersions = new Set<string>();
     let removed = 0;
     let heldBack = false;
-    let lastSizes: readonly RootSize[];
+    let lockLost = false;
+    let failure: { readonly error: unknown } | undefined;
     let pick: SizeTrimPick = { drop: [], freed: 0, stuck: false };
-    // One batch at a time: each starts from a fresh measure and a fresh pick, so what another window or a save changed since
-    // the last batch is seen, and the loop ends as soon as the target is reached.
+    // Why one pass can run next to other windows (HK-80). The size lock keeps every other size trim off the root, and each
+    // round starts from a measure taken under it, so a second window's trim never deletes the version this one needs to keep:
+    // what it sees is what is left after this pass's own removals. Grouping the pick by container changes the order the
+    // versions go in, not which ones go. The one drift left is another window's count retention (it takes no size lock)
+    // running during the pass: the measure of a round can be a little ahead of it, so the pass may take a little more than
+    // it needed, at most what that retention removed.
+    const firstSizes = await this.measureRoots(roots);
+    let sizes = firstSizes;
     for (let round = 0; ; round++) {
-      lastSizes = await this.measureRoots(roots);
-      const want = bytesToFree(sumOf(lastSizes, 'live'), limitBytes);
+      const want = bytesToFree(sumOf(sizes, 'live'), limitBytes);
       if (want === 0) {
         break;
       }
@@ -1210,27 +1357,84 @@ export class HistoryCore {
       if (round === 0) {
         (await this.knownFullArchives(key, new Set(listed.archives.values()))).forEach((archivePath) => leftOut.add(archivePath));
       }
-      const keep = await this.keepTestOf(roots, options.keep, listed.archives, leftOut);
+      const keep = await this.keepTestOf(roots, options.keep, listed.archives, leftOut, changedVersions);
       pick = selectSizeTrim(listed.files, settings.storageTrimOrder, want, keep, this.now());
-      const batch = firstBatch(pick.drop, (version) => listed.archives.get(version.versionPath));
-      if (batch.length === 0) {
+      const batches = batchesByContainer(pick.drop, (version) => listed.archives.get(version.versionPath));
+      if (batches.length === 0) {
         break;
       }
-      const result = await this.removeVersions(batch, true, 'drop', { ...(options.keep === undefined ? {} : { keepPath: options.keep }), identities: listed.identities });
-      removed += result.removed;
-      heldBack = heldBack || result.heldBack;
-      asked.push(...batch);
-      // A busy archive is left out for the rest of the pass, the compaction after it included: its lock is tried once.
-      const leaving = [...result.heldBackArchives, ...result.fullArchives].filter((archivePath) => !leftOut.has(archivePath));
-      for (const archivePath of result.fullArchives.filter((found) => !leftOut.has(found))) {
-        foundFull.push(archivePath);
-        await this.rememberFull(key, archivePath);
+      let freedInRound = 0;
+      let progressed = false;
+      for (const batch of batches) {
+        // No batch runs without the lock: a lost one ends the round, and the pass takes the lock again below.
+        if (!lock.current.held) {
+          lockLost = true;
+          break;
+        }
+        // The accounted recheck: what the round measured, less what its batches really freed, is at the target when they
+        // freed what the round set out to (`want` is the measure less the target).
+        if (freedInRound >= want) {
+          break;
+        }
+        let result: RemovalReport;
+        try {
+          result = await this.removeVersions(batch, true, 'drop', {
+            ...(options.keep === undefined ? {} : { keepPath: options.keep }),
+            identities: listed.identities,
+            reportPartial: true,
+          });
+        } catch (error) {
+          if (!(error instanceof PartialRemoval)) {
+            throw error;
+          }
+          result = error.report;
+          failure = { error: error.failure };
+        }
+        removed += result.removed;
+        freedInRound += result.freedBytes;
+        heldBack = heldBack || result.heldBack;
+        pushAll(asked, batch);
+        for (const sourcePath of result.sourcePaths) {
+          sourcePaths.add(sourcePath);
+        }
+        // A busy archive is left out for the rest of the pass, the compaction after it included: its lock is tried once.
+        const leaving = [...result.heldBackArchives, ...result.fullArchives].filter((archivePath) => !leftOut.has(archivePath));
+        for (const archivePath of result.fullArchives.filter((found) => !leftOut.has(found))) {
+          foundFull.push(archivePath);
+          await this.rememberFull(key, archivePath);
+        }
+        leaving.forEach((archivePath) => leftOut.add(archivePath));
+        // A version found changed at delete time (a plain file another program wrote, an entry another window replaced) is left
+        // out for the rest of the pass, as a busy archive's versions are: a new round never picks it again.
+        result.changed.forEach((versionPath) => changedVersions.add(versionPath));
+        // A version that was already gone is progress too: the next pick no longer lists it.
+        progressed ||= result.removed > 0 || result.gone > 0 || leaving.length > 0 || result.changed.length > 0;
+        if (failure !== undefined || result.removed < batch.length) {
+          break;
+        }
       }
-      leaving.forEach((archivePath) => leftOut.add(archivePath));
-      // A batch that took nothing and left nothing out would be picked again as it is.
-      if (result.removed === 0 && leaving.length === 0) {
+      // A lost size lock is tried once more, as at the start (a stale lock is still broken). Taken: the pass goes on from a
+      // fresh measure and pick. Held by another window: the pass ends here, held back.
+      let relocked = false;
+      if (lockLost && failure === undefined) {
+        relocked = await this.retakeSizeLock(lock, roots);
+        lockLost = !relocked;
+        heldBack ||= lockLost;
+      }
+      try {
+        sizes = await this.measureRoots(roots);
+      } catch (error) {
+        if (failure === undefined) {
+          throw error;
+        }
+        // The pass already failed: what it knows of the sizes stands, and the failure is what is told.
+      }
+      if (failure !== undefined || lockLost || !(progressed || relocked)) {
         break;
       }
+    }
+    if (lockLost) {
+      this.deps.log.info(`The size trim of the history of ${historyName(project)} stopped: another window took over its size lock.`);
     }
     for (const archivePath of foundFull) {
       if (removed > 0) {
@@ -1244,9 +1448,12 @@ export class HistoryCore {
       heldBack,
       pick,
       graceHeld: pick.graceHeld === true,
-      lastSizes,
+      firstSizes,
+      lastSizes: sizes,
       touchedArchives: this.archivesOfVersions(asked, archivesOf, leftOut),
-      sourcePaths: [...new Set(asked.map((version) => version.sourcePath))],
+      sourcePaths: [...sourcePaths],
+      lockLost,
+      ...(failure === undefined ? {} : { failure }),
     };
   }
 
@@ -1260,13 +1467,33 @@ export class HistoryCore {
     paths: ReadonlySet<string> | undefined,
     archivesOf: ReadonlyMap<string, string>,
     leftOut: ReadonlySet<string>,
+    changed: ReadonlySet<string>,
   ): Promise<KeepTest> {
     const saves = paths === undefined ? [] : this.sizeChecks.protectedSaves();
     const root = roots[0];
     const keyOf = this.archiveStore === undefined || root === undefined ? (source: string): string => source : await this.archiveStore.sourceKeyOf(root);
     const protectedSaves = new Set(saves.map((save) => `${keyOf(save.source)}\0${save.timestamp}`));
     return (version) =>
-      paths?.has(version.versionPath) === true || leftOut.has(archivesOf.get(version.versionPath) ?? '') || protectedSaves.has(`${keyOf(version.sourcePath)}\0${version.timestamp}`);
+      paths?.has(version.versionPath) === true ||
+      changed.has(version.versionPath) ||
+      leftOut.has(archivesOf.get(version.versionPath) ?? '') ||
+      protectedSaves.has(`${keyOf(version.sourcePath)}\0${version.timestamp}`);
+  }
+
+  /**
+   * Takes the size lock again after the pass lost it: releases the lost hold (it removes nothing that isn't its own) and
+   * tries `lockSize` once. True when it holds the lock now; false when another window does, and then nothing more runs.
+   */
+  private async retakeSizeLock(lock: SizeLockRef, roots: readonly string[]): Promise<boolean> {
+    await lock.current.release();
+    const root = roots[0];
+    const next = this.archiveStore === undefined || root === undefined ? 'busy' : await this.archiveStore.lockSize(root, 'once');
+    if (next === 'busy') {
+      lock.current = { release: () => Promise.resolve(), held: false };
+      return false;
+    }
+    lock.current = next;
+    return true;
   }
 
   /**
@@ -1325,23 +1552,31 @@ export class HistoryCore {
     }
   }
 
-  /** Compacts each of `archivePaths` whatever its dead bytes, one after the other. A failure is logged. */
-  private async compactNow(archivePaths: ReadonlySet<string>): Promise<void> {
+  /**
+   * Compacts each of `archivePaths` whatever its dead bytes, one after the other. A failure is logged. Returns the zips that
+   * still owe the compaction: the ones that failed, and that are still there.
+   */
+  private async compactNow(archivePaths: ReadonlySet<string>): Promise<Set<string>> {
     const store = this.archiveStore;
+    const owed = new Set<string>();
     if (store === undefined) {
-      return;
+      return owed;
     }
     for (const archivePath of archivePaths) {
       // A rewrite can be long: once the store is disposed the rest wait for the next window.
       if (this.disposed) {
-        return;
+        return owed;
       }
       try {
         await store.compact(archivePath, { force: true });
       } catch (error) {
         this.deps.log.warn(`Couldn't compact ${archivePath}: ${errorText(error)}`);
+        if ((await this.statIfPossible(archivePath)) !== undefined) {
+          owed.add(archivePath);
+        }
       }
     }
+    return owed;
   }
 
   /** Logs one trim, a warning when it is stuck, and tells the host. */
@@ -1390,9 +1625,31 @@ export class HistoryCore {
         plain.set(versionPath, found);
       }
     });
+    // A plain copy folded into an archived row goes with it, so its bytes (file and sidecar) count for the row.
+    const folded = new Map<string, string[]>();
+    for (const { group, shown } of shownByFile) {
+      const shownPaths = new Set(shown.map((version) => version.versionPath));
+      const rowOfName = new Map(group.archived.map((found) => [entryFileName(found.entryName), found.version.versionPath] as const));
+      for (const copy of group.plain.filter((version) => !shownPaths.has(version.versionPath))) {
+        const row = rowOfName.get(this.path.basename(copy.versionPath));
+        if (row !== undefined && footprints.has(row)) {
+          folded.set(row, [...(folded.get(row) ?? []), copy.versionPath]);
+        }
+      }
+    }
+    const foldedPaths = [...folded.values()].flat();
+    const foldedStats = await plainVersionStats(this.fs, foldedPaths);
+    const foldedBytes = new Map(foldedPaths.map((versionPath, index) => [versionPath, foldedStats[index]?.bytes ?? 0] as const));
+    const rowBytes = (version: Version): number => {
+      const own = footprints.get(version.versionPath);
+      if (own === undefined) {
+        return plain.get(version.versionPath)?.bytes ?? 0;
+      }
+      return own + (folded.get(version.versionPath) ?? []).reduce((sum, copy) => sum + (foldedBytes.get(copy) ?? 0), 0);
+    };
     const files: SizedFile[] = shownByFile.map(({ group, shown }) => ({
       sourcePath: group.sourcePath,
-      versions: shown.map((version) => ({ version, bytes: footprints.get(version.versionPath) ?? plain.get(version.versionPath)?.bytes ?? 0 })),
+      versions: shown.map((version) => ({ version, bytes: rowBytes(version) })),
     }));
     return {
       files,
@@ -1426,6 +1683,8 @@ export class HistoryCore {
       // under the new name, so a rename never leaves part of the history under the old name.
       const seen = new Set<string>();
       let failure: { readonly error: unknown } | undefined;
+      /** The first place's root: its volume decides how the paths of saves are compared. */
+      let fromRoot: string | undefined;
       for (const targets of this.targetsByPlace()) {
         const from = locate(oldPath, this.projects(), targets, this.path);
         const to = locate(newPath, this.projects(), targets, this.path);
@@ -1434,6 +1693,7 @@ export class HistoryCore {
           continue;
         }
         seen.add(key);
+        fromRoot ??= from.storageRoot;
         // What moved here so far: kept outside the `try`, so a failure part way still leaves what moved before it known.
         const here = { folder: false, file: false };
         try {
@@ -1472,7 +1732,22 @@ export class HistoryCore {
       }
       if (folderMoved || fileMoved) {
         // The saves a size check protects are those of the files that moved: they follow the rename to their new names.
-        this.sizeChecks.remapSaves((source) => (isInside(source, oldPath, this.path) ? joinRelative(newPath, this.path.relative(oldPath, source), this.path) : undefined));
+        // Folded by the rules of the volume the history sits on, like the groups of a listing: a rename event may spell the
+        // path in another case than the save did, and it is still the same file.
+        const rules = fromRoot === undefined || this.archiveStore === undefined ? undefined : await this.archiveStore.rulesOf(fromRoot);
+        const fold = (somePath: string): string => (rules === undefined ? somePath : foldFolder(somePath, rules));
+        const { sep } = this.path;
+        const oldFolded = fold(oldPath);
+        const oldParts = oldPath.split(sep).length;
+        this.sizeChecks.remapSaves((source) => {
+          const folded = fold(source);
+          if (folded !== oldFolded && !folded.startsWith(oldFolded + sep)) {
+            return undefined;
+          }
+          // The rest of the path keeps the spelling the save had.
+          const rest = source.split(sep).slice(oldParts).join(sep);
+          return rest === '' ? newPath : joinRelative(newPath, rest, this.path);
+        });
       }
       if (folderMoved) {
         this.deps.notify({});
@@ -2141,8 +2416,11 @@ export class HistoryCore {
       } finally {
         // The held versions written above may have set off a check on the old roots.
         this.sizeChecks.cancelAll('storageMoved');
-        this.rootSizes.clearStuck();
+        // The move put history into roots this window had measured (a move back to an earlier target), and out of others: every
+        // size known from before it is stale. This also clears the stuck and back-off verdicts.
+        this.rootSizes.forgetAll();
         this.fullArchives.clear();
+        this.compactionsOwed.clear();
         // A move that stopped part way changed where roots sit all the same.
         this.deps.notify({});
       }
@@ -2317,6 +2595,7 @@ export class HistoryCore {
     // A project whose move stopped part way was left alone (backed off): once the move ends it is looked at again.
     this.rootSizes.clearStuck();
     this.fullArchives.clear();
+    this.compactionsOwed.clear();
     try {
       await this.deps.moveJournal?.write(undefined);
     } catch (error) {
@@ -2374,6 +2653,8 @@ export class HistoryCore {
         } finally {
           this.relocating = [];
           this.sizeChecks.cancelAll('storageMoved');
+          // History came into the new root and left the old one: neither size from before is right any more.
+          this.rootSizes.forget([oldRoot, newRoot]);
           this.deps.notify({});
         }
       } else {
@@ -2779,6 +3060,13 @@ export class HistoryCore {
     // A change seen on disk is skipped when it equals the newest version whatever `skipUnchanged` says: the file did
     // not change, and the capture has no other way to tell.
     if ((settings.skipUnchanged || request.kind === 'disk') && !force && newest !== undefined && (await this.sameAsVersion(listing, newest, content))) {
+      // Nothing is written, but the next save still enforces the limits: the file's count retention keeps the newest, and a
+      // size check is set off by what retention freed, so a store from before the limits comes under them.
+      const { removed, freed } = await this.retainAfterSave(loc, settings, newest.versionPath);
+      this.noteSaved(loc, newest.versionPath, -freed, newest.timestamp);
+      if (removed > 0) {
+        this.deps.notify({ sourcePaths: [sourcePath] });
+      }
       return { saved: false, reason: 'unchanged' };
     }
 
@@ -2809,7 +3097,13 @@ export class HistoryCore {
     }
     const archivePath = saved.outcome === 'archived' ? saved.archivePath : undefined;
     let writtenPath = versionPath;
+    // What the root really grew by: the archive says what it gained; a plain write less the plain version of this second it
+    // overwrites (its file and its sidecar), which is looked at before the write.
+    let grew = saved.outcome === 'archived' ? saved.addedLiveBytes : writtenFootprint(content, meta, undefined);
     if (archivePath === undefined) {
+      if (settings.storageMaxSizeMB > 0 && sameSecond.some((version) => version.versionPath === versionPath)) {
+        grew -= (await plainVersionBytes(this.fs, [versionPath]))[0] ?? 0;
+      }
       await this.writeVersionFiles(loc.versionDir, versionName, content, meta);
     } else {
       writtenPath = versionPathOfEntry(archivePath, entryName, this.path);
@@ -2828,23 +3122,30 @@ export class HistoryCore {
     const replaced = replacedPool.find((version) => listing.archived.has(version.versionPath)) ?? replacedPool[0];
     const written = buildVersion(sourcePath, writtenPath, { name: loc.name, ext: loc.ext, timestamp, time }, meta);
     const version = archivePath === undefined ? written : { ...written, size: content.byteLength };
-    // Retention counts the list the user sees.
-    const after = await this.versionNamesOf(loc);
-    const counted = await this.shownVersions(after.plain, [...after.archived.values()]);
-    const dropped = selectPurge(counted, this.now(), settings, writtenPath);
-    // What was really removed: an archive that can't be reached keeps its versions, and the save is done all the same.
-    // The version just written stays even when it is a plain copy folded into an archived row that goes (`keepPath`).
-    // What retention frees is looked at before it deletes, and only while a size limit is on and the root has a known size
-    // to take it off (the first measure of a root counts what is left).
-    const freeable = dropped.length > 0 && settings.storageMaxSizeMB > 0 && this.rootSizes.knows(loc.storageRoot) ? await this.retentionBytes(dropped, after.archived) : 0;
-    const { removed } = await this.removeVersions(dropped, false, 'drop', { keepPath: writtenPath });
+    const { removed, freed } = await this.retainAfterSave(loc, settings, writtenPath);
     // The size check, if one is due, runs after this save returns and never holds it up. What it is told is what the
-    // root really grew by: the version written less the ones retention removed with it. When retention kept some, it isn't
-    // known which, so none are taken off: the estimate errs over, never under.
-    const net = writtenFootprint(content, meta, archivePath === undefined ? undefined : entryName) - (removed === dropped.length ? freeable : 0);
-    this.noteSaved(loc, writtenPath, net, timestamp);
+    // root really grew by: the version written less the ones retention removed with it.
+    this.noteSaved(loc, writtenPath, grew - freed, timestamp);
     this.deps.notify({ sourcePaths: [sourcePath] });
     return { saved: true, version, ...(replaced === undefined ? {} : { replaced }), purged: removed };
+  }
+
+  /**
+   * The count and age retention of the file at `loc` after a save, which keeps `keepPath` (the version just written, or for an
+   * unchanged save the newest). Retention counts the list the user sees. Returns how many versions really went (an archive
+   * that can't be reached keeps its versions, and the save is done all the same) and the bytes that freed from the root.
+   * What retention frees is looked at before it deletes, and only while a size limit is on and the root has a known size to
+   * take it off (the first measure of a root counts what is left). When retention kept some of what it meant to drop, it
+   * isn't known which, so none are taken off: the estimate errs over, never under.
+   */
+  private async retainAfterSave(loc: FileLocation, settings: StoreSettings, keepPath: string): Promise<{ readonly removed: number; readonly freed: number }> {
+    const after = await this.versionNamesOf(loc);
+    const counted = await this.shownVersions(after.plain, [...after.archived.values()]);
+    // The version kept stays even when it is a plain copy folded into an archived row that goes (`keepPath`).
+    const dropped = selectPurge(counted, this.now(), settings, keepPath);
+    const freeable = dropped.length > 0 && settings.storageMaxSizeMB > 0 && this.rootSizes.knows(loc.storageRoot) ? await this.retentionBytes(dropped, after.archived) : 0;
+    const { removed } = await this.removeVersions(dropped, false, 'drop', { keepPath });
+    return { removed, freed: removed === dropped.length ? freeable : 0 };
   }
 
   /**
@@ -3042,7 +3343,10 @@ export class HistoryCore {
       const twins = new Set(archived.filter((entry) => seen.has(archivedKey(entry))).map((entry) => entry.version.versionPath));
       archived.forEach((entry) => seen.add(archivedKey(entry)));
       const shown = await this.shownVersions(await this.plainVersionsAt(place), archived);
-      found.push(...shown.filter((version) => !twins.has(version.versionPath)));
+      pushAll(
+        found,
+        shown.filter((version) => !twins.has(version.versionPath)),
+      );
     }
     return newestFirst(found);
   }
@@ -3070,12 +3374,15 @@ export class HistoryCore {
     for (const sourcePath of new Set(versions.map((version) => version.sourcePath))) {
       const all: ArchivedVersion[] = [];
       for (const place of this.placesOfFile(this.locate(sourcePath))) {
-        all.push(...(await store.versionsOf(place, true)));
+        pushAll(all, await store.versionsOf(place, true));
       }
       for (const version of versions.filter((candidate) => candidate.sourcePath === sourcePath)) {
         const shown = all.find((found) => found.version.versionPath === version.versionPath);
         if (shown !== undefined) {
-          twins.push(...all.filter((found) => found.version.versionPath !== version.versionPath && archivedKey(found) === archivedKey(shown)));
+          pushAll(
+            twins,
+            all.filter((found) => found.version.versionPath !== version.versionPath && archivedKey(found) === archivedKey(shown)),
+          );
         }
       }
     }
@@ -3185,26 +3492,72 @@ export class HistoryCore {
     versions: readonly Version[],
     pruneFolders = true,
     mode: RemoveMode = 'erase',
-    { keepPath, skippedBefore = 0, identities }: { keepPath?: KeepPaths; skippedBefore?: number; identities?: ListedIdentities } = {},
+    options: { keepPath?: KeepPaths; skippedBefore?: number; identities?: ListedIdentities; reportPartial?: boolean } = {},
   ): Promise<RemovalReport> {
-    const dirs = new Set<string>();
+    const progress: RemovalProgress = { removed: 0, gone: 0, freedBytes: 0, sourcePaths: new Set(), changed: [], dirs: new Set(), heldBackArchives: [], fullArchives: [] };
+    const reportOf = (): RemovalReport => ({
+      removed: progress.removed,
+      heldBack: progress.heldBackArchives.length > 0,
+      heldBackArchives: progress.heldBackArchives,
+      fullArchives: progress.fullArchives,
+      gone: progress.gone,
+      freedBytes: progress.freedBytes,
+      sourcePaths: [...progress.sourcePaths],
+      changed: progress.changed,
+    });
+    try {
+      await this.removeInto(progress, versions, mode, options);
+    } catch (error) {
+      if (options.reportPartial !== true) {
+        throw error;
+      }
+      // What went before the failure stays counted: the folders it emptied are pruned as far as they can be, quietly.
+      if (pruneFolders) {
+        await this.pruneEmptyFolders(progress.dirs).catch(() => undefined);
+      }
+      throw new PartialRemoval(reportOf(), error);
+    }
+    if (pruneFolders) {
+      await this.pruneEmptyFolders(progress.dirs);
+    }
+    return reportOf();
+  }
+
+  /** Removes the folders of `dirs` that became empty, up to their storage root. */
+  private async pruneEmptyFolders(dirs: ReadonlySet<string>): Promise<void> {
+    for (const dir of dirs) {
+      const root = this.splitStorage(dir)?.storageRoot;
+      if (root !== undefined) {
+        await removeEmptyFolders(this.folderDeps, dir, root);
+      }
+    }
+  }
+
+  /** The work of `removeVersions`: records in `progress` what it did as it goes, and throws on a failure. */
+  private async removeInto(
+    progress: RemovalProgress,
+    versions: readonly Version[],
+    mode: RemoveMode,
+    { keepPath, skippedBefore = 0, identities }: { keepPath?: KeepPaths; skippedBefore?: number; identities?: ListedIdentities },
+  ): Promise<void> {
+    const { dirs, heldBackArchives, fullArchives } = progress;
     /** The entries to remove only while they still have the size and CRC-32 they were listed with, by archive and entry name. */
     const listedEntries = new Map<string, Map<string, { size: number; crc32: number }>>();
-    const heldBackArchives: string[] = [];
-    const fullArchives: string[] = [];
     const store = this.archiveStore;
     const archived = new Map<string, Set<string>>();
+    /** The version behind each entry to remove, by archive and entry name: the source of one that really went. */
+    const versionOfEntry = new Map<string, Map<string, Version>>();
     /** The archived versions that go, for the entries of the same version at the other places of a started move. */
     const archivedGoing: Version[] = [];
     /** The plain copies to delete with an entry, by archive and entry name, once that entry is really gone. */
     const twins = new Map<string, Map<string, PlainTwin>>();
     const listedTypes = new Map<string, Promise<ListedEntryType | undefined>>();
-    let removed = 0;
     let skipped = skippedBefore;
     for (const version of versions) {
       const archive = store === undefined ? undefined : await this.archiveOf(version, listedTypes);
       if (archive === 'gone') {
         // Nothing is left to remove, and nothing to tell: another window's delete or purge got there first.
+        progress.gone += 1;
         continue;
       }
       // The disk has decided whether this path runs through an archive file; the claimed source file must agree.
@@ -3215,8 +3568,15 @@ export class HistoryCore {
       if (store === undefined || archive === undefined) {
         const seen = identities?.plain.get(version.versionPath);
         // A version a listing stamped goes only while it still looks as it did (a size trim); the rest are deleted by name.
-        if (await (seen === undefined ? this.deleteWithSidecar(version.versionPath) : this.deleteIfUnchanged(version.versionPath, seen))) {
-          removed += 1;
+        const went = seen === undefined ? ((await this.deleteWithSidecar(version.versionPath)) ? 'removed' : 'changed') : await this.deleteIfUnchanged(version.versionPath, seen);
+        if (went === 'removed') {
+          progress.removed += 1;
+          progress.freedBytes += seen?.bytes ?? 0;
+          progress.sourcePaths.add(version.sourcePath);
+        } else if (went === 'gone') {
+          progress.gone += 1;
+        } else if (seen !== undefined) {
+          progress.changed.push(version.versionPath);
         }
         dirs.add(this.path.dirname(version.versionPath));
         continue;
@@ -3225,6 +3585,7 @@ export class HistoryCore {
         continue;
       }
       archived.set(archive.archivePath, (archived.get(archive.archivePath) ?? new Set<string>()).add(archive.entryName));
+      versionOfEntry.set(archive.archivePath, (versionOfEntry.get(archive.archivePath) ?? new Map<string, Version>()).set(archive.entryName, version));
       const seenEntry = identities?.archived.get(version.versionPath);
       if (seenEntry !== undefined) {
         listedEntries.set(archive.archivePath, (listedEntries.get(archive.archivePath) ?? new Map()).set(archive.entryName, seenEntry));
@@ -3259,7 +3620,20 @@ export class HistoryCore {
         const twinNames = twinEntries.get(archivePath);
         const expected = new Map([...(listedEntries.get(archivePath) ?? []), ...(twinNames ?? [])]);
         const result = await store.removeEntries(archivePath, [...listed, ...(twinNames?.keys() ?? [])], mode, expected.size === 0 ? undefined : expected);
-        removed += Math.min(result.removed, listed.size);
+        progress.removed += Math.min(result.removed, listed.size);
+        progress.freedBytes += result.freedLiveBytes ?? 0;
+        for (const entryName of result.removedNames) {
+          const gone = versionOfEntry.get(archivePath)?.get(entryName);
+          if (gone !== undefined) {
+            progress.sourcePaths.add(gone.sourcePath);
+          }
+        }
+        for (const entryName of result.changedNames ?? []) {
+          const stays = versionOfEntry.get(archivePath)?.get(entryName);
+          if (stays !== undefined && listedEntries.get(archivePath)?.has(entryName) === true) {
+            progress.changed.push(stays.versionPath);
+          }
+        }
         if (result.heldBack === true) {
           heldBackArchives.push(archivePath);
         }
@@ -3279,13 +3653,6 @@ export class HistoryCore {
         }
       }
     }
-    for (const dir of pruneFolders ? dirs : []) {
-      const root = this.splitStorage(dir)?.storageRoot;
-      if (root !== undefined) {
-        await removeEmptyFolders(this.folderDeps, dir, root);
-      }
-    }
-    return { removed, heldBack: heldBackArchives.length > 0, heldBackArchives, fullArchives };
   }
 
   /**
@@ -3310,14 +3677,15 @@ export class HistoryCore {
    * Deletes a plain version and its sidecar only while they still look as a listing stamped them (size and mtime of each).
    * Another program may have written a new file at the name since: the files are claimed by a rename without overwrite to
    * staged names, the stamps are compared on the staged files, and a pair that changed is put back under its names. A
-   * stamp can't tell a replacement of the same size and mtime from the file it replaced. Returns whether the version went.
+   * stamp can't tell a replacement of the same size and mtime from the file it replaced. Says whether the version went, was
+   * not there any more (another program removed it first: no removal of this call), or changed and stays.
    */
-  private async deleteIfUnchanged(versionPath: string, seen: PlainStats): Promise<boolean> {
+  private async deleteIfUnchanged(versionPath: string, seen: PlainStats): Promise<'removed' | 'gone' | 'changed'> {
     const claimed: ClaimedFile[] = [];
     try {
       const version = await this.claimFile(versionPath);
       if (version === undefined) {
-        return false;
+        return (await this.statIfPossible(versionPath)) === undefined ? 'gone' : 'changed';
       }
       claimed.push(version);
       const sidecar = await this.claimFile(versionPath + META_SUFFIX);
@@ -3329,7 +3697,7 @@ export class HistoryCore {
         return stat === undefined ? undefined : { size: stat.size, mtime: stat.mtime };
       };
       if (!sameStamp(await stampOfStaged(version), seen.file) || !sameStamp(await stampOfStaged(sidecar), seen.sidecar)) {
-        return false;
+        return 'changed';
       }
       for (const file of claimed.splice(0)) {
         // A failed delete leaves a temp file that listings ignore.
@@ -3337,10 +3705,10 @@ export class HistoryCore {
           this.deps.log.debug(`Couldn't delete ${file.staged}: ${errorText(error)}`);
         });
       }
-      return true;
+      return 'removed';
     } finally {
       for (const file of claimed) {
-        await this.giveBack(file);
+        await this.giveBack(file, 'a size trim was going to delete it');
       }
     }
   }
@@ -3378,7 +3746,7 @@ export class HistoryCore {
       return true;
     } finally {
       for (const file of claimed) {
-        await this.giveBack(file);
+        await this.giveBack(file, 'the archived version it copied was deleted');
       }
     }
   }
@@ -3413,11 +3781,11 @@ export class HistoryCore {
    * Puts a claimed file back at its public name, without overwrite. Where the name was taken meanwhile, or the rename
    * fails, the file stays at its staged name and the log says so: it is never renamed over what arrived.
    */
-  private async giveBack(file: ClaimedFile): Promise<void> {
+  private async giveBack(file: ClaimedFile, reason: string): Promise<void> {
     try {
       await this.fs.rename(file.staged, file.publicPath, false);
     } catch {
-      this.deps.log.warn(`Kept ${file.staged}: ${file.publicPath} changed while the archived version it copied was deleted, and it could not be put back.`);
+      this.deps.log.warn(`Kept ${file.staged}: ${file.publicPath} changed while ${reason}, and it could not be put back.`);
     }
   }
 
