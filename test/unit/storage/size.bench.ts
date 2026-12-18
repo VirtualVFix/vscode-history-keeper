@@ -15,9 +15,11 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
+import * as historySize from '../../../src/core/storage/historySize';
+import { TRIM_TARGET_RATIO } from '../../../src/core/storage/sizeTrim';
 import type { ProjectInfo } from '../../../src/model';
 import { NodeArchiveFiles, nodeArchiveHost } from '../../../src/storage/archiveFiles';
-import { zipBytes, type ZipItem } from '../archive/lockTestKit';
+import { HookedFiles, zipBytes, type HookedOp, type ZipItem } from '../archive/lockTestKit';
 import { makeTempDir, removeTempDir } from '../archive/zipTools';
 import { RecordingLog } from './fakeFileSystem';
 import { defaultStoreSettings, localTime, sidecarText } from './helpers';
@@ -304,4 +306,244 @@ describe('Size check benchmark (run by hand)', function () {
     report('whenIdle after the second save, default limit', limited.map((run) => run.idle));
     report('whenIdle after the second save, storage.maxSizeMB 0', unlimited.map((run) => run.idle));
   });
+});
+
+// A trim of many batches (audit round 2, HK-80's batch loop): the same 20,000 archived and 2,000 plain versions, but laid
+// out in time as runs of ZIP_RUN archived versions followed by PLAIN_RUN plain ones, so the oldest versions alternate
+// between the zip and plain files and a trim takes them in at least 20 batches. Purge trims the root one byte over its
+// limit, and the bench prints the time it took, how many batches it removed in and how many size measures it ran. It
+// asserts only that there were at least 20 batches.
+
+/** Archived versions in a row before a run of plain ones, in time order. */
+const ZIP_RUN = 50;
+/** Plain versions in a row after a run of archived ones. */
+const PLAIN_RUN = 5;
+/** The batches a trim of one byte over the limit must take at least. */
+const MIN_BATCHES = 20;
+
+/** Which side a removal touched: a plain version file (or its sidecar), or the zip. */
+type RemovalSide = 'plain' | 'zip';
+
+/** The archive port operations that change the zip or a file next to it. */
+const ZIP_WRITE_OPS: ReadonlySet<HookedOp> = new Set<HookedOp>(['openWrite', 'createExclusive', 'rename', 'link', 'unlink', 'write', 'truncate']);
+
+/** The core's file port, counting calls and noting each delete or rename of a plain file under `root` as a plain removal. */
+class RemovalRecorder extends CountingFileSystem {
+  constructor(
+    inner: HistoryFileSystem,
+    private readonly root: string,
+    private readonly sides: RemovalSide[],
+  ) {
+    super(inner);
+  }
+
+  override rename(from: string, to: string, overwrite?: boolean): Promise<void> {
+    this.note(from);
+    return super.rename(from, to, overwrite);
+  }
+
+  override deleteFile(filePath: string): Promise<void> {
+    this.note(filePath);
+    return super.deleteFile(filePath);
+  }
+
+  private note(filePath: string): void {
+    if (filePath.startsWith(this.root + path.sep) && !filePath.includes('.zip')) {
+      this.sides.push('plain');
+    }
+  }
+}
+
+/** How many runs of one side `sides` holds: the batches of a trim, one container each. */
+function runsOf(sides: readonly RemovalSide[]): number {
+  return sides.filter((side, index) => index === 0 || sides[index - 1] !== side).length;
+}
+
+/** The time of the version at `slot`, counting archived and plain versions together in time order. */
+function slotTime(slot: number): number {
+  return SEED_START + slot * 1000;
+}
+
+describe('Size trim benchmark: a trim of at least 20 batches (run by hand)', function () {
+  this.timeout(600000);
+  let dir = '';
+  let project: ProjectInfo = { name: 'alpha', root: '' };
+  let root = '';
+  let zipPath = '';
+
+  before(() => {
+    dir = makeTempDir('hk-size-trim-bench-');
+    project = { name: 'alpha', root: path.join(dir, 'alpha') };
+    root = path.join(project.root, '.history');
+    zipPath = path.join(root, 'history-2026-12.zip');
+    fs.mkdirSync(root, { recursive: true });
+    const label = sidecarText({ kind: 'checkpoint', note: 'bench' });
+    const items: ZipItem[] = [];
+    let plain = 0;
+    let slot = 0;
+    for (let index = 0; index < ZIP_VERSIONS; index++) {
+      const name = `pkg-${index % 40}/mod-${index % 7}/file-${index % 2500}_${timestampOf(slotTime(slot))}.ts`;
+      slot += 1;
+      items.push({ name, data: smallContent() });
+      if (index % SIDECAR_EVERY === 0) {
+        items.push({ name: `${name}.meta.json`, data: label });
+      }
+      if ((index + 1) % ZIP_RUN === 0) {
+        for (let run = 0; run < PLAIN_RUN && plain < PLAIN_VERSIONS; run++, plain++) {
+          const folder = path.join(root, `plain-${plain % 25}`, `sub-${plain % 4}`);
+          fs.mkdirSync(folder, { recursive: true });
+          const versionPath = path.join(folder, `note-${plain % 300}_${timestampOf(slotTime(slot))}.md`);
+          slot += 1;
+          fs.writeFileSync(versionPath, smallContent());
+          if (plain % SIDECAR_EVERY === 0) {
+            fs.writeFileSync(`${versionPath}.meta.json`, label);
+          }
+        }
+      }
+    }
+    fs.writeFileSync(zipPath, zipBytes(items));
+    console.log(`      machine: ${process.arch}, ${os.cpus()[0]?.model ?? 'unknown cpu'}, node ${process.version}, ${process.platform}`);
+  });
+
+  after(() => {
+    removeTempDir(dir);
+  });
+
+  it(`purges a root of ${ZIP_VERSIONS} archived and ${PLAIN_VERSIONS} plain versions one byte over its limit, in at least ${MIN_BATCHES} batches`, async () => {
+    const { batches } = await timedPurge('purge', dir, project, zipPath, (liveBytes) => liveBytes - 1);
+    assert.ok(batches >= MIN_BATCHES, `the trim took ${batches} batch(es), fewer than ${MIN_BATCHES}`);
+  });
+});
+
+/** What one timed Purge of `timedPurge` did. */
+interface PurgeRun {
+  readonly purged: number;
+  readonly batches: number;
+  readonly measures: number;
+}
+
+/**
+ * Purges the root of `project` on a fresh core whose limit `limitOf` gives from the root's live bytes, and prints the
+ * time it took, the versions it removed, the batches it removed them in (runs of plain removals and of writes to
+ * `zipPath`) and the size measures it ran.
+ */
+async function timedPurge(label: string, dir: string, project: ProjectInfo, zipPath: string, limitOf: (liveBytes: number) => number): Promise<PurgeRun> {
+  const root = path.join(project.root, '.history');
+  const sides: RemovalSide[] = [];
+  const files = new RemovalRecorder(new NodeFileSystem(), root, sides);
+  const archiveFiles = new HookedFiles(new NodeArchiveFiles());
+  archiveFiles.before = (op, filePath) => {
+    if (ZIP_WRITE_OPS.has(op) && filePath.startsWith(zipPath)) {
+      sides.push('zip');
+    }
+  };
+  // Every size measure goes through this export: counted here, and put back after the run.
+  const sizeModule = historySize as { measureRootSizes: typeof historySize.measureRootSizes };
+  const measure = sizeModule.measureRootSizes;
+  let measures = 0;
+  sizeModule.measureRootSizes = (...args) => {
+    measures += 1;
+    return measure(...args);
+  };
+  let limitMB = 0;
+  const core = new HistoryCore({
+    fs: files,
+    path,
+    projects: () => [project],
+    settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'project', daysLimit: 0, maxVersionsPerFile: 0, storageMaxSizeMB: limitMB, storageTrimOrder: 'oldestVersions' }),
+    home: os.homedir(),
+    fallbackFolder: path.join(dir, 'global-storage', 'history'),
+    now: () => SAVE_START,
+    log,
+    notify: () => undefined,
+    archive: { files: archiveFiles, host: nodeArchiveHost(), mayWriteArchives: () => true },
+  });
+  try {
+    const { liveBytes } = await core.measureProject(project);
+    limitMB = limitOf(liveBytes) / (1024 * 1024);
+    measures = 0;
+    sides.length = 0;
+    const start = performance.now();
+    const purged = await core.purge();
+    const taken = performance.now() - start;
+    const batches = runsOf(sides);
+    console.log(`      ${label}: ${taken.toFixed(1)} ms, ${purged} version(s) removed in ${batches} batch(es), ${measures} size measure(s)`);
+    return { purged, batches, measures };
+  } finally {
+    sizeModule.measureRootSizes = measure;
+    core.dispose();
+  }
+}
+
+// The interleaved case (review of the batch loop, S3): the oldest 2 * PLAIN_VERSIONS versions alternate one by one between
+// the zip and plain files, by time, and the other archived versions come after them. A Purge takes the first `picks` of
+// them, so every pick is a batch of its own. It runs at MIN_BATCHES picks and at 2,000, each on a fresh root, and prints
+// the time and the size measures of each. Nothing is asserted.
+
+/** Bytes of every version in the interleaved root, so what each pick frees is known up front. */
+const INTERLEAVED_CONTENT = 128;
+/** Our zip layout: a local header of 30 bytes and a central record of 46, each with the name and a 9-byte extra. */
+const ZIP_ENTRY_OVERHEAD = 30 + 9 + 46 + 9;
+/** The picks of the larger interleaved Purge. */
+const MANY_PICKS = 2000;
+
+/** The interleaved root of one run, and what removing each of its oldest versions frees, oldest first. */
+interface InterleavedRoot {
+  readonly dir: string;
+  readonly project: ProjectInfo;
+  readonly zipPath: string;
+  readonly deltas: readonly number[];
+}
+
+/** Builds an interleaved root in a fresh temp folder. */
+function interleavedRoot(): InterleavedRoot {
+  const dir = makeTempDir('hk-size-trim-interleaved-');
+  const project: ProjectInfo = { name: 'alpha', root: path.join(dir, 'alpha') };
+  const root = path.join(project.root, '.history');
+  const zipPath = path.join(root, 'history-2026-12.zip');
+  fs.mkdirSync(root, { recursive: true });
+  const items: ZipItem[] = [];
+  const deltas: number[] = [];
+  let slot = 0;
+  for (let index = 0; index < ZIP_VERSIONS; index++) {
+    const name = `pkg-${index % 40}/file-${index % 2500}_${timestampOf(slotTime(slot))}.ts`;
+    slot += 1;
+    items.push({ name, data: randomBytes(INTERLEAVED_CONTENT) });
+    if (index >= PLAIN_VERSIONS) {
+      continue;
+    }
+    deltas.push(ZIP_ENTRY_OVERHEAD + 2 * Buffer.byteLength(name) + INTERLEAVED_CONTENT);
+    const folder = path.join(root, `plain-${index % 25}`);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, `note-${index % 300}_${timestampOf(slotTime(slot))}.md`), randomBytes(INTERLEAVED_CONTENT));
+    slot += 1;
+    deltas.push(INTERLEAVED_CONTENT);
+  }
+  fs.writeFileSync(zipPath, zipBytes(items));
+  return { dir, project, zipPath, deltas };
+}
+
+/**
+ * The limit whose target the root reaches after its first `picks` oldest versions go and not before: the live bytes left
+ * then, plus half of what the last pick frees, over the target ratio.
+ */
+function limitForPicks(liveBytes: number, deltas: readonly number[], picks: number): number {
+  const freed = deltas.slice(0, picks).reduce((sum, delta) => sum + delta, 0);
+  const target = liveBytes - freed + Math.floor((deltas[picks - 1] ?? 0) / 2);
+  return Math.ceil(target / TRIM_TARGET_RATIO);
+}
+
+describe('Size trim benchmark: plain and archived picks alternating by time (run by hand)', function () {
+  this.timeout(600000);
+
+  for (const picks of [MIN_BATCHES, MANY_PICKS]) {
+    it(`purges ${picks} picks that alternate between plain files and the zip, and prints the time and the size measures`, async () => {
+      const built = interleavedRoot();
+      try {
+        await timedPurge(`interleaved purge of ${picks} picks`, built.dir, built.project, built.zipPath, (liveBytes) => limitForPicks(liveBytes, built.deltas, picks));
+      } finally {
+        removeTempDir(built.dir);
+      }
+    });
+  }
 });

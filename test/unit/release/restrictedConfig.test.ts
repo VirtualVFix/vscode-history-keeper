@@ -1480,9 +1480,14 @@ describe('HK-24 (63a7ee6): the restricted test config', () => {
 // stands in for that gate here; the restricted integration run checks it in a real window. Since HK-79 the support is
 // `limited` (four settings read only from the user), which still runs the extension in Restricted Mode.
 describe('HK-24 (63a7ee6): the manifest declares Restricted Mode support', () => {
-  it('HK-24 (63a7ee6): package.json sets capabilities.untrustedWorkspaces.supported to true or limited, standing in for the trust gate in unit tests', () => {
-    const manifest = readManifest<{ capabilities?: { untrustedWorkspaces?: { supported?: unknown } } }>(ROOT);
-    const supported = manifest.capabilities?.untrustedWorkspaces?.supported;
-    assert.ok(supported === true || supported === 'limited', `supported is ${JSON.stringify(supported)}`);
+  it('HK-24 (63a7ee6): package.json sets capabilities.untrustedWorkspaces.supported to limited, standing in for the trust gate in unit tests', () => {
+    const manifest = readManifest<{ capabilities?: { untrustedWorkspaces?: { supported?: unknown; restrictedConfigurations?: unknown } } }>(ROOT);
+    assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, 'limited');
+    assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
+      'historyKeeper.daysLimit',
+      'historyKeeper.maxVersionsPerFile',
+      'historyKeeper.storage.maxSizeMB',
+      'historyKeeper.storage.trimOrder',
+    ]);
   });
 });
