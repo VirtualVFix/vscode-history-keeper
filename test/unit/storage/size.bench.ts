@@ -14,6 +14,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { ArchiveStore } from '../../../src/core/storage/archiveStore';
+import { BoundaryFileSystem } from '../../../src/core/storage/boundary';
+import * as fileBytes from '../../../src/core/storage/fileBytes';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
 import * as historySize from '../../../src/core/storage/historySize';
@@ -436,6 +438,155 @@ function wrapMethod(target: object, name: string, clock: PhaseClock, phase: stri
   };
 }
 
+/** The phase of the twin lookups as a whole; its sub-steps print right under it. */
+const TWIN_PHASE = 'twin lookups (plainTwinOf)';
+
+/**
+ * What runs inside `ArchiveStore.plainTwinOf`, while one runs: its calls are made one at a time (each awaited before the
+ * next), so a call that starts while `depth` is above 0 is one of its own steps. A save running at the same time (the
+ * interleaved case) could add a stat or two to these counts.
+ */
+class TwinScope {
+  depth = 0;
+  /** Lookups whose stat found a file at the twin path. */
+  foundFile = 0;
+  /** Lookups that gave back a twin. */
+  returned = 0;
+  /** `realpath` and `lstat` calls on node's file system under the lookups (the walks of the boundary guard). */
+  realpathCalls = 0;
+  realpathMisses = 0;
+  lstatCalls = 0;
+
+  get inside(): boolean {
+    return this.depth > 0;
+  }
+}
+
+/** Like `wrapMethod`, but only a call made inside a twin lookup is timed, as the sub-step `phase` of `TWIN_PHASE`. */
+function wrapInTwin(target: object, name: string, clock: PhaseClock, phase: string, scope: TwinScope, onResult: (args: unknown[], result: unknown) => void = () => undefined): () => void {
+  const original: unknown = Reflect.get(target, name);
+  if (typeof original !== 'function') {
+    console.log(`      (no ${name} to time inside the twin lookups)`);
+    return () => undefined;
+  }
+  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+    if (!scope.inside) {
+      return Reflect.apply(original, this, args);
+    }
+    return clock.time(`${TWIN_PHASE} / ${phase}`, async () => {
+      const result: unknown = await (Reflect.apply(original, this, args) as Promise<unknown>);
+      onResult(args, result);
+      return result;
+    });
+  };
+  Reflect.set(target, name, wrapped);
+  return () => {
+    Reflect.set(target, name, original);
+  };
+}
+
+/** Replaces the function `name` of `owner` (a module or node's `fs.promises`) by `replacement(original)`; gives the undo. */
+function patchFunction(owner: object, name: string, replacement: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown): () => void {
+  const original: unknown = Reflect.get(owner, name);
+  if (typeof original !== 'function') {
+    console.log(`      (no ${name} to patch)`);
+    return () => undefined;
+  }
+  const call = (...args: unknown[]): unknown => Reflect.apply(original, owner, args);
+  Reflect.set(owner, name, replacement(call));
+  return () => {
+    Reflect.set(owner, name, original);
+  };
+}
+
+/**
+ * Times `ArchiveStore.plainTwinOf` as `TWIN_PHASE`, as before, and splits it into its steps: the config's
+ * `mayWriteArchives` (timed where the core is built), the stat of the twin path through the store's file port (the core's
+ * `BoundaryFileSystem`: its boundary check `refusal`, the real path walk under it, and the node stat under that), the read
+ * (`readMeasured`), `hasBytes`, `archivedMetaOf` and `plainLabelOf` (whose sidecar stat is counted apart). Counts the
+ * lookups that found a file at the twin path and those that gave back a twin. Gives the function that undoes it all.
+ */
+function timeTwinLookups(clock: PhaseClock, scope: TwinScope): () => void {
+  const restores: (() => void)[] = [];
+  const original: unknown = Reflect.get(ArchiveStore.prototype, 'plainTwinOf');
+  if (typeof original !== 'function') {
+    console.log('      (no plainTwinOf to time: its time falls into other)');
+  } else {
+    Reflect.set(ArchiveStore.prototype, 'plainTwinOf', function (this: unknown, ...args: unknown[]): Promise<unknown> {
+      return clock.time(TWIN_PHASE, async () => {
+        scope.depth += 1;
+        try {
+          const result: unknown = await (Reflect.apply(original, this, args) as Promise<unknown>);
+          if (result !== undefined) {
+            scope.returned += 1;
+          }
+          return result;
+        } finally {
+          scope.depth -= 1;
+        }
+      });
+    });
+    restores.push(() => Reflect.set(ArchiveStore.prototype, 'plainTwinOf', original));
+  }
+  const isSidecar = (args: unknown[]): boolean => typeof args[0] === 'string' && args[0].endsWith('.meta.json');
+  // The store's `fs` is the core's boundary guard; its stat checks the path, then stats it through the port below.
+  const guardStat: unknown = Reflect.get(BoundaryFileSystem.prototype, 'stat');
+  if (typeof guardStat === 'function') {
+    Reflect.set(BoundaryFileSystem.prototype, 'stat', function (this: unknown, ...args: unknown[]): unknown {
+      if (!scope.inside) {
+        return Reflect.apply(guardStat, this, args);
+      }
+      const phase = isSidecar(args) ? '7 sidecar stat in plainLabelOf (BoundaryFileSystem.stat)' : '2 twin path stat (BoundaryFileSystem.stat: guard and stat)';
+      return clock.time(`${TWIN_PHASE} / ${phase}`, async () => {
+        const result = (await (Reflect.apply(guardStat, this, args) as Promise<EntryStat | undefined>));
+        if (!isSidecar(args) && result?.type === 'file') {
+          scope.foundFile += 1;
+        }
+        return result;
+      });
+    });
+    restores.push(() => Reflect.set(BoundaryFileSystem.prototype, 'stat', guardStat));
+  }
+  restores.push(
+    wrapInTwin(BoundaryFileSystem.prototype, 'refusal', clock, '2a boundary check (BoundaryFileSystem.refusal, both stats)', scope),
+    wrapInTwin(NodeFileSystem.prototype, 'realPath', clock, '2b real path walk under the guard (NodeFileSystem.realPath)', scope),
+    wrapInTwin(NodeFileSystem.prototype, 'stat', clock, '2c node stat under the guard (NodeFileSystem.stat, both stats)', scope),
+    wrapInTwin(ArchiveStore.prototype, 'hasBytes', clock, '4 hasBytes', scope),
+    wrapInTwin(ArchiveStore.prototype, 'archivedMetaOf', clock, '5 archivedMetaOf', scope),
+    wrapInTwin(ArchiveStore.prototype, 'plainLabelOf', clock, '6 plainLabelOf', scope),
+    patchFunction(fileBytes, 'readMeasured', (read) => (...args) => (scope.inside ? clock.time(`${TWIN_PHASE} / 3 read (readMeasured)`, async () => await (read(...args) as Promise<unknown>)) : read(...args))),
+    // The node calls under the real path walk: how many each lookup makes shows whether the guard walks up parent folders.
+    patchFunction(fs.promises, 'realpath', (realpath) => (...args) => {
+      if (!scope.inside) {
+        return realpath(...args);
+      }
+      scope.realpathCalls += 1;
+      return (realpath(...args) as Promise<unknown>).catch((error: unknown) => {
+        scope.realpathMisses += 1;
+        throw error;
+      });
+    }),
+    patchFunction(fs.promises, 'lstat', (lstat) => (...args) => {
+      if (scope.inside) {
+        scope.lstatCalls += 1;
+      }
+      return lstat(...args);
+    }),
+  );
+  return () => {
+    restores.reverse().forEach((restore) => restore());
+  };
+}
+
+/** Prints the counts of the twin lookups. */
+function printTwinCounts(clock: PhaseClock, scope: TwinScope): void {
+  const lookups = clock.count(TWIN_PHASE);
+  console.log(
+    `        twin lookup counts: ${lookups} lookup(s), ${scope.foundFile} found a file at the twin path, ${scope.returned} gave back a twin; ` +
+      `node realpath ${scope.realpathCalls} call(s) (${scope.realpathMisses} missing), lstat ${scope.lstatCalls} call(s) under them`,
+  );
+}
+
 /**
  * The core's file port, counting calls, timing the stats, renames and deletes of version files under `root` that run
  * outside every other phase (the plain removals), and noting each rename or delete of one as a plain removal.
@@ -587,6 +738,7 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
   fs.mkdirSync(path.dirname(other), { recursive: true });
   const sides: RemovalSide[] = [];
   const clock = new PhaseClock();
+  const twinScope = new TwinScope();
   let purging = false;
   let duringTrim: SaveDuringTrim | undefined;
   let benchNow = SAVE_START;
@@ -624,7 +776,7 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
     wrapMethod(HistoryCore.prototype, 'shownVersions', clock, 'version merging (shownVersions, in both listings)'),
     wrapMethod(HistoryCore.prototype, 'sizedFilesOf', clock, 'size trim listing (sizedFilesOf)'),
     wrapMethod(ArchiveStore.prototype, 'removeEntries', clock, 'archive removals (removeEntries)', firstBatchBegins),
-    wrapMethod(ArchiveStore.prototype, 'plainTwinOf', clock, 'twin lookups (plainTwinOf)'),
+    timeTwinLookups(clock, twinScope),
     wrapMethod(HistoryCore.prototype, 'twinsAtOtherPlaces', clock, 'twin lookups (twinsAtOtherPlaces)'),
     wrapMethod(HistoryCore.prototype, 'pruneEmptyFolders', clock, 'folder pruning (pruneEmptyFolders)'),
     wrapMethod(ArchiveStore.prototype, 'compact', clock, 'compaction'),
@@ -649,12 +801,22 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
     now: () => benchNow,
     log,
     notify: () => undefined,
-    archive: { files: archiveFiles, host: nodeArchiveHost(), mayWriteArchives: () => true },
+    archive: {
+      files: archiveFiles,
+      host: nodeArchiveHost(),
+      // Timed only when a twin lookup asks: step 1 of the lookup.
+      mayWriteArchives: () => (twinScope.inside ? clock.timeSync(`${TWIN_PHASE} / 1 mayWriteArchives (config)`, () => true) : true),
+    },
   });
   try {
     const { liveBytes } = await core.measureProject(project);
     limitMB = limitOf(liveBytes) / (1024 * 1024);
     clock.reset();
+    twinScope.foundFile = 0;
+    twinScope.returned = 0;
+    twinScope.realpathCalls = 0;
+    twinScope.realpathMisses = 0;
+    twinScope.lstatCalls = 0;
     sides.length = 0;
     purging = true;
     const start = performance.now();
@@ -665,6 +827,7 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
     const measures = clock.count('size measures');
     console.log(`      ${label}: ${taken.toFixed(1)} ms, ${purged} version(s) removed in ${batches} batch(es), ${measures} size measure(s)`);
     clock.print(taken);
+    printTwinCounts(clock, twinScope);
     if (options.saveDuringTrim === true) {
       await printSaves(duringTrim, start + taken, batches, async () => {
         await core.whenIdle();
