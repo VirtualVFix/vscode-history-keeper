@@ -8,6 +8,7 @@
 // limits run interleaved per round (A, B, B, A), and the bench fails when the first save of a run makes a different number
 // of calls through the core's file port with the limit than without: the measure must not run inside the save.
 import * as assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -337,6 +338,228 @@ type RemovalSide = string;
 /** The archive port operations that change an archive or a file next to it. */
 const ZIP_WRITE_OPS: ReadonlySet<HookedOp> = new Set<HookedOp>(['openWrite', 'createExclusive', 'rename', 'link', 'unlink', 'write', 'truncate']);
 
+/** One call of the boundary guard: the tally row it counts in, whether its walk met a missing path, its port realPath time. */
+interface GuardFrame {
+  readonly key: string;
+  missed: boolean;
+  portMs: number;
+}
+
+/** What runs now, carried through awaits: the innermost `PhaseClock` phase, and the guard call, if any. */
+interface WalkFrame {
+  readonly phase: string | undefined;
+  readonly guard: GuardFrame | undefined;
+}
+
+/** The phase and guard call each real path lookup belongs to, as far as the lookup's async chain goes. */
+const walkContext = new AsyncLocalStorage<WalkFrame>();
+
+/** The guard's methods whose calls are tallied: every one that takes a path first. */
+const GUARD_OPS = [
+  'stat',
+  'readFile',
+  'readFileUpTo',
+  'writeFile',
+  'rename',
+  'deleteFile',
+  'deleteEmptyFolder',
+  'readDirectory',
+  'createDirectory',
+  'realPath',
+  'syncFile',
+  'syncFolder',
+  'linkNew',
+  'createNew',
+] as const;
+
+/** The real path lookups and walks of one row of `WalkTally`. Milliseconds are summed per call: parallel calls overlap. */
+interface WalkRow {
+  guardCalls: number;
+  guardMs: number;
+  /** Guard calls whose walk met a path that doesn't exist (a node realpath that failed), and their port realPath ms. */
+  missedCalls: number;
+  missedPortMs: number;
+  portRealPaths: number;
+  portRealPathMs: number;
+  nodeRealpaths: number;
+  nodeMisses: number;
+  nodeLstats: number;
+}
+
+/**
+ * The boundary guard's calls during a Purge and the real path lookups under them, by the phase they ran in (as `PhaseClock`
+ * tags it; outside every phase, a guard call on a version, sidecar or staged name is `plain <op>`, as in the plain
+ * phases), the guard method, and the kind of path: a version file, a sidecar, a staged name (`.hk-tmp`, as
+ * deleteIfUnchanged's claim makes), an archive or its files, or a folder or other. Counts the port's realPath calls (the
+ * guard's lookups, timed), the node realpath calls (and the missing ones) and lstat calls under them, and the guard calls
+ * whose walk met a missing path, with the port realPath time those took.
+ */
+class WalkTally {
+  private readonly rows = new Map<string, WalkRow>();
+
+  constructor(private readonly root: string) {}
+
+  /** The row of a guard call of `op` on `filePath` in `phase`; with no op, of a lookup made outside any guard call. */
+  keyOf(phase: string | undefined, op: string | undefined, filePath: string | undefined): string {
+    const kind = this.kindOf(filePath);
+    const plainKinds = ['version file', 'sidecar', 'staged name'];
+    const tag = phase ?? (op !== undefined && plainKinds.includes(kind) ? `plain ${op === 'deleteFile' ? 'delete' : op}` : 'outside every phase');
+    return op === undefined ? `${tag} / no guard call` : `${tag} / guard ${op} on ${kind}`;
+  }
+
+  /** The row the lookups running now count in. */
+  currentKey(): string {
+    const frame = walkContext.getStore();
+    return frame?.guard?.key ?? this.keyOf(frame?.phase, undefined, undefined);
+  }
+
+  /** Counts a finished guard call. */
+  guardDone(guard: GuardFrame, ms: number): void {
+    const row = this.row(guard.key);
+    row.guardCalls += 1;
+    row.guardMs += ms;
+    if (guard.missed) {
+      row.missedCalls += 1;
+      row.missedPortMs += guard.portMs;
+    }
+  }
+
+  /** Counts a realPath call of the port, `ms` long. */
+  portRealPath(ms: number): void {
+    const row = this.row(this.currentKey());
+    row.portRealPaths += 1;
+    row.portRealPathMs += ms;
+    const guard = walkContext.getStore()?.guard;
+    if (guard !== undefined) {
+      guard.portMs += ms;
+    }
+  }
+
+  /** Counts a node realpath call, and whether it found nothing at its path. */
+  nodeRealpath(missing: boolean): void {
+    const row = this.row(this.currentKey());
+    row.nodeRealpaths += 1;
+    if (missing) {
+      row.nodeMisses += 1;
+      const guard = walkContext.getStore()?.guard;
+      if (guard !== undefined) {
+        guard.missed = true;
+      }
+    }
+  }
+
+  /** Counts a node lstat call. */
+  nodeLstat(): void {
+    this.row(this.currentKey()).nodeLstats += 1;
+  }
+
+  /** Prints the rows with any port realPath call, the most port realPath time first, and the totals. */
+  print(): void {
+    const rows = [...this.rows].filter(([, row]) => row.portRealPaths > 0 || row.nodeRealpaths > 0).sort(([, a], [, b]) => b.portRealPathMs - a.portRealPathMs);
+    console.log('        guard walks (ms summed per call, parallel calls overlap):');
+    for (const [key, row] of rows) {
+      console.log(
+        `          ${key}: ${row.guardCalls} guard call(s), ${row.guardMs.toFixed(1)} ms with the op; port realPath ${row.portRealPaths}, ${row.portRealPathMs.toFixed(1)} ms; ` +
+          `node realpath ${row.nodeRealpaths} (${row.nodeMisses} missing), lstat ${row.nodeLstats}; ` +
+          `${row.missedCalls} call(s) walked a missing path, ${row.missedPortMs.toFixed(1)} ms of port realPath`,
+      );
+    }
+    const all = [...this.rows.values()];
+    const sum = (pick: (row: WalkRow) => number): number => all.reduce((total, row) => total + pick(row), 0);
+    console.log(
+      `          all: port realPath ${sum((row) => row.portRealPaths)}, ${sum((row) => row.portRealPathMs).toFixed(1)} ms; ` +
+        `node realpath ${sum((row) => row.nodeRealpaths)} (${sum((row) => row.nodeMisses)} missing), lstat ${sum((row) => row.nodeLstats)}; ` +
+        `${sum((row) => row.missedCalls)} guard call(s) walked a missing path, ${sum((row) => row.missedPortMs).toFixed(1)} ms of port realPath`,
+    );
+  }
+
+  private kindOf(filePath: string | undefined): string {
+    if (filePath === undefined) {
+      return 'no path';
+    }
+    if (!filePath.startsWith(this.root + path.sep) && filePath !== this.root) {
+      return 'outside the root';
+    }
+    if (filePath.endsWith('.hk-tmp')) {
+      return 'staged name';
+    }
+    if (filePath.endsWith('.meta.json')) {
+      return 'sidecar';
+    }
+    if (filePath.includes('.zip')) {
+      return 'archive or its files';
+    }
+    return VERSION_NAME.test(path.basename(filePath)) ? 'version file' : 'folder or other';
+  }
+
+  private row(key: string): WalkRow {
+    let row = this.rows.get(key);
+    if (row === undefined) {
+      row = { guardCalls: 0, guardMs: 0, missedCalls: 0, missedPortMs: 0, portRealPaths: 0, portRealPathMs: 0, nodeRealpaths: 0, nodeMisses: 0, nodeLstats: 0 };
+      this.rows.set(key, row);
+    }
+    return row;
+  }
+}
+
+/**
+ * Tallies every call of the boundary guard (any instance: the store's, the measure's) on `tally()` while it gives one:
+ * each call runs in a frame of its own, so the lookups under it count in its row. Gives the function that undoes it.
+ */
+function tallyGuardCalls(tally: () => WalkTally | undefined): () => void {
+  const restores = GUARD_OPS.map((op) => {
+    const original: unknown = Reflect.get(BoundaryFileSystem.prototype, op);
+    if (typeof original !== 'function') {
+      return () => undefined;
+    }
+    Reflect.set(BoundaryFileSystem.prototype, op, function (this: unknown, ...args: unknown[]): unknown {
+      const walks = tally();
+      if (walks === undefined) {
+        return Reflect.apply(original, this, args);
+      }
+      const phase = walkContext.getStore()?.phase;
+      const guard: GuardFrame = { key: walks.keyOf(phase, op, typeof args[0] === 'string' ? args[0] : undefined), missed: false, portMs: 0 };
+      const start = performance.now();
+      return walkContext.run({ phase, guard }, async () => {
+        try {
+          return await (Reflect.apply(original, this, args) as Promise<unknown>);
+        } finally {
+          walks.guardDone(guard, performance.now() - start);
+        }
+      });
+    });
+    return () => {
+      Reflect.set(BoundaryFileSystem.prototype, op, original);
+    };
+  });
+  // Node's realpath and lstat under the port's realPath: the steps of each walk.
+  restores.push(
+    patchFunction(fs.promises, 'realpath', (realpath) => (...args) => {
+      const walks = tally();
+      if (walks === undefined) {
+        return realpath(...args);
+      }
+      return (realpath(...args) as Promise<unknown>).then(
+        (resolved) => {
+          walks.nodeRealpath(false);
+          return resolved;
+        },
+        (error: unknown) => {
+          walks.nodeRealpath(true);
+          throw error;
+        },
+      );
+    }),
+    patchFunction(fs.promises, 'lstat', (lstat) => (...args) => {
+      tally()?.nodeLstat();
+      return lstat(...args);
+    }),
+  );
+  return () => {
+    restores.reverse().forEach((restore) => restore());
+  };
+}
+
 /** Calls and milliseconds of one phase of a trim. */
 interface PhaseTotal {
   count: number;
@@ -365,18 +588,25 @@ class PhaseClock {
     this.outermostMs = 0;
   }
 
+  /** Makes `phase` print even when no call of it runs. */
+  declare(phase: string): void {
+    if (!this.totals.has(phase)) {
+      this.totals.set(phase, { count: 0, ms: 0 });
+    }
+  }
+
   /** The calls counted for `phase`. */
   count(phase: string): number {
     return this.totals.get(phase)?.count ?? 0;
   }
 
-  /** Runs `run` as one call of `phase`. */
+  /** Runs `run` as one call of `phase`, which is the phase the guard walks inside it are tagged with (`walkContext`). */
   async time<T>(phase: string, run: () => Promise<T>): Promise<T> {
     const outermost = this.depth === 0;
     this.depth += 1;
     const start = performance.now();
     try {
-      return await run();
+      return await walkContext.run({ phase, guard: walkContext.getStore()?.guard }, run);
     } finally {
       this.depth -= 1;
       this.add(phase, performance.now() - start, outermost);
@@ -389,7 +619,7 @@ class PhaseClock {
     this.depth += 1;
     const start = performance.now();
     try {
-      return run();
+      return walkContext.run({ phase, guard: walkContext.getStore()?.guard }, run);
     } finally {
       this.depth -= 1;
       this.add(phase, performance.now() - start, outermost);
@@ -592,6 +822,9 @@ function printTwinCounts(clock: PhaseClock, scope: TwinScope): void {
  * outside every other phase (the plain removals), and noting each rename or delete of one as a plain removal.
  */
 class RemovalRecorder extends CountingFileSystem {
+  /** Where the realPath calls go while a Purge is tallied. */
+  walks: WalkTally | undefined;
+
   constructor(
     inner: HistoryFileSystem,
     private readonly root: string,
@@ -604,6 +837,15 @@ class RemovalRecorder extends CountingFileSystem {
 
   override stat(filePath: string): Promise<EntryStat | undefined> {
     return this.timed('stat', filePath, () => super.stat(filePath));
+  }
+
+  override realPath(somePath: string): Promise<string> {
+    const walks = this.walks;
+    if (walks === undefined) {
+      return super.realPath(somePath);
+    }
+    const start = performance.now();
+    return super.realPath(somePath).finally(() => walks.portRealPath(performance.now() - start));
   }
 
   override rename(from: string, to: string, overwrite?: boolean): Promise<void> {
@@ -781,6 +1023,10 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
     wrapMethod(HistoryCore.prototype, 'pruneEmptyFolders', clock, 'folder pruning (pruneEmptyFolders)'),
     wrapMethod(ArchiveStore.prototype, 'compact', clock, 'compaction'),
   ];
+  // The guard's calls and the real path walks under them, by phase, while the Purge runs (installed last, so it wraps the
+  // twin lookup's own wrap of the guard's stat; the restores run in reverse).
+  const walks = new WalkTally(root);
+  restores.push(tallyGuardCalls(() => (purging ? walks : undefined)));
   let limitMB = 0;
   const core = new HistoryCore({
     fs: files,
@@ -812,22 +1058,27 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
     const { liveBytes } = await core.measureProject(project);
     limitMB = limitOf(liveBytes) / (1024 * 1024);
     clock.reset();
+    // Printed even when no lookup runs, so a run without them shows 0.
+    clock.declare(TWIN_PHASE);
     twinScope.foundFile = 0;
     twinScope.returned = 0;
     twinScope.realpathCalls = 0;
     twinScope.realpathMisses = 0;
     twinScope.lstatCalls = 0;
     sides.length = 0;
+    files.walks = walks;
     purging = true;
     const start = performance.now();
     const purged = await core.purge();
     const taken = performance.now() - start;
     purging = false;
+    files.walks = undefined;
     const batches = runsOf(sides);
     const measures = clock.count('size measures');
     console.log(`      ${label}: ${taken.toFixed(1)} ms, ${purged} version(s) removed in ${batches} batch(es), ${measures} size measure(s)`);
     clock.print(taken);
     printTwinCounts(clock, twinScope);
+    walks.print();
     if (options.saveDuringTrim === true) {
       await printSaves(duringTrim, start + taken, batches, async () => {
         await core.whenIdle();
@@ -841,7 +1092,7 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, limi
   } finally {
     sizeModule.measureRootSizes = measure;
     trimModule.selectSizeTrim = pick;
-    restores.forEach((restore) => restore());
+    restores.reverse().forEach((restore) => restore());
     core.dispose();
   }
 }
