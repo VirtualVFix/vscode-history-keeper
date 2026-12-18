@@ -16,7 +16,6 @@ import { performance } from 'node:perf_hooks';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
 import * as historySize from '../../../src/core/storage/historySize';
-import { TRIM_TARGET_RATIO } from '../../../src/core/storage/sizeTrim';
 import type { ProjectInfo } from '../../../src/model';
 import { NodeArchiveFiles, nodeArchiveHost } from '../../../src/storage/archiveFiles';
 import { HookedFiles, zipBytes, type HookedOp, type ZipItem } from '../archive/lockTestKit';
@@ -475,62 +474,64 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, zipP
   }
 }
 
-// The interleaved case (review of the batch loop, S3): the oldest 2 * PLAIN_VERSIONS versions alternate one by one between
-// the zip and plain files, by time, and the other archived versions come after them. A Purge takes the first `picks` of
-// them, so every pick is a batch of its own. It runs at MIN_BATCHES picks and at 2,000, each on a fresh root, and prints
-// the time and the size measures of each. Nothing is asserted.
+// The interleaved case (review of the batch loop, S3): the root holds the same 20,000 archived and 2,000 plain versions,
+// but only its oldest `picks` versions may go. They alternate one by one between the zip and plain files, by time, days
+// before the bench clock. Every other version is named within the last minute of the bench clock, in the recent-save
+// grace, so no trim takes it. Under a limit of half the root, Purge takes exactly the `picks` old versions, each a batch
+// of its own. (A limit set from the bytes of the picks can't do it for a few picks: a trim only starts over the limit
+// and then frees at least the 5 % down to its target, far more than 20 small versions.) It runs at MIN_BATCHES picks and
+// at 2,000, each on a fresh root, prints the time and the size measures of each, and asserts only the count removed.
 
-/** Bytes of every version in the interleaved root, so what each pick frees is known up front. */
+/** Bytes of every version in the interleaved root. */
 const INTERLEAVED_CONTENT = 128;
-/** Our zip layout: a local header of 30 bytes and a central record of 46, each with the name and a 9-byte extra. */
-const ZIP_ENTRY_OVERHEAD = 30 + 9 + 46 + 9;
 /** The picks of the larger interleaved Purge. */
 const MANY_PICKS = 2000;
+/** The young versions are named this many seconds before the bench clock, and up to YOUNG_SPREAD more. */
+const YOUNG_AGE_S = 5;
+/** Seconds the young versions' names spread over, all within the recent-save grace. */
+const YOUNG_SPREAD = 50;
 
-/** The interleaved root of one run, and what removing each of its oldest versions frees, oldest first. */
+/** The interleaved root of one run. */
 interface InterleavedRoot {
   readonly dir: string;
   readonly project: ProjectInfo;
   readonly zipPath: string;
-  readonly deltas: readonly number[];
 }
 
-/** Builds an interleaved root in a fresh temp folder. */
-function interleavedRoot(): InterleavedRoot {
+/** The timestamp of the `index`-th young version: within the last minute of the bench clock. */
+function youngTimestamp(index: number): string {
+  return timestampOf(SAVE_START - (YOUNG_AGE_S + (index % YOUNG_SPREAD)) * 1000);
+}
+
+/** Builds, in a fresh temp folder, a root whose only versions a trim may take are its `picks` oldest, interleaved. */
+function interleavedRoot(picks: number): InterleavedRoot {
   const dir = makeTempDir('hk-size-trim-interleaved-');
   const project: ProjectInfo = { name: 'alpha', root: path.join(dir, 'alpha') };
   const root = path.join(project.root, '.history');
   const zipPath = path.join(root, 'history-2026-12.zip');
   fs.mkdirSync(root, { recursive: true });
   const items: ZipItem[] = [];
-  const deltas: number[] = [];
+  const oldPairs = picks / 2;
   let slot = 0;
-  for (let index = 0; index < ZIP_VERSIONS; index++) {
-    const name = `pkg-${index % 40}/file-${index % 2500}_${timestampOf(slotTime(slot))}.ts`;
+  for (let index = 0; index < oldPairs; index++) {
+    items.push({ name: `pkg-${index % 40}/file-${index % 2500}_${timestampOf(slotTime(slot))}.ts`, data: randomBytes(INTERLEAVED_CONTENT) });
     slot += 1;
-    items.push({ name, data: randomBytes(INTERLEAVED_CONTENT) });
-    if (index >= PLAIN_VERSIONS) {
-      continue;
-    }
-    deltas.push(ZIP_ENTRY_OVERHEAD + 2 * Buffer.byteLength(name) + INTERLEAVED_CONTENT);
     const folder = path.join(root, `plain-${index % 25}`);
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, `note-${index % 300}_${timestampOf(slotTime(slot))}.md`), randomBytes(INTERLEAVED_CONTENT));
     slot += 1;
-    deltas.push(INTERLEAVED_CONTENT);
+  }
+  // Unique file names, so young versions that share a second never share a name.
+  for (let index = 0; index < ZIP_VERSIONS - oldPairs; index++) {
+    items.push({ name: `young-${index % 40}/file-${index}_${youngTimestamp(index)}.ts`, data: randomBytes(INTERLEAVED_CONTENT) });
+  }
+  for (let index = 0; index < PLAIN_VERSIONS - oldPairs; index++) {
+    const folder = path.join(root, `young-plain-${index % 25}`);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, `note-${index}_${youngTimestamp(index)}.md`), randomBytes(INTERLEAVED_CONTENT));
   }
   fs.writeFileSync(zipPath, zipBytes(items));
-  return { dir, project, zipPath, deltas };
-}
-
-/**
- * The limit whose target the root reaches after its first `picks` oldest versions go and not before: the live bytes left
- * then, plus half of what the last pick frees, over the target ratio.
- */
-function limitForPicks(liveBytes: number, deltas: readonly number[], picks: number): number {
-  const freed = deltas.slice(0, picks).reduce((sum, delta) => sum + delta, 0);
-  const target = liveBytes - freed + Math.floor((deltas[picks - 1] ?? 0) / 2);
-  return Math.ceil(target / TRIM_TARGET_RATIO);
+  return { dir, project, zipPath };
 }
 
 describe('Size trim benchmark: plain and archived picks alternating by time (run by hand)', function () {
@@ -538,9 +539,10 @@ describe('Size trim benchmark: plain and archived picks alternating by time (run
 
   for (const picks of [MIN_BATCHES, MANY_PICKS]) {
     it(`purges ${picks} picks that alternate between plain files and the zip, and prints the time and the size measures`, async () => {
-      const built = interleavedRoot();
+      const built = interleavedRoot(picks);
       try {
-        await timedPurge(`interleaved purge of ${picks} picks`, built.dir, built.project, built.zipPath, (liveBytes) => limitForPicks(liveBytes, built.deltas, picks));
+        const run = await timedPurge(`interleaved purge of ${picks} picks`, built.dir, built.project, built.zipPath, (liveBytes) => Math.floor(liveBytes / 2));
+        assert.equal(run.purged, picks, `the scene let the Purge take ${run.purged} version(s), not the ${picks} old ones`);
       } finally {
         removeTempDir(built.dir);
       }
