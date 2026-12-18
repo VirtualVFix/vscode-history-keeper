@@ -50,7 +50,8 @@ export class GuardedArchiveFiles implements ArchiveFiles {
   /**
    * The staged names of locks being released, until their unlink, each with the lock path it came from: a release that finds
    * another window's lock under our name puts it back there, and that one path is allowed while the staged file is. Undefined
-   * once the lock was put back.
+   * once the put-back was tried (done or failed) or the read of the staged file failed, so the lock path is never let through
+   * for good.
    */
   private readonly releasing = new Map<string, string | undefined>();
 
@@ -89,7 +90,15 @@ export class GuardedArchiveFiles implements ArchiveFiles {
 
   async readSmall(path: string, max: number): Promise<Uint8Array | undefined> {
     await this.allow(path, 'read');
-    return this.deps.files.readSmall(path, max);
+    try {
+      return await this.deps.files.readSmall(path, max);
+    } catch (error) {
+      // The release can't read the staged file, so it never puts it back: the lock path it came from is not let through.
+      if (this.releasing.has(path)) {
+        this.releasing.set(path, undefined);
+      }
+      throw error;
+    }
   }
 
   async rename(from: string, to: string): Promise<void> {
@@ -109,10 +118,13 @@ export class GuardedArchiveFiles implements ArchiveFiles {
   async link(existing: string, newPath: string): Promise<void> {
     await this.allow(existing, 'move');
     await this.allow(newPath, 'move');
-    await this.deps.files.link(existing, newPath);
-    // Put back: the lock path is the other window's again, and nothing of it stays allowed. The staged name stays until its unlink.
-    if (this.releasing.get(existing) === newPath) {
-      this.releasing.set(existing, undefined);
+    try {
+      await this.deps.files.link(existing, newPath);
+    } finally {
+      // The put-back is over, done or failed: the lock path is not let through any more. The staged name stays until its unlink.
+      if (this.releasing.get(existing) === newPath) {
+        this.releasing.set(existing, undefined);
+      }
     }
   }
 
