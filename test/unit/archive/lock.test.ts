@@ -1,6 +1,7 @@
 // The lock between windows (`lock.ts`) on the in-memory port: fake processes on one fake clock, each with its own PID,
 // host name and tokens. Sleeping advances the shared clock, which fires every holder's heartbeat.
 import * as assert from 'node:assert/strict';
+import { Archives } from '../../../src/core/archive/archives';
 import { ArchiveLock, isStale } from '../../../src/core/archive/lock';
 import type { LockDeps, LockOwner } from '../../../src/core/archive/lock';
 import { lockPathOf, stagedLockPath } from '../../../src/core/archive/names';
@@ -151,6 +152,127 @@ describe('ArchiveLock: acquire', () => {
     assert.equal(w.clock.liveTimers, 1, "the holder's heartbeat");
     await assert.rejects(ArchiveLock.acquire(deps(w, hostB(w), SHORT_WAIT), ARCHIVE), archiveError('lockTimeout'));
     assert.equal(w.clock.liveTimers, 1);
+    await holder.release();
+  });
+});
+
+/** An archive layer of `host` on the world's files, as `lockOnly` is called on it. */
+function archivesOf(w: World, host: FakeHost, tunables: ArchiveTunables = T): Archives {
+  return new Archives({ files: w.files, host, log: w.log, tunables });
+}
+
+describe("Archives.lockOnly: 'try', a single try (ArchiveLock.acquire with single)", () => {
+  it('throws lockTimeout after exactly one try while a live holder has the lock, with no pause', async () => {
+    const w = world();
+    const holder = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const tries = countLockOps(w, 'createExclusive');
+    const start = w.clock.time;
+    await assert.rejects(archivesOf(w, hostB(w)).lockOnly(ARCHIVE, 'try'), archiveError('lockTimeout'));
+    assert.deepEqual({ tries: tries(), waited: w.clock.time - start, token: tokenOnDisk(w) }, { tries: 1, waited: 0, token: holder.owner.token });
+    await holder.release();
+  });
+
+  it('breaks and takes a lock whose mtime is older than staleMs', async () => {
+    const w = world();
+    putLock(w, owner(77, 'host-c'), w.clock.time - T.staleMs - 1);
+    const lock = await archivesOf(w, hostA(w)).lockOnly(ARCHIVE, 'try');
+    assert.equal(tokenOnDisk(w), lock.owner.token);
+    await lock.release();
+  });
+
+  it('breaks and takes a fresh lock that names this host and a PID that is not running', async () => {
+    const w = world();
+    putLock(w, owner(999, 'host-a'));
+    const lock = await archivesOf(w, hostA(w)).lockOnly(ARCHIVE, 'try');
+    assert.equal(tokenOnDisk(w), lock.owner.token);
+    await lock.release();
+  });
+
+  it('breaks an old lock of this host and a running PID after a second look 2 * heartbeatMs later finds its mtime unchanged', async () => {
+    const w = world();
+    putLock(w, owner(999, 'host-a'), w.clock.time - T.staleMs - 1);
+    const start = w.clock.time;
+    const lock = await archivesOf(w, hostA(w, [999])).lockOnly(ARCHIVE, 'try');
+    const waited = w.clock.time - start;
+    assert.ok(waited >= 2 * T.heartbeatMs, `taken after ${waited} ms, before a second look two heartbeats later`);
+    assert.ok(waited <= 2 * T.heartbeatMs + 2 * T.lockPollMs, `taken after ${waited} ms`);
+    assert.equal(tokenOnDisk(w), lock.owner.token);
+    await lock.release();
+  });
+
+  it('throws lockTimeout without breaking an old lock of this host and a running PID whose mtime moves before the second look', async () => {
+    const w = world();
+    putLock(w, owner(999, 'host-a'), w.clock.time - T.staleMs - 1);
+    // The holder wakes from a system sleep: its heartbeat fires late, half a heartbeat from now, and then keeps going.
+    const holderHeartbeat = w.clock.every(T.heartbeatMs / 2, () => w.files.setMtime(LOCK, w.clock.time));
+    try {
+      const start = w.clock.time;
+      await assert.rejects(archivesOf(w, hostA(w, [999])).lockOnly(ARCHIVE, 'try'), archiveError('lockTimeout'));
+      const waited = w.clock.time - start;
+      assert.ok(waited >= 2 * T.heartbeatMs, `gave up after ${waited} ms, before a second look two heartbeats later`);
+      assert.ok(waited <= 2 * T.heartbeatMs + 2 * T.lockPollMs, `gave up after ${waited} ms: it waited past the second look`);
+      assert.equal(tokenOnDisk(w), OTHER_TOKEN);
+    } finally {
+      holderHeartbeat.dispose();
+    }
+  });
+
+  it("ends the second look early when limitLockWaits runs (shutdown): lockTimeout, and the holder's lock stays (R3b-N1)", async () => {
+    const w = world();
+    putLock(w, owner(999, 'host-a'), w.clock.time - T.staleMs - 1);
+    const archives = archivesOf(w, hostA(w, [999]));
+    // Half a heartbeat into the second look's pause of two heartbeats, the window starts shutting down.
+    let shutDown = false;
+    const shutdown = w.clock.every(T.heartbeatMs / 2, () => {
+      if (!shutDown) {
+        shutDown = true;
+        archives.limitLockWaits(0);
+      }
+    });
+    try {
+      await assert.rejects(archives.lockOnly(ARCHIVE, 'try'), archiveError('lockTimeout'));
+      assert.ok(shutDown, 'setup: the shutdown never came during the second look');
+      assert.equal(tokenOnDisk(w), OTHER_TOKEN, "the holder's lock was broken");
+    } finally {
+      shutdown.dispose();
+    }
+  });
+});
+
+describe("Archives.lockOnly: 'once' and 'wait'", () => {
+  it("'once' throws lockTimeout at once while a live holder has the lock: one try, no pause", async () => {
+    const w = world();
+    const holder = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const tries = countLockOps(w, 'createExclusive');
+    const start = w.clock.time;
+    await assert.rejects(archivesOf(w, hostB(w)).lockOnly(ARCHIVE, 'once'), archiveError('lockTimeout'));
+    assert.deepEqual({ tries: tries(), waited: w.clock.time - start, token: tokenOnDisk(w) }, { tries: 1, waited: 0, token: holder.owner.token });
+    await holder.release();
+  });
+
+  it("'wait' waits while a live holder has the lock and takes it once it is freed, within lockWaitMs", async () => {
+    const w = world();
+    const holder = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const tries = countLockOps(w, 'createExclusive');
+    const start = w.clock.time;
+    const waiting = track(archivesOf(w, hostB(w)).lockOnly(ARCHIVE, 'wait'));
+    await until(() => tries() >= 3, "three tries of the 'wait' caller");
+    assert.equal(waiting.done(), false, "the 'wait' caller is still waiting");
+    await holder.release();
+    const lock = await waiting.promise;
+    assert.ok(w.clock.time - start < T.lockWaitMs, `taken after ${w.clock.time - start} ms`);
+    assert.equal(tokenOnDisk(w), lock.owner.token);
+    await lock.release();
+  });
+
+  it("'wait' gives up with lockTimeout after lockWaitMs while the holder keeps the lock", async () => {
+    const w = world();
+    const holder = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const start = w.clock.time;
+    await assert.rejects(archivesOf(w, hostB(w), SHORT_WAIT).lockOnly(ARCHIVE, 'wait'), archiveError('lockTimeout'));
+    const waited = w.clock.time - start;
+    assert.ok(waited >= SHORT_WAIT.lockWaitMs && waited <= SHORT_WAIT.lockWaitMs + 2 * SHORT_WAIT.lockPollMs, `waited ${waited} ms`);
+    assert.equal(tokenOnDisk(w), holder.owner.token);
     await holder.release();
   });
 });
@@ -497,6 +619,20 @@ describe('ArchiveLock: release', () => {
     await w.files.unlink(LOCK);
     await lock.release();
     assert.deepEqual(w.files.paths(), []);
+  });
+
+  it('warns with the full lock path and that the file can be deleted once no window uses the history when the release fails on I/O (R3b-N2)', async () => {
+    const w = world();
+    const lock = await ArchiveLock.acquire(deps(w, hostA(w)), ARCHIVE);
+    const eio = Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' });
+    w.files.failNext('rename', new ArchiveError('io', LOCK, 'Could not move the lock aside: EIO', eio));
+    await lock.release();
+    const warnings = w.log.warnings.filter((line) => line.startsWith('Could not release the lock'));
+    assert.equal(warnings.length, 1, JSON.stringify(w.log.warnings));
+    const [warning = ''] = warnings;
+    assert.ok(warning.startsWith(`Could not release the lock ${LOCK}: `), warning);
+    assert.ok(warning.includes('EIO'), warning);
+    assert.ok(warning.endsWith('. It can be deleted once no VS Code window uses this history.'), warning);
   });
 
   it('leaves the lock of the next holder alone on a second release', async () => {

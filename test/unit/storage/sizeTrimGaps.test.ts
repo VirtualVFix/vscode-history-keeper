@@ -325,6 +325,49 @@ describe('HistoryCore: a Relocate queued while a size trim runs (R3-S1)', () => 
   });
 });
 
+describe('HistoryCore: a project that leaves the window while a size trim runs (R3b-S1)', () => {
+  for (const [mode, scene] of [
+    ['project', PROJECT_SCENE],
+    ['folder', FOLDER_SCENE],
+  ] as const) {
+    describe(`in ${mode} mode`, () => {
+      /** `threeBatches` in `scene` with every project closed during the first batch, after the Purge. */
+      async function closedDuringTrim(): Promise<ThreeBatches> {
+        let closed = false;
+        const batches = await threeBatches((h) => {
+          closed = true;
+          h.projects = [];
+        }, scene);
+        await batches.h.core.purge();
+        assert.ok(closed, 'setup: the trim never locked October under the size lock');
+        return batches;
+      }
+
+      it('leaves no size lock file in the root once the Purge settles', async () => {
+        const { h } = await closedDuringTrim();
+        assert.equal(h.fs.isFile(sizeLockPath(scene.root)), false);
+      });
+
+      it('logs no refused move of the lock file', async () => {
+        const { h } = await closedDuringTrim();
+        assert.deepEqual(
+          h.log.warnings.filter((line) => line.startsWith('Refused to move') && line.includes('.hk-lock')),
+          [],
+        );
+      });
+
+      it('runs no batch after the project left: November and main.ts at Dec 1 stay', async () => {
+        const { happenings } = await closedDuringTrim();
+        assert.deepEqual(
+          happenings.filter((happening) => happening === 'november batch' || happening === 'plain batch'),
+          [],
+          JSON.stringify(happenings),
+        );
+      });
+    });
+  }
+});
+
 describe('HistoryCore: the core disposed while a size trim runs (R3-N1)', () => {
   /** `threeBatches` with the core disposed during the first batch, after the Purge. */
   async function disposedDuringTrim(): Promise<ThreeBatches> {
