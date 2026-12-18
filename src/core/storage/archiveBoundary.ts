@@ -26,6 +26,15 @@ const LOCK_SUFFIX = '.hk-lock';
 /** How the name of a staged lock file ends. */
 const STALE_SUFFIX = '.hk-stale';
 
+/** Whether `target` is `<lock>.<token>.hk-stale`, with a token that is a name and no path (no separator). */
+function isStagedName(target: string, lock: string): boolean {
+  if (!target.startsWith(`${lock}.`) || !target.endsWith(STALE_SUFFIX)) {
+    return false;
+  }
+  const token = target.slice(lock.length + 1, target.length - STALE_SUFFIX.length);
+  return token.length > 0 && !token.includes('/') && !token.includes('\\');
+}
+
 /** What a call does, for the refusal's words: the same ones the file guard uses. */
 type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
 
@@ -38,8 +47,12 @@ export class GuardedArchiveFiles implements ArchiveFiles {
   private resolved = new Map<string, Promise<boolean>>();
   /** The lock files this guard created and has not moved aside since: the locks this window holds right now. */
   private readonly heldLocks = new Set<string>();
-  /** The staged names of locks being released, until their unlink. */
-  private readonly releasing = new Set<string>();
+  /**
+   * The staged names of locks being released, until their unlink, each with the lock path it came from: a release that finds
+   * another window's lock under our name puts it back there, and that one path is allowed while the staged file is. Undefined
+   * once the lock was put back.
+   */
+  private readonly releasing = new Map<string, string | undefined>();
 
   constructor(private readonly deps: ArchiveGuardDeps) {
     this.warned = deps.warned ?? new Set();
@@ -85,17 +98,22 @@ export class GuardedArchiveFiles implements ArchiveFiles {
     // A lock of ours moved aside is a release under way (or over, when the move fails): it is no live lock any more, and the
     // staged file stays allowed until its unlink.
     const ours = this.heldLocks.delete(from);
+    // A staged name moved back to its lock is over: the file is no longer staged.
     this.releasing.delete(from);
     await this.deps.files.rename(from, to);
     if (ours) {
-      this.releasing.add(to);
+      this.releasing.set(to, from);
     }
   }
 
   async link(existing: string, newPath: string): Promise<void> {
     await this.allow(existing, 'move');
     await this.allow(newPath, 'move');
-    return this.deps.files.link(existing, newPath);
+    await this.deps.files.link(existing, newPath);
+    // Put back: the lock path is the other window's again, and nothing of it stays allowed. The staged name stays until its unlink.
+    if (this.releasing.get(existing) === newPath) {
+      this.releasing.set(existing, undefined);
+    }
   }
 
   async unlink(path: string): Promise<void> {
@@ -148,14 +166,16 @@ export class GuardedArchiveFiles implements ArchiveFiles {
 
   /**
    * Whether `target` is one of the files of a lock this guard holds right now: the lock file itself, its staged name while it
-   * is released (a rename aside, then an unlink), or a staged name `<lock>.<token>.hk-stale` the release is about to rename it to.
+   * is released (a rename aside, then an unlink), the lock path a staged file of ours may be put back at, or a staged name
+   * `<lock>.<token>.hk-stale` the release is about to rename it to: in the lock's own folder, with a token part that holds no
+   * separator.
    */
   private isLiveLockFile(target: string): boolean {
-    return (
-      this.heldLocks.has(target) ||
-      this.releasing.has(target) ||
-      (target.endsWith(STALE_SUFFIX) && [...this.heldLocks].some((lock) => target.startsWith(`${lock}.`)))
-    );
+    if (this.heldLocks.has(target) || this.releasing.has(target) || [...this.releasing.values()].includes(target)) {
+      return true;
+    }
+    const { path } = this.deps;
+    return target.endsWith(STALE_SUFFIX) && [...this.heldLocks].some((lock) => path.dirname(target) === path.dirname(lock) && isStagedName(target, lock));
   }
 
   /** Whether the root's real path resolves, asked once per operation. A root that doesn't exist yet resolves through its parent. */
