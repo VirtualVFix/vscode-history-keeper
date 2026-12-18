@@ -1221,6 +1221,10 @@ export class HistoryCore {
     if (this.disposed || this.storageEpoch !== pass.epoch || pass.check?.stale === true) {
       return true;
     }
+    // A project that left the window drops its root from the roots the guards allow: no further batch can reach it.
+    if (pass.project !== undefined && !this.projects().some((open) => open.root === pass.project?.root)) {
+      return true;
+    }
     // The roots moved without a call that marks checks: the pass would measure and trim a place its measure never looked at.
     const now = this.rootsOf(pass.project);
     return pass.roots !== undefined && (pass.roots.length !== now.length || pass.roots.some((root, at) => root !== now[at]));
@@ -1626,7 +1630,9 @@ export class HistoryCore {
     //      same way. The switch or relocate itself lets go of the pass's lock before it moves anything (`releasePassLocks`),
     //      not only at the pass's next slice: the mover keeps a root that holds a lock file (it looks like an archive's lock),
     //      so a lock released after the move would leave the old folder behind. The pass is left holding a lock that is gone,
-    //      which its next slice (ended at once) never retakes.
+    //      which its next slice (ended at once) never retakes. A project that leaves the window ends its pass the same way; the
+    //      archive guard keeps allowing the files of a lock this window still holds (`GuardedArchiveFiles`), so that lock
+    //      can be released where it sits even though the root is no longer among the allowed ones.
     //  (d) A save made in a gap sets off a size check of its own, in this same window. Its trim does not try the size lock
     //      against its own window: a window runs one pass per project, and a trim asked for while one runs waits for it
     //      (`trimProject`), then measures, and takes the lock only if the project is still over. It never holds back, and it

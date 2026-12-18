@@ -361,7 +361,7 @@ export class ArchiveLock {
       await this.removeIfOurs();
     } catch (error) {
       if (!isMissing(error)) {
-        this.deps.log.warn(`Could not release the lock ${this.lockPath}: ${String(error)}`);
+        this.deps.log.warn(`Could not release the lock ${this.lockPath}: ${String(error)}. It can be deleted once no VS Code window uses this history.`);
       }
     }
   }

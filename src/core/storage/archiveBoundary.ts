@@ -21,6 +21,11 @@ export interface ArchiveGuardDeps {
   readonly warned?: Set<string>;
 }
 
+/** How the name of a lock file ends. */
+const LOCK_SUFFIX = '.hk-lock';
+/** How the name of a staged lock file ends. */
+const STALE_SUFFIX = '.hk-stale';
+
 /** What a call does, for the refusal's words: the same ones the file guard uses. */
 type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
 
@@ -31,6 +36,10 @@ type Action = 'read' | 'write' | 'delete' | 'list' | 'move';
 export class GuardedArchiveFiles implements ArchiveFiles {
   private readonly warned: Set<string>;
   private resolved = new Map<string, Promise<boolean>>();
+  /** The lock files this guard created and has not moved aside since: the locks this window holds right now. */
+  private readonly heldLocks = new Set<string>();
+  /** The staged names of locks being released, until their unlink. */
+  private readonly releasing = new Set<string>();
 
   constructor(private readonly deps: ArchiveGuardDeps) {
     this.warned = deps.warned ?? new Set();
@@ -53,7 +62,11 @@ export class GuardedArchiveFiles implements ArchiveFiles {
 
   async createExclusive(path: string, data?: Uint8Array): Promise<ArchiveHandle> {
     await this.allow(path, 'write');
-    return this.deps.files.createExclusive(path, data);
+    const handle = await this.deps.files.createExclusive(path, data);
+    if (path.endsWith(LOCK_SUFFIX)) {
+      this.heldLocks.add(path);
+    }
+    return handle;
   }
 
   async stamp(path: string): Promise<FileStamp | undefined> {
@@ -69,7 +82,14 @@ export class GuardedArchiveFiles implements ArchiveFiles {
   async rename(from: string, to: string): Promise<void> {
     await this.allow(from, 'move');
     await this.allow(to, 'move');
-    return this.deps.files.rename(from, to);
+    // A lock of ours moved aside is a release under way (or over, when the move fails): it is no live lock any more, and the
+    // staged file stays allowed until its unlink.
+    const ours = this.heldLocks.delete(from);
+    this.releasing.delete(from);
+    await this.deps.files.rename(from, to);
+    if (ours) {
+      this.releasing.add(to);
+    }
   }
 
   async link(existing: string, newPath: string): Promise<void> {
@@ -80,6 +100,7 @@ export class GuardedArchiveFiles implements ArchiveFiles {
 
   async unlink(path: string): Promise<void> {
     await this.allow(path, 'delete');
+    this.releasing.delete(path);
     return this.deps.files.unlink(path);
   }
 
@@ -102,7 +123,10 @@ export class GuardedArchiveFiles implements ArchiveFiles {
   private async allow(target: string, action: Action, isFolder = false): Promise<void> {
     const { path } = this.deps;
     const parent = isFolder ? target : path.dirname(target);
-    const root = this.deps.roots().find((candidate) => isInside(parent, candidate, path) && isInside(candidate, parent, path));
+    // A lock this guard created and that is still held (its folder may have left the allowed roots meanwhile: a project that
+    // left the window) can always be touched, read and released where it sits, and nothing else there is allowed by it.
+    const root =
+      this.deps.roots().find((candidate) => isInside(parent, candidate, path) && isInside(candidate, parent, path)) ?? (!isFolder && this.isLiveLockFile(target) ? parent : undefined);
     if (root === undefined) {
       const outsideText = `Refused to ${action} ${target}: it is not directly in a storage root.`;
       if (!this.warned.has(target)) {
@@ -120,6 +144,18 @@ export class GuardedArchiveFiles implements ArchiveFiles {
       }
       throw new ArchiveError('io', target, unresolvedText);
     }
+  }
+
+  /**
+   * Whether `target` is one of the files of a lock this guard holds right now: the lock file itself, its staged name while it
+   * is released (a rename aside, then an unlink), or a staged name `<lock>.<token>.hk-stale` the release is about to rename it to.
+   */
+  private isLiveLockFile(target: string): boolean {
+    return (
+      this.heldLocks.has(target) ||
+      this.releasing.has(target) ||
+      (target.endsWith(STALE_SUFFIX) && [...this.heldLocks].some((lock) => target.startsWith(`${lock}.`)))
+    );
   }
 
   /** Whether the root's real path resolves, asked once per operation. A root that doesn't exist yet resolves through its parent. */

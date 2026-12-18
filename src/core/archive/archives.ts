@@ -108,7 +108,8 @@ export class Archives {
    */
   async lockOnly(archivePath: string, wait: 'once' | 'wait' | 'try'): Promise<ArchiveLock> {
     const { files, host, tunables, log, onLockBusy, lockLimit } = this.env;
-    const limit = wait === 'wait' ? lockLimit : new LockWaitLimit(host);
+    // `try` shares the limit of the waits too: a shutdown cuts the second look at a stale lock short, as it does a wait.
+    const limit = wait === 'once' ? new LockWaitLimit(host) : lockLimit;
     if (wait === 'once') {
       limit.limit(0);
     }
