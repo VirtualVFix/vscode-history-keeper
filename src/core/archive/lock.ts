@@ -307,8 +307,12 @@ export class ArchiveLock {
    * With a `limit` the wait also ends where the limit does, which can move while the wait runs: its pauses never go past
    * that end, and wake when it moves, so the wait looks again at once instead of sleeping out a pause it no longer has
    * time for.
+   *
+   * With `single` the lock is tried once, and a lock that blocks is looked at once, the second look at a stale lock of a live
+   * process on this machine included: a stale lock is broken, a live one ends the call with `lockTimeout` at once, with no
+   * pause to wait for it. The caller waits and tries again itself.
    */
-  static async acquire(deps: LockDeps, archivePath: string, limit: LockWaitLimit = new LockWaitLimit(deps.host)): Promise<ArchiveLock> {
+  static async acquire(deps: LockDeps, archivePath: string, limit: LockWaitLimit = new LockWaitLimit(deps.host), single = false): Promise<ArchiveLock> {
     const { host, tunables } = deps;
     const lockPath = lockPathOf(archivePath);
     const owner: LockOwner = { pid: host.pid, host: host.host, token: host.token(), time: host.now() };
@@ -321,7 +325,7 @@ export class ArchiveLock {
       if (outcome === 'taken') {
         return new ArchiveLock(deps, archivePath, owner);
       }
-      if (host.now() >= Math.min(waitEnd, limit.end)) {
+      if (host.now() >= Math.min(waitEnd, limit.end) || (single && outcome === 'wait')) {
         throw new ArchiveError('lockTimeout', archivePath, `Could not lock ${archivePath} within ${tunables.lockWaitMs} ms.`);
       }
       if (outcome === 'wait') {

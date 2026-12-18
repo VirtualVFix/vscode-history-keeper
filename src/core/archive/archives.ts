@@ -102,15 +102,19 @@ export class Archives {
    * Takes the lock of `archivePath` and hands it to the caller, who holds it across several steps and releases it. The
    * archive file is never opened or written: a root's size lock is the lock of an archive that doesn't exist. With `once`
    * the lock is tried one time (a lock that is stale is still broken); with `wait` the wait runs up to `lockWaitMs` and
-   * ends with `limitLockWaits`. Throws `lockTimeout` while another window holds the lock.
+   * ends with `limitLockWaits`. With `try` the lock is tried one time too, and a stale one is broken as in a wait (the
+   * second look at a live local holder included), but a lock that stays blocks is not waited for: the caller does that
+   * between its own tries. Throws `lockTimeout` while another window holds the lock.
    */
-  async lockOnly(archivePath: string, wait: 'once' | 'wait'): Promise<ArchiveLock> {
+  async lockOnly(archivePath: string, wait: 'once' | 'wait' | 'try'): Promise<ArchiveLock> {
     const { files, host, tunables, log, onLockBusy, lockLimit } = this.env;
     const limit = wait === 'wait' ? lockLimit : new LockWaitLimit(host);
     if (wait === 'once') {
       limit.limit(0);
     }
-    const lock = await viaPort(archivePath, () => ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, limit));
+    const lock = await viaPort(archivePath, () =>
+      ArchiveLock.acquire({ files, host, tunables, log, ...(onLockBusy === undefined ? {} : { onLockBusy }) }, archivePath, limit, wait === 'try'),
+    );
     // Under the lock, like the cleanup of a real archive: a stale lock moved aside by a break that stopped half way goes.
     await this.leftovers.cleanIfDue(archivePath);
     return lock;

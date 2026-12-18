@@ -182,6 +182,14 @@ export interface SizeLockHold {
   readonly held: boolean;
 }
 
+/** A wait for the size lock between tries: see `ArchiveStore.sizeLockWait`. */
+export interface SizeLockWait {
+  /** Whether the lock wait has run out (or the store is shutting down). */
+  expired(): boolean;
+  /** Sleeps until the next try. */
+  pause(): Promise<void>;
+}
+
 /** A save that leaves the version to the caller as a plain file. */
 const PLAIN_RESULT: ArchiveSaveResult = { outcome: 'plain' };
 
@@ -400,9 +408,10 @@ export class ArchiveStore {
   /**
    * Takes the size lock of `storageRoot`: the lock of the pseudo archive `SIZE_LOCK_ARCHIVE_NAME`, held by the one size trim
    * that runs on the root at a time, across windows. With `once` it is tried one time (a stale lock is still broken); with
-   * `wait` it is waited for up to the lock wait. `busy` when another window holds it.
+   * `wait` it is waited for up to the lock wait; with `try` it is tried one time, a stale one broken as in a wait, for a
+   * caller that waits between its tries (see `sizeLockWait`). `busy` when another window holds it.
    */
-  async lockSize(storageRoot: string, wait: 'once' | 'wait'): Promise<SizeLockHold | 'busy'> {
+  async lockSize(storageRoot: string, wait: 'once' | 'wait' | 'try'): Promise<SizeLockHold | 'busy'> {
     try {
       // The same call whether or not this window may write archives in the root. There is one lock format, so a trusted
       // and an untrusted window on one folder respect each other's trim. `lockOnly` opens and writes no archive, only the
@@ -415,6 +424,21 @@ export class ArchiveStore {
       }
       throw error;
     }
+  }
+
+  /**
+   * A wait for the size lock that the caller runs itself, one try (`lockSize` with `try`) at a time, so it can leave the write
+   * queue between tries. It lasts the lock wait in all, from now, on the archive clock, and ends at once when the store shuts
+   * down. `pause` sleeps as long as the lock layer does between two tries.
+   */
+  sizeLockWait(): SizeLockWait {
+    const { host } = this.deps.config;
+    const end = host.now() + this.tunables.lockWaitMs;
+    const poll = this.tunables.lockPollMs;
+    return {
+      expired: () => this.shuttingDown || host.now() >= end,
+      pause: () => host.sleep(poll + Math.random() * poll),
+    };
   }
 
   /** The rules of the volume of `storageRoot`. */

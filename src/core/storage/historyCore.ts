@@ -387,6 +387,19 @@ interface PassStart {
   readonly lock: SizeLockRef;
 }
 
+/** What the first slice of a pass found before the size lock: what `PassStart` holds without the lock, and the measure that said the project is over. */
+interface PassPrelude {
+  readonly settings: StoreSettings;
+  readonly limitBytes: number;
+  readonly taken: SizeSettings;
+  readonly roots: readonly string[];
+  /** The measure before the lock. */
+  readonly before: readonly RootSize[];
+}
+
+/** A size lock hold that is gone: what a switch leaves a pass in place of the lock it let go of. */
+const LOST_HOLD: SizeLockHold = { release: () => Promise.resolve(), held: false };
+
 /** One run of failed forced compactions of a zip: how many, and how the file looked after the last one. */
 interface CompactionEpisode {
   readonly failures: number;
@@ -573,6 +586,8 @@ export class HistoryCore {
   private readonly compactionFailures = new Map<string, Map<string, CompactionEpisode>>();
   /** The size pass running for each project (`projectKey`): a trim asked for meanwhile waits for it. */
   private readonly passes = new Map<string, Promise<void>>();
+  /** The size lock hold of the pass running for each project (`projectKey`), so a switch can let go of it before it moves anything. */
+  private readonly passLocks = new Map<string, SizeLockRef>();
   /** Counts the storage switches, moves and relocates: a pass that began before one of them ends at its next slice. */
   private storageEpoch = 0;
   /** Whether the debug line about a drain or a dispose was written since the last drain began. */
@@ -1202,7 +1217,8 @@ export class HistoryCore {
 
   /** Whether the storage a pass began on is still the one it works on: the checks of a slice start from here. */
   private passEnded(pass: PassGuard): boolean {
-    if (this.storageEpoch !== pass.epoch || pass.check?.stale === true) {
+    // A disposed core takes no further batch: the pass ends at its next slice and its `finally` lets go of the size lock.
+    if (this.disposed || this.storageEpoch !== pass.epoch || pass.check?.stale === true) {
       return true;
     }
     // The roots moved without a call that marks checks: the pass would measure and trim a place its measure never looked at.
@@ -1279,18 +1295,23 @@ export class HistoryCore {
     const guard: PassGuard = { project, epoch, check: options.check, roots: options.check?.measuredRoots };
     let lock: SizeLockRef | undefined;
     try {
-      const started = await this.slice(guard, () => this.startPass(guard, options));
-      if (started === PASS_ENDED) {
+      const prelude = await this.slice(guard, () => this.startPass(guard));
+      if (prelude === PASS_ENDED) {
         if (options.check !== undefined) {
           this.deps.log.debug(`Size trim for ${historyName(project)} dropped: the storage moved after the check was set off.`);
         }
         return NOTHING_TRIMMED;
       }
-      if ('result' in started) {
-        return started.result;
+      if ('result' in prelude) {
+        return prelude.result;
       }
-      lock = started.lock;
-      return await this.trimUnderLock(guard, started, options);
+      const held = await this.takeSizeLock(guard, prelude, options.wait);
+      if (held === PASS_ENDED || held === undefined) {
+        return NOTHING_TRIMMED;
+      }
+      lock = held;
+      const { settings, limitBytes, taken, roots } = prelude;
+      return await this.trimUnderLock(guard, { settings, limitBytes, taken, roots, lock: held }, options);
     } catch (error) {
       this.deps.log.warn(`Couldn't trim the history of ${historyName(project)}: ${errorText(error)}`);
       const { limitBytes, order } = this.sizeSettings();
@@ -1298,8 +1319,13 @@ export class HistoryCore {
       return NOTHING_TRIMMED;
     } finally {
       // The lock is held across the slices and let go when the pass ends, whatever ended it. What is released is the one it
-      // holds then: the pass may have had to take the lock again (see `takeVersions`).
-      await lock?.current.release();
+      // holds then: the pass may have had to take the lock again (see `takeVersions`), or a switch may have let go of it.
+      if (lock !== undefined) {
+        if (this.passLocks.get(projectKey(project)) === lock) {
+          this.passLocks.delete(projectKey(project));
+        }
+        await lock.current.release();
+      }
     }
   }
 
@@ -1307,7 +1333,7 @@ export class HistoryCore {
    * The first slice of a pass: the roots, the measure before the lock, and the size lock itself. Nothing is taken for a
    * project at or under its limit.
    */
-  private async startPass(guard: PassGuard, options: TrimOptions): Promise<{ readonly result: TrimResult } | PassStart> {
+  private async startPass(guard: PassGuard): Promise<{ readonly result: TrimResult } | PassPrelude> {
     const { project, check } = guard;
     const key = projectKey(project);
     if (check !== undefined) {
@@ -1337,44 +1363,73 @@ export class HistoryCore {
       this.deps.log.debug(`Size trim for ${historyName(project)} found nothing to take: the project is at or under the limit.`);
       return { result: NOTHING_TRIMMED };
     }
-    // Only a project over the limit takes the lock, and the trim measures again under it: another window may have trimmed
-    // the root since the measure above.
-    const lock = await this.lockForTrim(project, roots, before, taken, options.wait);
-    if (lock === undefined) {
-      return { result: NOTHING_TRIMMED };
-    }
-    return { settings, limitBytes, taken, roots, lock: { current: lock } };
+    // Only a project over the limit takes the lock (next, in slices of its own), and the trim measures again under it:
+    // another window may have trimmed the root since the measure above.
+    return { settings, limitBytes, taken, roots, before };
   }
 
   /**
-   * Takes the size lock of the root of `project` for a trim. Undefined when another window holds it: the pass is recorded
-   * as not stuck and held back like one that met a busy archive (a retry after `HELD_BACK_RETRY_MS`, one info line per
-   * episode); a Purge says in the log that it left the size limit for the other window. Without an archive store there is
-   * no lock, and the trim runs on its own.
+   * Takes the size lock of the root of `project` for a trim, holding the write queue only while it tries. A background trim
+   * (`once`) tries one time. A Purge (`wait`) tries one time in a slice, and while another window holds the lock it waits
+   * outside the queue, on the archive clock, and tries again in a new slice, until the lock wait has run out in all: a save
+   * queued meanwhile gets its turn between two tries. The hold is kept in `passLocks` from the slice that took it, so a
+   * switch that runs in the next gap can let go of it. Undefined when another window still holds it at the end: the pass is
+   * recorded as not stuck and held back like one that met a busy archive (a retry after `HELD_BACK_RETRY_MS`, one info line
+   * per episode); a Purge says in the log that it left the size limit for the other window. Without an archive store there
+   * is no lock, and the trim runs on its own. `PASS_ENDED` when the storage moved meanwhile.
    */
-  private async lockForTrim(
-    project: ProjectInfo | undefined,
-    roots: readonly string[],
-    before: readonly RootSize[],
-    taken: SizeSettings,
-    wait: 'once' | 'wait',
-  ): Promise<SizeLockHold | undefined> {
-    const root = roots[0];
-    if (this.archiveStore === undefined || root === undefined) {
-      return { release: () => Promise.resolve(), held: true };
+  private async takeSizeLock(guard: PassGuard, prelude: PassPrelude, wait: 'once' | 'wait'): Promise<SizeLockRef | undefined | typeof PASS_ENDED> {
+    const { project } = guard;
+    const { roots, before, taken } = prelude;
+    const waiting = wait === 'wait' ? this.archiveStore?.sizeLockWait() : undefined;
+    for (;;) {
+      const lock = await this.slice(guard, () => this.tryLock(project, roots, wait));
+      if (lock === PASS_ENDED || lock !== 'busy') {
+        return lock;
+      }
+      if (waiting === undefined || waiting.expired()) {
+        break;
+      }
+      await waiting.pause();
     }
-    const lock = await this.archiveStore.lockSize(root, wait);
-    if (lock !== 'busy') {
-      return lock;
-    }
-    const name = historyName(project);
     this.recordSizes(before, false, taken);
     if (wait === 'wait') {
-      this.deps.log.info(`Purge left the size limit of the history of ${name} alone: another window is trimming it. Run Purge again in a little while.`);
-      return undefined;
+      this.deps.log.info(`Purge left the size limit of the history of ${historyName(project)} alone: another window is trimming it. Run Purge again in a little while.`);
+    } else {
+      this.holdBackPass(project, roots, 'another window is trimming the same history (it holds the size lock)');
     }
-    this.holdBackPass(project, roots, 'another window is trimming the same history (it holds the size lock)');
     return undefined;
+  }
+
+  /** One try of the size lock of the first of `roots`, in a slice: the hold, registered for its project, or `busy`. */
+  private async tryLock(project: ProjectInfo | undefined, roots: readonly string[], wait: 'once' | 'wait'): Promise<SizeLockRef | 'busy'> {
+    const root = roots[0];
+    let hold: SizeLockHold = { release: () => Promise.resolve(), held: true };
+    if (this.archiveStore !== undefined && root !== undefined) {
+      const lock = await this.archiveStore.lockSize(root, wait === 'wait' ? 'try' : 'once');
+      if (lock === 'busy') {
+        return 'busy';
+      }
+      hold = lock;
+    }
+    // Registered before the slice ends, so no task queued behind it can run while the hold is not yet known.
+    const ref: SizeLockRef = { current: hold };
+    this.passLocks.set(projectKey(project), ref);
+    return ref;
+  }
+
+  /**
+   * Lets go of the size lock of every running pass, before a switch, a move or a Relocate moves anything: the mover keeps a
+   * root that holds a lock file (it is named like an archive's lock, and a root with such a file is never removed), and the
+   * pass's own release would come after the root was dealt with. Each hold is replaced by one that is gone, so the pass's
+   * next slice, which ends at once because the storage moved, has nothing to retake, and its release does nothing.
+   */
+  private async releasePassLocks(): Promise<void> {
+    for (const ref of [...this.passLocks.values()]) {
+      const held = ref.current;
+      ref.current = LOST_HOLD;
+      await held.release();
+    }
   }
 
   /**
@@ -1567,7 +1622,11 @@ export class HistoryCore {
     //  (c) A storage switch, move or relocate that runs in a gap changes the roots. Every slice first asks whether the
     //      storage is the one the pass began on (the storage epoch, the check's own stale mark, the roots it measured). When
     //      it is not, the pass ends there: it takes no more batches, compacts nothing, records no size, and releases the lock
-    //      it holds on the old root. A Purge starts no further pass after that either.
+    //      it holds on the old root. A Purge starts no further pass after that either. A core that is disposed ends a pass the
+    //      same way. The switch or relocate itself lets go of the pass's lock before it moves anything (`releasePassLocks`),
+    //      not only at the pass's next slice: the mover keeps a root that holds a lock file (it looks like an archive's lock),
+    //      so a lock released after the move would leave the old folder behind. The pass is left holding a lock that is gone,
+    //      which its next slice (ended at once) never retakes.
     //  (d) A save made in a gap sets off a size check of its own, in this same window. Its trim does not try the size lock
     //      against its own window: a window runs one pass per project, and a trim asked for while one runs waits for it
     //      (`trimProject`), then measures, and takes the lock only if the project is still over. It never holds back, and it
@@ -2767,8 +2826,9 @@ export class HistoryCore {
   async applyStorageSettings(move: boolean, to?: StorageTarget): Promise<MoveReport> {
     return this.runQueued(async () => {
       // A size check made before the switch measured the roots as they were: it ends without a trim, and so does a pass that
-      // is between two slices.
+      // is between two slices. The size lock such a pass holds in the old root goes before anything moves.
       this.storageMoved();
+      await this.releasePassLocks();
       // Held versions land where the history is now, before it moves or the target changes.
       await this.flushWindows();
       const destination = to ?? this.targetFromSettings();
@@ -2989,6 +3049,7 @@ export class HistoryCore {
   async relocate(oldRoot: string, project: ProjectInfo): Promise<MoveReport> {
     return this.runQueued(async () => {
       this.storageMoved();
+      await this.releasePassLocks();
       await this.flushWindows();
       if ((await this.orphanRootAt(oldRoot)) === undefined) {
         throw new Error(
