@@ -13,9 +13,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { ArchiveStore } from '../../../src/core/storage/archiveStore';
 import type { EntryStat, HistoryFileSystem, ListedEntryType } from '../../../src/core/storage/fileSystem';
 import { HistoryCore, type StoreSettings } from '../../../src/core/storage/historyCore';
 import * as historySize from '../../../src/core/storage/historySize';
+import * as sizeTrim from '../../../src/core/storage/sizeTrim';
 import type { ProjectInfo } from '../../../src/model';
 import { NodeArchiveFiles, nodeArchiveHost } from '../../../src/storage/archiveFiles';
 import { HookedFiles, zipBytes, type HookedOp, type ZipItem } from '../archive/lockTestKit';
@@ -307,53 +309,177 @@ describe('Size check benchmark (run by hand)', function () {
   });
 });
 
-// A trim of many batches (audit round 2, HK-80's batch loop): the same 20,000 archived and 2,000 plain versions, but laid
-// out in time as runs of ZIP_RUN archived versions followed by PLAIN_RUN plain ones, so the oldest versions alternate
-// between the zip and plain files and a trim takes them in at least 20 batches. Purge trims the root one byte over its
-// limit, and the bench prints the time it took, how many batches it removed in and how many size measures it ran. It
-// asserts only that there were at least 20 batches.
+// A trim of many batches (audit round 2, the batch loop): the same 20,000 archived and 2,000 plain versions, but spread over
+// MONTH_ARCHIVES month archives of 1,000 entries each, with 100 plain versions in each month among them. The loop commits
+// one batch per container (each archive, plain files in chunks), so a trim that takes from every month archive and the
+// plain files runs at least 20 batches. Purge trims the root to a few percent of its live bytes, and the bench prints the
+// time it took, the batches, and where the time went (see `PhaseClock`). It asserts only that there were at least 20
+// batches.
 
-/** Archived versions in a row before a run of plain ones, in time order. */
-const ZIP_RUN = 50;
-/** Plain versions in a row after a run of archived ones. */
-const PLAIN_RUN = 5;
-/** The batches a trim of one byte over the limit must take at least. */
+/** Month archives in the many-batch root, one per month before December 2026. */
+const MONTH_ARCHIVES = 20;
+/** Plain versions per month, one after every tenth archived one. */
+const PLAIN_PER_MONTH = PLAIN_VERSIONS / MONTH_ARCHIVES;
+/** The batches the many-batch trim must take at least. */
 const MIN_BATCHES = 20;
+/** The size lock's pseudo archive: its lock is no removal. */
+const SIZE_LOCK_ARCHIVE = 'history-0000-01.zip';
+/** A month archive's name at the start of a file name: the archive itself, or its lock, temp or staged files. */
+const ARCHIVE_NAME = /^history-\d{4}-\d{2}(?:\.\d+)?\.zip/;
+/** A version file's name: a 14-digit timestamp after an underscore. */
+const VERSION_NAME = /_\d{14}/;
 
-/** Which side a removal touched: a plain version file (or its sidecar), or the zip. */
-type RemovalSide = 'plain' | 'zip';
+/** The container a removal touched: `plain`, or the name of the month archive. */
+type RemovalSide = string;
 
-/** The archive port operations that change the zip or a file next to it. */
+/** The archive port operations that change an archive or a file next to it. */
 const ZIP_WRITE_OPS: ReadonlySet<HookedOp> = new Set<HookedOp>(['openWrite', 'createExclusive', 'rename', 'link', 'unlink', 'write', 'truncate']);
 
-/** The core's file port, counting calls and noting each delete or rename of a plain file under `root` as a plain removal. */
+/** Calls and milliseconds of one phase of a trim. */
+interface PhaseTotal {
+  count: number;
+  ms: number;
+}
+
+/**
+ * Where a Purge's time goes: the size measures, the listing of the versions, the pick, the archive removals, the
+ * compactions and the plain file calls on version paths, by op. Phases nest (a measure stats plain files): only the
+ * outermost one is counted, so the phases never overlap and what's left of the Purge's time is "other".
+ */
+class PhaseClock {
+  private readonly totals = new Map<string, PhaseTotal>();
+  private depth = 0;
+
+  /** Whether no phase is running. */
+  get idle(): boolean {
+    return this.depth === 0;
+  }
+
+  /** Forgets every total. */
+  reset(): void {
+    this.totals.clear();
+  }
+
+  /** The calls counted for `phase`. */
+  count(phase: string): number {
+    return this.totals.get(phase)?.count ?? 0;
+  }
+
+  /** Runs `run` as one call of `phase`, unless another phase is running. */
+  async time<T>(phase: string, run: () => Promise<T>): Promise<T> {
+    if (this.depth > 0) {
+      return run();
+    }
+    this.depth += 1;
+    const start = performance.now();
+    try {
+      return await run();
+    } finally {
+      this.depth -= 1;
+      this.add(phase, performance.now() - start);
+    }
+  }
+
+  /** `time` for a synchronous call. */
+  timeSync<T>(phase: string, run: () => T): T {
+    if (this.depth > 0) {
+      return run();
+    }
+    const start = performance.now();
+    try {
+      return run();
+    } finally {
+      this.add(phase, performance.now() - start);
+    }
+  }
+
+  /** Prints each phase, and what's left of `totalMs` as other. */
+  print(totalMs: number): void {
+    let timed = 0;
+    for (const [phase, total] of [...this.totals].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      timed += total.ms;
+      console.log(`        ${phase}: ${total.count} call(s), ${total.ms.toFixed(1)} ms`);
+    }
+    console.log(`        other: ${(totalMs - timed).toFixed(1)} ms`);
+  }
+
+  private add(phase: string, ms: number): void {
+    const total = this.totals.get(phase) ?? { count: 0, ms: 0 };
+    total.count += 1;
+    total.ms += ms;
+    this.totals.set(phase, total);
+  }
+}
+
+/**
+ * Wraps the method `name` of `target` (a prototype) so each call is one call of `phase` on `clock`, after `onCall`. Gives
+ * the function that puts the method back. A method that isn't there is said in the output, and its time falls into other.
+ */
+function wrapMethod(target: object, name: string, clock: PhaseClock, phase: string, onCall: () => void = () => undefined): () => void {
+  const original: unknown = Reflect.get(target, name);
+  if (typeof original !== 'function') {
+    console.log(`      (no ${name} to time: its time falls into other)`);
+    return () => undefined;
+  }
+  const wrapped = function (this: unknown, ...args: unknown[]): Promise<unknown> {
+    onCall();
+    return clock.time(phase, async () => {
+      const result: unknown = Reflect.apply(original, this, args);
+      return await (result as Promise<unknown>);
+    });
+  };
+  Reflect.set(target, name, wrapped);
+  return () => {
+    Reflect.set(target, name, original);
+  };
+}
+
+/**
+ * The core's file port, counting calls, timing the stats, renames and deletes of version files under `root` that run
+ * outside every other phase (the plain removals), and noting each rename or delete of one as a plain removal.
+ */
 class RemovalRecorder extends CountingFileSystem {
   constructor(
     inner: HistoryFileSystem,
     private readonly root: string,
     private readonly sides: RemovalSide[],
+    private readonly clock: PhaseClock,
+    private readonly onRemoval: () => void,
   ) {
     super(inner);
   }
 
+  override stat(filePath: string): Promise<EntryStat | undefined> {
+    return this.timed('stat', filePath, () => super.stat(filePath));
+  }
+
   override rename(from: string, to: string, overwrite?: boolean): Promise<void> {
     this.note(from);
-    return super.rename(from, to, overwrite);
+    return this.timed('rename', from, () => super.rename(from, to, overwrite));
   }
 
   override deleteFile(filePath: string): Promise<void> {
     this.note(filePath);
-    return super.deleteFile(filePath);
+    return this.timed('deleteFile', filePath, () => super.deleteFile(filePath));
+  }
+
+  private isVersion(filePath: string): boolean {
+    return filePath.startsWith(this.root + path.sep) && !filePath.includes('.zip') && VERSION_NAME.test(path.basename(filePath));
+  }
+
+  private timed<T>(op: string, filePath: string, run: () => Promise<T>): Promise<T> {
+    return this.isVersion(filePath) && this.clock.idle ? this.clock.time(`plain ${op}`, run) : run();
   }
 
   private note(filePath: string): void {
-    if (filePath.startsWith(this.root + path.sep) && !filePath.includes('.zip')) {
+    if (this.isVersion(filePath)) {
       this.sides.push('plain');
+      this.onRemoval();
     }
   }
 }
 
-/** How many runs of one side `sides` holds: the batches of a trim, one container each. */
+/** How many runs of one container `sides` holds: the batches of a trim, one container each. */
 function runsOf(sides: readonly RemovalSide[]): number {
   return sides.filter((side, index) => index === 0 || sides[index - 1] !== side).length;
 }
@@ -363,44 +489,53 @@ function slotTime(slot: number): number {
   return SEED_START + slot * 1000;
 }
 
+/** The year and month (1-based) of the `index`-th month archive: April 2025 for the first, November 2026 for the 20th. */
+function monthOf(index: number): { readonly year: number; readonly month: number } {
+  const months = 2025 * 12 + 3 + index;
+  return { year: Math.floor(months / 12), month: (months % 12) + 1 };
+}
+
 describe('Size trim benchmark: a trim of at least 20 batches (run by hand)', function () {
   this.timeout(600000);
   let dir = '';
   let project: ProjectInfo = { name: 'alpha', root: '' };
-  let root = '';
-  let zipPath = '';
 
   before(() => {
     dir = makeTempDir('hk-size-trim-bench-');
     project = { name: 'alpha', root: path.join(dir, 'alpha') };
-    root = path.join(project.root, '.history');
-    zipPath = path.join(root, 'history-2026-12.zip');
+    const root = path.join(project.root, '.history');
     fs.mkdirSync(root, { recursive: true });
     const label = sidecarText({ kind: 'checkpoint', note: 'bench' });
-    const items: ZipItem[] = [];
+    const perArchive = ZIP_VERSIONS / MONTH_ARCHIVES;
     let plain = 0;
-    let slot = 0;
-    for (let index = 0; index < ZIP_VERSIONS; index++) {
-      const name = `pkg-${index % 40}/mod-${index % 7}/file-${index % 2500}_${timestampOf(slotTime(slot))}.ts`;
-      slot += 1;
-      items.push({ name, data: smallContent() });
-      if (index % SIDECAR_EVERY === 0) {
-        items.push({ name: `${name}.meta.json`, data: label });
-      }
-      if ((index + 1) % ZIP_RUN === 0) {
-        for (let run = 0; run < PLAIN_RUN && plain < PLAIN_VERSIONS; run++, plain++) {
+    for (let archive = 0; archive < MONTH_ARCHIVES; archive++) {
+      const { year, month } = monthOf(archive);
+      // One a minute from the first of the month: the archived versions and, after every tenth, a plain one.
+      const start = localTime(year, month, 1, 0, 0, 0);
+      const items: ZipItem[] = [];
+      let slot = 0;
+      for (let index = 0; index < perArchive; index++) {
+        const entry = archive * perArchive + index;
+        const name = `pkg-${entry % 40}/mod-${entry % 7}/file-${entry % 2500}_${timestampOf(start + slot * 60_000)}.ts`;
+        slot += 1;
+        items.push({ name, data: smallContent() });
+        if (entry % SIDECAR_EVERY === 0) {
+          items.push({ name: `${name}.meta.json`, data: label });
+        }
+        if ((index + 1) % (perArchive / PLAIN_PER_MONTH) === 0) {
           const folder = path.join(root, `plain-${plain % 25}`, `sub-${plain % 4}`);
           fs.mkdirSync(folder, { recursive: true });
-          const versionPath = path.join(folder, `note-${plain % 300}_${timestampOf(slotTime(slot))}.md`);
+          const versionPath = path.join(folder, `note-${plain % 300}_${timestampOf(start + slot * 60_000)}.md`);
           slot += 1;
           fs.writeFileSync(versionPath, smallContent());
           if (plain % SIDECAR_EVERY === 0) {
             fs.writeFileSync(`${versionPath}.meta.json`, label);
           }
+          plain += 1;
         }
       }
+      fs.writeFileSync(path.join(root, `history-${year}-${String(month).padStart(2, '0')}.zip`), zipBytes(items));
     }
-    fs.writeFileSync(zipPath, zipBytes(items));
     console.log(`      machine: ${process.arch}, ${os.cpus()[0]?.model ?? 'unknown cpu'}, node ${process.version}, ${process.platform}`);
   });
 
@@ -408,8 +543,9 @@ describe('Size trim benchmark: a trim of at least 20 batches (run by hand)', fun
     removeTempDir(dir);
   });
 
-  it(`purges a root of ${ZIP_VERSIONS} archived and ${PLAIN_VERSIONS} plain versions one byte over its limit, in at least ${MIN_BATCHES} batches`, async () => {
-    const { batches } = await timedPurge('purge', dir, project, zipPath, (liveBytes) => liveBytes - 1);
+  it(`purges ${ZIP_VERSIONS} archived versions in ${MONTH_ARCHIVES} month archives and ${PLAIN_VERSIONS} plain ones down to 4 % of the root, in at least ${MIN_BATCHES} batches`, async () => {
+    // A target under every month but the last: the trim takes from all 20 archives and from the plain files.
+    const { batches } = await timedPurge('purge', dir, project, (liveBytes) => Math.floor(liveBytes * 0.04));
     assert.ok(batches >= MIN_BATCHES, `the trim took ${batches} batch(es), fewer than ${MIN_BATCHES}`);
   });
 });
@@ -421,38 +557,89 @@ interface PurgeRun {
   readonly measures: number;
 }
 
+/** What `timedPurge` does besides the Purge. */
+interface PurgeOptions {
+  /**
+   * Start a save of another file (`src/other.ts`) as soon as the trim's first batch begins (its first plain removal or
+   * archive removal), and print how long it took to return with its version on disk, how much of the Purge was left when
+   * it was asked for, and the same save's time afterwards with no trim running.
+   */
+  readonly saveDuringTrim?: boolean;
+}
+
+/** A save asked for during the trim: when, how far the trim had come, and its result once it returned. */
+interface SaveDuringTrim {
+  readonly askedAt: number;
+  readonly batchesBefore: number;
+  readonly done: Promise<{ readonly ms: number; readonly onDisk: boolean }>;
+}
+
 /**
  * Purges the root of `project` on a fresh core whose limit `limitOf` gives from the root's live bytes, and prints the
- * time it took, the versions it removed, the batches it removed them in (runs of plain removals and of writes to
- * `zipPath`) and the size measures it ran.
+ * time it took, the versions it removed, the batches it removed them in (runs of removals in one container: plain files,
+ * or one month archive) and where the time went, by phase (`PhaseClock`). Archiving is off, so the Purge only trims.
  */
-async function timedPurge(label: string, dir: string, project: ProjectInfo, zipPath: string, limitOf: (liveBytes: number) => number): Promise<PurgeRun> {
+async function timedPurge(label: string, dir: string, project: ProjectInfo, limitOf: (liveBytes: number) => number, options: PurgeOptions = {}): Promise<PurgeRun> {
   const root = path.join(project.root, '.history');
+  const other = path.join(project.root, 'src', 'other.ts');
+  fs.mkdirSync(path.dirname(other), { recursive: true });
   const sides: RemovalSide[] = [];
-  const files = new RemovalRecorder(new NodeFileSystem(), root, sides);
-  const archiveFiles = new HookedFiles(new NodeArchiveFiles());
-  archiveFiles.before = (op, filePath) => {
-    if (ZIP_WRITE_OPS.has(op) && filePath.startsWith(zipPath)) {
-      sides.push('zip');
+  const clock = new PhaseClock();
+  let purging = false;
+  let duringTrim: SaveDuringTrim | undefined;
+  let benchNow = SAVE_START;
+  /** A save of `other` with new content: its time to return and whether its version is on disk. */
+  const saveOther = async (): Promise<{ readonly ms: number; readonly onDisk: boolean }> => {
+    const content = smallContent();
+    fs.writeFileSync(other, content);
+    const start = performance.now();
+    const outcome = await core.saveVersion(other, { kind: 'save', content });
+    return { ms: performance.now() - start, onDisk: outcome.saved && fs.existsSync(outcome.version.versionPath) };
+  };
+  const firstBatchBegins = (): void => {
+    if (options.saveDuringTrim === true && purging && duringTrim === undefined) {
+      duringTrim = { askedAt: performance.now(), batchesBefore: runsOf(sides), done: saveOther() };
     }
   };
-  // Every size measure goes through this export: counted here, and put back after the run.
+  const files = new RemovalRecorder(new NodeFileSystem(), root, sides, clock, firstBatchBegins);
+  const archiveFiles = new HookedFiles(new NodeArchiveFiles());
+  archiveFiles.before = (op, filePath) => {
+    const name = ARCHIVE_NAME.exec(path.basename(filePath))?.[0];
+    if (ZIP_WRITE_OPS.has(op) && filePath.startsWith(root + path.sep) && name !== undefined && name !== SIZE_LOCK_ARCHIVE) {
+      sides.push(name);
+    }
+  };
+  // Every size measure and every pick go through these exports, and the listing, archive removals and compactions
+  // through these methods: timed here, and put back after the run.
   const sizeModule = historySize as { measureRootSizes: typeof historySize.measureRootSizes };
   const measure = sizeModule.measureRootSizes;
-  let measures = 0;
-  sizeModule.measureRootSizes = (...args) => {
-    measures += 1;
-    return measure(...args);
-  };
+  sizeModule.measureRootSizes = (...args) => clock.time('size measures', () => measure(...args));
+  const trimModule = sizeTrim as { selectSizeTrim: typeof sizeTrim.selectSizeTrim };
+  const pick = trimModule.selectSizeTrim;
+  trimModule.selectSizeTrim = (...args) => clock.timeSync('pick', () => pick(...args));
+  const restores = [
+    wrapMethod(HistoryCore.prototype, 'sizedFilesOf', clock, 'listing'),
+    wrapMethod(ArchiveStore.prototype, 'removeEntries', clock, 'archive removals', firstBatchBegins),
+    wrapMethod(ArchiveStore.prototype, 'compact', clock, 'compaction'),
+  ];
   let limitMB = 0;
   const core = new HistoryCore({
     fs: files,
     path,
     projects: () => [project],
-    settings: () => ({ ...defaultStoreSettings(), mergeWindow: 0, storageMode: 'project', daysLimit: 0, maxVersionsPerFile: 0, storageMaxSizeMB: limitMB, storageTrimOrder: 'oldestVersions' }),
+    settings: () => ({
+      ...defaultStoreSettings(),
+      mergeWindow: 0,
+      storageMode: 'project',
+      storageArchive: 'off',
+      daysLimit: 0,
+      maxVersionsPerFile: 0,
+      storageMaxSizeMB: limitMB,
+      storageTrimOrder: 'oldestVersions',
+    }),
     home: os.homedir(),
     fallbackFolder: path.join(dir, 'global-storage', 'history'),
-    now: () => SAVE_START,
+    now: () => benchNow,
     log,
     notify: () => undefined,
     archive: { files: archiveFiles, host: nodeArchiveHost(), mayWriteArchives: () => true },
@@ -460,18 +647,53 @@ async function timedPurge(label: string, dir: string, project: ProjectInfo, zipP
   try {
     const { liveBytes } = await core.measureProject(project);
     limitMB = limitOf(liveBytes) / (1024 * 1024);
-    measures = 0;
+    clock.reset();
     sides.length = 0;
+    purging = true;
     const start = performance.now();
     const purged = await core.purge();
     const taken = performance.now() - start;
+    purging = false;
     const batches = runsOf(sides);
+    const measures = clock.count('size measures');
     console.log(`      ${label}: ${taken.toFixed(1)} ms, ${purged} version(s) removed in ${batches} batch(es), ${measures} size measure(s)`);
+    clock.print(taken);
+    if (options.saveDuringTrim === true) {
+      await printSaves(duringTrim, start + taken, batches, async () => {
+        await core.whenIdle();
+        // A second later by the store's clock, so the save gets a version of its own.
+        benchNow += 1000;
+        return saveOther();
+      });
+    }
+    await core.whenIdle();
     return { purged, batches, measures };
   } finally {
     sizeModule.measureRootSizes = measure;
+    trimModule.selectSizeTrim = pick;
+    restores.forEach((restore) => restore());
     core.dispose();
   }
+}
+
+/** Prints the save asked for during the trim, then runs and prints `baseline`, the same save with no trim running. */
+async function printSaves(
+  duringTrim: SaveDuringTrim | undefined,
+  purgeEnd: number,
+  batches: number,
+  baseline: () => Promise<{ readonly ms: number; readonly onDisk: boolean }>,
+): Promise<void> {
+  if (duringTrim === undefined) {
+    console.log('      save during the trim: never asked for (no batch began)');
+  } else {
+    const result = await duringTrim.done;
+    console.log(
+      `      save during the trim: asked for with ${(purgeEnd - duringTrim.askedAt).toFixed(1)} ms of the Purge left, after ${duringTrim.batchesBefore} of ${batches} batch(es); ` +
+        `returned in ${result.ms.toFixed(1)} ms, version on disk: ${result.onDisk ? 'yes' : 'NO'}`,
+    );
+  }
+  const alone = await baseline();
+  console.log(`      the same save with no trim running: ${alone.ms.toFixed(1)} ms, version on disk: ${alone.onDisk ? 'yes' : 'NO'}`);
 }
 
 // The interleaved case (review of the batch loop, S3): the root holds the same 20,000 archived and 2,000 plain versions,
@@ -495,7 +717,6 @@ const YOUNG_SPREAD = 50;
 interface InterleavedRoot {
   readonly dir: string;
   readonly project: ProjectInfo;
-  readonly zipPath: string;
 }
 
 /** The timestamp of the `index`-th young version: within the last minute of the bench clock. */
@@ -531,7 +752,7 @@ function interleavedRoot(picks: number): InterleavedRoot {
     fs.writeFileSync(path.join(folder, `note-${index}_${youngTimestamp(index)}.md`), randomBytes(INTERLEAVED_CONTENT));
   }
   fs.writeFileSync(zipPath, zipBytes(items));
-  return { dir, project, zipPath };
+  return { dir, project };
 }
 
 describe('Size trim benchmark: plain and archived picks alternating by time (run by hand)', function () {
@@ -541,7 +762,10 @@ describe('Size trim benchmark: plain and archived picks alternating by time (run
     it(`purges ${picks} picks that alternate between plain files and the zip, and prints the time and the size measures`, async () => {
       const built = interleavedRoot(picks);
       try {
-        const run = await timedPurge(`interleaved purge of ${picks} picks`, built.dir, built.project, built.zipPath, (liveBytes) => Math.floor(liveBytes / 2));
+        // At 2,000 picks, a save of another file is asked for as soon as the first batch begins.
+        const run = await timedPurge(`interleaved purge of ${picks} picks`, built.dir, built.project, (liveBytes) => Math.floor(liveBytes / 2), {
+          saveDuringTrim: picks === MANY_PICKS,
+        });
         assert.equal(run.purged, picks, `the scene let the Purge take ${run.purged} version(s), not the ${picks} old ones`);
       } finally {
         removeTempDir(built.dir);

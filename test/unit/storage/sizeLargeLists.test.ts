@@ -1,7 +1,7 @@
 // HK-86: the size trim handles lists of any length. A file with 200,000 versions goes through the pick under oldestFiles,
-// and a trim that removes 210,000 archived versions of a project spread over seven parts of a month still counts,
+// and a trim that removes 150,000 archived versions of a project spread over five parts of a month still counts,
 // reports and names what it removed. Lists that long are passed to no function as spread arguments, which overflow the
-// stack (a RangeError) long before that.
+// stack (a RangeError) at about 120,000.
 import * as assert from 'node:assert/strict';
 import { selectSizeTrim, type SizedVersion } from '../../../src/core/storage/sizeTrim';
 import { zipBytes, type ZipItem } from '../archive/lockTestKit';
@@ -21,7 +21,7 @@ describe('selectSizeTrim with one file of 200,000 versions (HK-86)', () => {
     return all;
   }
 
-  it('picks the 150,000 oldest under oldestFiles', () => {
+  it('picks all 200,000 under oldestFiles, which takes a file whole, oldest first', () => {
     const all = versions();
     let pick: ReturnType<typeof selectSizeTrim> | undefined;
     try {
@@ -30,19 +30,39 @@ describe('selectSizeTrim with one file of 200,000 versions (HK-86)', () => {
       assert.fail(`the pick threw: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`);
     }
     assert.deepEqual(
-      { count: pick.drop.length, first: pick.drop[0]?.versionPath, last: pick.drop[TAKE - 1]?.versionPath, stuck: pick.stuck },
-      { count: TAKE, first: '/v/000000', last: `/v/${String(TAKE - 1).padStart(6, '0')}`, stuck: false },
+      { count: pick.drop.length, first: pick.drop[0]?.versionPath, last: pick.drop[COUNT - 1]?.versionPath, stuck: pick.stuck },
+      { count: COUNT, first: '/v/000000', last: `/v/${String(COUNT - 1).padStart(6, '0')}`, stuck: false },
     );
   });
 });
 
-describe('HistoryCore: a size trim that removes 210,000 archived versions across seven parts (HK-86)', function () {
+/** Whether both spreads a trim could make of `count` items, `push(...items)` and `Math.min(...numbers)`, overflow the stack here. */
+function spreadsOverflow(count: number): boolean {
+  const numbers = new Array<number>(count).fill(0);
+  const throwsRangeError = (spread: () => void): boolean => {
+    try {
+      spread();
+      return false;
+    } catch (error) {
+      return error instanceof RangeError;
+    }
+  };
+  return throwsRangeError(() => [0].push(...numbers)) && throwsRangeError(() => Math.min(...numbers));
+}
+
+describe('HistoryCore: a size trim that removes 150,000 archived versions across five parts (HK-86)', function () {
   this.timeout(180_000);
 
-  /** 1000 files, 210 versions each, a minute apart on Nov 1: 210,000 entries, 30,000 per part (the write cap of a part). */
+  /**
+   * 1000 files, 150 versions each, a minute apart on Nov 1: 150,000 entries, 30,000 per part (the write cap of a part).
+   * A spread of that many arguments overflows Node's default stack (about 120,000 here); the setup checks that it still does.
+   */
   const FILES = 1000;
-  const STAMPS = 210;
+  const STAMPS = 150;
   const PER_PART = 30_000;
+  const PARTS = 5;
+  /** Under the 1000 bytes of the saved main.ts, which the trim keeps: every archived version must go. */
+  const LIMIT = 1000;
 
   /** The month's part `part` (1-based). */
   function partPath(part: number): string {
@@ -55,7 +75,8 @@ describe('HistoryCore: a size trim that removes 210,000 archived versions across
   }
 
   it('counts, reports and names to the view every version it removed, and keeps the version just written', async () => {
-    const h = harness({ settings: limited(2000, 'oldestVersions', { storageArchive: 'off' }), archive: true });
+    assert.equal(spreadsOverflow(FILES * STAMPS), true, `setup: a spread of ${FILES * STAMPS} items doesn't overflow the stack here; raise STAMPS`);
+    const h = harness({ settings: limited(LIMIT, 'oldestVersions', { storageArchive: 'off' }), archive: true });
     let items: ZipItem[] = [];
     let part = 1;
     for (let time = 0; time < STAMPS; time++) {
@@ -69,7 +90,7 @@ describe('HistoryCore: a size trim that removes 210,000 archived versions across
         }
       }
     }
-    assert.equal(part - 1, 7, 'setup: not seven parts');
+    assert.equal(part - 1, PARTS, `setup: not ${PARTS} parts`);
     savedVersion(await save(h, SRC));
     await h.core.whenIdle();
     const last = h.changes[h.changes.length - 1];

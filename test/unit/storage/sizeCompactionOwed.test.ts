@@ -54,7 +54,9 @@ describe('HistoryCore: a zip that owes a compaction after a size trim (HK-85)', 
   /** A save of util.ts once HELD_BACK_RETRY_MS has passed: it may set off the next pass. */
   async function nextEligibleSave(h: ArchiveHarness, after = HELD_BACK_RETRY_MS + SECOND): Promise<void> {
     h.now += after;
-    savedVersion(await save(h, LIB, 10, 'u'));
+    // A fill of its own per second of the clock: two of these saves never hold the same bytes, which skipUnchanged would skip.
+    const fill = String.fromCharCode(0x61 + (Math.floor(h.now / SECOND) % 26));
+    savedVersion(await save(h, LIB, 10, fill));
     await h.core.whenIdle();
     await h.core.flushHeld();
   }
