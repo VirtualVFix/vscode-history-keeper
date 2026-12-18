@@ -114,6 +114,8 @@ describe('HistoryCore: a plain copy of an archived version written after the lis
    * batches. When the trim locks October under the size lock (after the listing, before November's batch looks at its
    * rows), another program writes a plain copy of November's first row: the same bytes and, like the row, no label. After
    * the Purge. The copy's 500 bytes leave the root under its limit, so no second round lists it as a version of its own.
+   * The rule: a copy made in a gap after the round's listing stays in that round; a later round that lists it again may
+   * delete it.
    */
   async function copyAfterListing(): Promise<{ readonly h: ArchiveHarness; readonly purged: number; readonly written: boolean }> {
     const h = harness({ settings: limited(0, 'oldestVersions', { storageArchive: 'off' }), archive: true });
@@ -138,7 +140,7 @@ describe('HistoryCore: a plain copy of an archived version written after the lis
     return { h, purged, written };
   }
 
-  it('keeps the copy on disk, with its bytes', async () => {
+  it('keeps the copy on disk, with its bytes, in the round whose listing missed it', async () => {
     const { h, written } = await copyAfterListing();
     assert.ok(written, 'setup: the trim never locked October under the size lock');
     assert.deepEqual(h.fs.bytes(COPY), COPIED.data);
