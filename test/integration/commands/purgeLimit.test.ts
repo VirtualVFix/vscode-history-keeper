@@ -146,8 +146,14 @@ describe('Purge Old Versions and storage.maxSizeMB', function () {
 
     await runPurge();
 
+    // Each file keeps its newest version under newestVersions, so the trim starts at the one before it.
     const newest = alpha.versions[alpha.versions.length - 1] ?? '';
-    assert.equal(fs.existsSync(newest), false, `setup: the newest seeded version of alpha is still there under newestVersions`);
+    const nextNewest = alpha.versions[alpha.versions.length - 2] ?? '';
+    assert.deepEqual(
+      { newest: fs.existsSync(newest), nextNewest: fs.existsSync(nextNewest) },
+      { newest: true, nextNewest: false },
+      'setup: under newestVersions the trim keeps the newest seeded version of alpha and takes the one before it',
+    );
     const removed = (await removedFrom(alpha)) + (await removedFrom(external));
     assert.deepEqual(infos(), [`Purged ${removed} versions.`], `messages: ${JSON.stringify(messages)}`);
   });
