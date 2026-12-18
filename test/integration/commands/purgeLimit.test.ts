@@ -124,14 +124,31 @@ describe('Purge Old Versions and storage.maxSizeMB', function () {
     assert.ok(left.slice(firstLeft).every((exists) => exists), `a newer version went before an older one: ${JSON.stringify(left)}`);
   });
 
-  it('counts the versions the size trim removed in its message', async () => {
+  /** The info messages shown so far. */
+  function infos(): string[] {
+    return messages.filter((message) => message.method === 'info').map((message) => message.message);
+  }
+
+  it('HK-91: counts the versions the size trim removed in its message, "Purged N versions."', async () => {
     const { alpha, external } = await purgeLimitScene();
 
     await runPurge();
 
     const removed = (await removedFrom(alpha)) + (await removedFrom(external));
     assert.ok(removed > 0, 'setup: the purge removed nothing');
-    const infos = messages.filter((message) => message.method === 'info').map((message) => message.message);
-    assert.deepEqual(infos, [`Purged ${removed} old versions.`], `messages: ${JSON.stringify(messages)}`);
+    assert.deepEqual(infos(), [`Purged ${removed} versions.`], `messages: ${JSON.stringify(messages)}`);
+  });
+
+  // HK-91: under newestVersions the size trim takes the newest versions, so "old versions" would be wrong.
+  it('HK-91: says "Purged N versions." under trimOrder newestVersions, where the versions it removed are the newest', async () => {
+    const { alpha, external } = await purgeLimitScene();
+    await userSetting(cleanup, 'storage.trimOrder', 'newestVersions');
+
+    await runPurge();
+
+    const newest = alpha.versions[alpha.versions.length - 1] ?? '';
+    assert.equal(fs.existsSync(newest), false, `setup: the newest seeded version of alpha is still there under newestVersions`);
+    const removed = (await removedFrom(alpha)) + (await removedFrom(external));
+    assert.deepEqual(infos(), [`Purged ${removed} versions.`], `messages: ${JSON.stringify(messages)}`);
   });
 });

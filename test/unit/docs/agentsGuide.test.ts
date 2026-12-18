@@ -769,6 +769,144 @@ describe('agents guide: storage limits', () => {
   });
 });
 
+/** The four settings whose workspace values Restricted Mode ignores (HK-79), by the part after `historyKeeper.`. */
+const RESTRICTED_LIMIT_KEYS: readonly string[] = ['daysLimit', 'maxVersionsPerFile', 'storage.maxSizeMB', 'storage.trimOrder'];
+
+/** A negation in a sentence: no, not, none, without, or a word ending in n't. Never alone is not one. */
+const NEGATION = /\b(no|not|none|without)\b|n't\b/i;
+
+/** What a sentence on purge and the last save must be about: the protection, or the version it keeps. */
+const PROTECTION = /\b(protect\w*|exceptions?|such|keeps?|kept|spares?|just (written|saved)|(last|latest) save)\b/i;
+
+/** The version a save just wrote, however the guide names it. */
+const JUST_WRITTEN = /\bjust (written|saved)\b|\b(last|latest) save\b/i;
+
+/** The 60-second grace of a recent save (RECENT_SAVE_GRACE_MS). */
+const RECENT_GRACE = /\b(60 seconds|a minute|one minute|60 s)\b/i;
+
+/** A sentence that limits "no history" to what exclusion stops: automatic capture, from saves or changes on disk, new versions. */
+const AUTOMATIC_ONLY = /\bautomatic|\bfrom (saves?|changes)\b|\bnew versions?\b/i;
+
+/** A `!` entry of `historyKeeper.exclude`, shown in a code span or named as taking files back. */
+const TAKE_BACK = /`!|\btake-backs?\b|\btakes? (\w+ )?back\b/i;
+
+/** The size lock History Keeper keeps in a storage root while a trim runs. */
+const SIZE_LOCK = 'history-0000-01.zip.hk-lock';
+
+// HK-79, HK-90, HK-91 and the size lock (audit round 2): what the guide tells an agent about Restricted Mode, about
+// excluded files that still hold history, about which trims keep the last save, and about the size lock in a root.
+describe('agents guide: audit round 2 (HK-79, HK-90, HK-91, size lock)', () => {
+  it('HK-79: says in one paragraph that Restricted Mode uses only the user values of daysLimit, maxVersionsPerFile, storage.maxSizeMB and storage.trimOrder', () => {
+    const blocks = proseBlocks(guide()).filter(
+      (block) =>
+        /\bRestricted Mode\b|\buntrusted\b|\b(hasn't|has not|not) trusted\b/i.test(block) &&
+        /\buser('s)?\b/i.test(block) &&
+        /\bonly\b/i.test(block) &&
+        RESTRICTED_LIMIT_KEYS.every((key) => block.includes(key.split('.').pop() ?? key)),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says Restricted Mode uses only the user values of the four limit settings');
+  });
+
+  it('HK-90: says excluding a file stops its automatic history, while older versions, checkpoints and ! entries can still hold history of it', () => {
+    const blocks = proseBlocks(guide()).filter(
+      (block) =>
+        /\bexclu/i.test(block) &&
+        /\bautomatic(ally)?\b/i.test(block) &&
+        /\b(older|earlier) versions?\b/i.test(block) &&
+        /\bcheckpoints?\b/i.test(block) &&
+        TAKE_BACK.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says exclusion stops automatic history while older versions, checkpoints and ! entries can hold it');
+  });
+
+  it('HK-90: no sentence says a file on the built-in exclude list has no history, without saying it is automatic history that stops', () => {
+    const wrong = sentences(guide()).filter(
+      (sentence) =>
+        /\bexclude list\b|\bbuilt-in (excludes?|list)\b|\bexcluded\b/i.test(sentence) &&
+        /\b(has|have|get|gets) no history\b/i.test(sentence) &&
+        !AUTOMATIC_ONLY.test(sentence),
+    );
+    assert.deepEqual(wrong, []);
+  });
+
+  describe('HK-90: the recovery scenario checks the history before it blames exclusion', () => {
+    /** The numbered steps of `### 1. Recover lost code`, each one line with its continuation lines. */
+    function recoverySteps(): string[] {
+      const scenario = scenarios().find((s) => /\bRecover lost code\b/i.test(s.heading));
+      assert.ok(scenario, 'no scenario headed Recover lost code');
+      return proseBlocks(scenario.body.join('\n')).filter((block) => /^\d+\. /.test(block));
+    }
+
+    /** Where in the steps, read in order, `pattern` first matches: the step and the offset in it. Undefined when none does. */
+    function firstMatch(steps: readonly string[], pattern: RegExp): { step: number; at: number } | undefined {
+      for (const [step, text] of steps.entries()) {
+        const at = text.search(pattern);
+        if (at >= 0) {
+          return { step, at };
+        }
+      }
+      return undefined;
+    }
+
+    it('HK-90: has a step on excluded files, for a file whose history turned out empty', () => {
+      const step = recoverySteps().find((text) => /\bexclu/i.test(text));
+      assert.ok(step, 'no step of Recover lost code names exclusion');
+      assert.match(step, /\bnone\b|\bno versions?\b|\bempty\b|\bnothing\b/i, 'the step on exclusion does not say it is for a file with no versions found');
+    });
+
+    it('HK-90: lists the versions of the file before any step names exclusion', () => {
+      const steps = recoverySteps();
+      const listing = firstMatch(steps, /\bList the versions\b|\bversions of the file\b/i);
+      const exclusion = firstMatch(steps, /\bexclu/i);
+      assert.ok(listing, 'no step lists the versions of the file');
+      assert.ok(exclusion, 'no step names exclusion');
+      assert.ok(
+        exclusion.step > listing.step || (exclusion.step === listing.step && exclusion.at > listing.at),
+        `exclusion comes up in step ${exclusion.step + 1}, before the listing in step ${listing.step + 1}`,
+      );
+    });
+  });
+
+  it('HK-91: says the version just written is kept only by a trim after a save, and Purge has no such protection', () => {
+    const blocks = proseBlocks(guide()).filter(
+      (block) =>
+        JUST_WRITTEN.test(block) && sentences(block).some((sentence) => /\bpurge\b/i.test(sentence) && NEGATION.test(sentence) && PROTECTION.test(sentence)),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says Purge has no protection for the version just written');
+  });
+
+  it('HK-91: says no size trim, Purge included, removes a version saved within the last 60 seconds', () => {
+    const blocks = proseBlocks(guide()).filter(
+      (block) => RECENT_GRACE.test(block) && /\bpurge\b/i.test(block) && /\btrim/i.test(block) && /\bsaved?\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says a size trim, Purge included, keeps a version saved in the last 60 seconds');
+  });
+
+  it('HK-91: names the exceptions to the whole-file order, oldestFiles, in the sentence that describes it', () => {
+    const found = sentences(guide()).filter(
+      (sentence) =>
+        sentence.includes('`oldestFiles`') && /\b(except|unless|but not|stays?|kept|keeps)\b/i.test(sentence) && (JUST_WRITTEN.test(sentence) || RECENT_GRACE.test(sentence)),
+    );
+    assert.ok(found.length > 0, 'no sentence on `oldestFiles` names the versions it keeps');
+  });
+
+  it(`size lock: a rule names ${SIZE_LOCK} as History Keeper's size lock and tells the agent to leave it alone`, () => {
+    const blocks = proseBlocks(sectionText(guide(), 'Rules')).filter(
+      (block) => codeSpans(block).includes(SIZE_LOCK) && /\bsize\b/i.test(block) && /\bleave (it|them) alone\b|\bdon't (delete|remove|touch|move)\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, `no rule names \`${SIZE_LOCK}\` as the size lock to leave alone`);
+  });
+
+  it(`size lock: every list of the other files a root holds names ${SIZE_LOCK} too`, () => {
+    const lists = proseBlocks(guide()).filter((block) => block.includes('.hk-stale') && block.includes('.hk-tmp'));
+    assert.ok(lists.length > 0, 'setup: no paragraph lists the .hk-stale and .hk-tmp files of a root');
+    assert.deepEqual(
+      lists.filter((block) => !codeSpans(block).includes(SIZE_LOCK)),
+      [],
+    );
+  });
+});
+
 describe('the archive-changing command check', () => {
   it('finds zipgrep', () => {
     assert.deepEqual(archiveChangingLines('zipgrep parseConfig "$zip"'), ['zipgrep parseConfig "$zip"']);

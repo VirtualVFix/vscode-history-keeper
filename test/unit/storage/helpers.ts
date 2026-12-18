@@ -158,7 +158,15 @@ export interface ArchiveOptions {
   readonly mayWriteArchives?: (storageRoot: string) => boolean;
   /** Default: neither case nor Unicode folds. `'probe'` leaves it out, so the store probes the volume itself. */
   readonly volumeOf?: ((storageRoot: string) => Promise<VolumeRules>) | 'probe';
+  /**
+   * Makes this store another window next to the store of `peer`, on the same disk: the same archive clock, process
+   * `PEER_PID` with tokens of its own, and each process sees the other alive. Default: the harness's own store process.
+   */
+  readonly peer?: ArchiveKit;
 }
+
+/** The PID of a second store built with `ArchiveOptions.peer`: a third process on the same host, alive. */
+export const PEER_PID = 6161;
 
 /**
  * The archive side of a harness: the port bridge over the harness's fake disk, the store's fake process, the archive
@@ -183,9 +191,12 @@ export class ArchiveKit {
     private readonly fs: FakeFileSystem,
     options: ArchiveOptions,
   ) {
-    this.clock = new FakeClock();
+    this.clock = options.peer?.clock ?? new FakeClock();
     this.files = new FakeArchiveFiles(fs, this.clock);
-    this.host = new FakeHost(this.clock, STORE_PID, ARCHIVE_HOST, new Set([OTHER_PID]), 'a');
+    this.host =
+      options.peer === undefined
+        ? new FakeHost(this.clock, STORE_PID, ARCHIVE_HOST, new Set([OTHER_PID, PEER_PID]), 'a')
+        : new FakeHost(this.clock, PEER_PID, ARCHIVE_HOST, new Set([STORE_PID, OTHER_PID]), 'e');
     this.tunables = { ...HARNESS_ARCHIVE_TUNABLES, ...options.tunables };
     this.mayWrite = options.mayWriteArchives ?? (() => true);
     // A reader with its own port: what it reads stays out of `files.calls`.

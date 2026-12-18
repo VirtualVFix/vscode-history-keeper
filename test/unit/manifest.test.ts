@@ -530,6 +530,56 @@ describe('package.json: metrics', () => {
   });
 });
 
+// HK-79: in Restricted Mode VS Code ignores the workspace values of the settings listed under restrictedConfigurations.
+// The four limits decide what history a trim deletes, so a cloned repo's .vscode/settings.json must not set them before
+// the user trusts the folder.
+describe('package.json: Restricted Mode', () => {
+  /** The settings whose workspace values Restricted Mode ignores. */
+  const RESTRICTED = ['historyKeeper.daysLimit', 'historyKeeper.maxVersionsPerFile', 'historyKeeper.storage.maxSizeMB', 'historyKeeper.storage.trimOrder'];
+
+  /** `capabilities.untrustedWorkspaces` as package.json has it, or undefined. */
+  function untrusted(): Record<string, unknown> | undefined {
+    const capabilities = (manifest as unknown as { capabilities?: { untrustedWorkspaces?: unknown } }).capabilities;
+    const value = capabilities?.untrustedWorkspaces;
+    return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined;
+  }
+
+  it('HK-79: supports untrusted workspaces in part, as limited', () => {
+    assert.equal(untrusted()?.['supported'], 'limited');
+  });
+
+  it('HK-79: lists exactly the four limit settings as restricted configurations', () => {
+    const listed = untrusted()?.['restrictedConfigurations'];
+    assert.ok(Array.isArray(listed), `restrictedConfigurations is ${JSON.stringify(listed)}`);
+    assert.deepEqual([...(listed as unknown[])].sort(), [...RESTRICTED].sort());
+  });
+
+  it('HK-79: lists each restricted configuration once', () => {
+    const listed = untrusted()?.['restrictedConfigurations'];
+    const items = Array.isArray(listed) ? (listed as unknown[]) : [];
+    assert.deepEqual(
+      items.filter((item, index) => items.indexOf(item) !== index),
+      [],
+    );
+  });
+
+  it('HK-79: names only settings that package.json contributes as restricted configurations', () => {
+    const listed = untrusted()?.['restrictedConfigurations'];
+    const items = Array.isArray(listed) ? (listed as unknown[]) : [];
+    const properties = Object.keys(contributes.configuration.properties);
+    assert.deepEqual(
+      items.filter((item) => typeof item !== 'string' || !properties.includes(item)),
+      [],
+    );
+  });
+
+  it('HK-79: says in a description why the extension is limited in Restricted Mode', () => {
+    const description = untrusted()?.['description'];
+    assert.equal(typeof description, 'string', `description is ${JSON.stringify(description)}`);
+    assert.notEqual(String(description).trim(), '');
+  });
+});
+
 // A codicon in the activity bar is drawn from a 16-unit grid and looks smaller than the other icons there, so the
 // view container uses an SVG file drawn on the full 24 x 24 box.
 describe('package.json: activity bar icon', () => {

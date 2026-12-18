@@ -555,12 +555,22 @@ describe('manage commands', () => {
       assert.deepEqual(await names(scene.sources.external), keptNames(scene.sources.external), '_external');
     });
 
-    it('says how many versions it deleted', async () => {
+    // HK-91: Purge applies the size limit too, which can take recent versions, so the message says "versions", not "old versions".
+    it('HK-91: says how many versions it deleted, as "Purged N versions."', async () => {
       await purgeScene(LIMITS);
 
       await runPurge();
 
-      assert.deepEqual(infos(), ['Purged 4 old versions.'], `messages: ${JSON.stringify(messages)}`);
+      assert.deepEqual(infos(), ['Purged 4 versions.'], `messages: ${JSON.stringify(messages)}`);
+    });
+
+    it('HK-91: says "Purged 1 version." when it deleted one', async () => {
+      // No age limit and four versions per file: only beta's oldest, 5 minutes old, goes.
+      await purgeScene({ daysLimit: 0, maxVersionsPerFile: 4 });
+
+      await runPurge();
+
+      assert.deepEqual(infos(), ['Purged 1 version.'], `messages: ${JSON.stringify(messages)}`);
     });
 
     it('says when there was nothing to purge', async () => {

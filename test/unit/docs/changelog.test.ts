@@ -533,30 +533,50 @@ function limitsProblems(text: string): string[] {
   return problems;
 }
 
+/**
+ * What the release notes lack, one line per problem, when `text`'s `## Unreleased` is the section that introduces the
+ * storage limits (HK-60): the notes the release script writes for it must name both new settings. When the limits came
+ * with a version section, a `## Unreleased` above it holds later work, like a one-line fix that names
+ * `historyKeeper.storage.maxSizeMB`, and its notes aren't asked about the settings. `release` is the script's run on
+ * `text`, made here when left out.
+ */
+function limitsNotesProblems(text: string, release: ScriptRelease | undefined = undefined): string[] {
+  if (limitsHome(text)?.name !== 'Unreleased') {
+    return [];
+  }
+  const run = release ?? runReleaseScript(text);
+  if (run === undefined) {
+    return ['the release script did not run on ## Unreleased'];
+  }
+  return LIMIT_SETTINGS.filter((setting) => !run.notes.includes(setting)).map((setting) => `the release notes don't name ${setting}`);
+}
+
+/** The entries of the release that introduces the storage limits, as a sample section would list them. */
+const LIMIT_ENTRIES = [
+  '- Changed `historyKeeper.exclude`: its default is now `[]`, and a built-in list always applies. Take a pattern back with `!**/build/**`.',
+  '- Changed the default of `historyKeeper.maxVersionsPerFile` from 0 to 100.',
+  '- Added `historyKeeper.storage.maxSizeMB`, 100 MB per project. Existing history over the limit is trimmed at the next save in that project.',
+  '- Added `historyKeeper.storage.trimOrder`, which versions a trim removes first.',
+];
+
 describe('CHANGELOG: storage limits and built-in excludes', () => {
   /** The entries of the release, as a sample section would list them. */
-  const ENTRIES = [
-    '- Changed `historyKeeper.exclude`: its default is now `[]`, and a built-in list always applies. Take a pattern back with `!**/build/**`.',
-    '- Changed the default of `historyKeeper.maxVersionsPerFile` from 0 to 100.',
-    '- Added `historyKeeper.storage.maxSizeMB`, 100 MB per project. Existing history over the limit is trimmed at the next save in that project.',
-    '- Added `historyKeeper.storage.trimOrder`, which versions a trim removes first.',
-  ];
+  const ENTRIES = LIMIT_ENTRIES;
 
   it('has every entry in ## Unreleased, or in the version section that carries them once released', () => {
     assert.deepEqual(limitsProblems(changelog()), []);
   });
 
-  it('keeps every entry, in the section and in the notes, after the release script renames ## Unreleased (skipped without ## Unreleased)', function () {
-    const release = runReleaseScript(changelog());
+  // HK-60: the notes are asked about the settings only when this ## Unreleased is the one that introduces them. A later
+  // ## Unreleased with a fix that names historyKeeper.storage.maxSizeMB is released with notes of its own.
+  it('keeps every entry after the release script renames ## Unreleased, and in the notes when ## Unreleased introduces the limits (skipped without ## Unreleased)', function () {
+    const before = changelog();
+    const release = runReleaseScript(before);
     if (release === undefined) {
       this.skip();
     }
     assert.deepEqual(limitsProblems(release.changelog), []);
-    assert.deepEqual(
-      LIMIT_SETTINGS.filter((setting) => !release.notes.includes(setting)),
-      [],
-      'the release notes lack a new setting',
-    );
+    assert.deepEqual(limitsNotesProblems(before, release), []);
   });
 
   it('accepts the entries in ## Unreleased, before the release', () => {
@@ -588,6 +608,70 @@ describe('CHANGELOG: storage limits and built-in excludes', () => {
 
   it('control: rejects a CHANGELOG where no section names historyKeeper.storage.maxSizeMB', () => {
     assert.match(limitsProblems(sample('## Unreleased', '- Fixed.', '', '## 0.3.0', '- Three.')).join('\n'), /no ## Unreleased or version section names/);
+  });
+});
+
+// HK-60: the limits home is the release that introduced the limits, the oldest section naming
+// historyKeeper.storage.maxSizeMB, so a later fix that names the setting doesn't become the home. Each case runs the
+// real release script.
+describe('HK-60: the release that introduces the storage limits', () => {
+  /** The introducing release while it is still `## Unreleased`. */
+  const INTRODUCING = sample('## Unreleased', ...LIMIT_ENTRIES, '', '## 0.3.0', '- Three.');
+  /** A one-line fix in a later `## Unreleased` that names the size setting, above the release that introduced it. */
+  const FIX = '- Fixed the rounding of `historyKeeper.storage.maxSizeMB` in the trim notice.';
+  const LATER_FIX = sample('## Unreleased', FIX, '', '## 0.4.0', ...LIMIT_ENTRIES, '', '## 0.3.0', '- Three.');
+  /** The introducing entries without the Added item of `historyKeeper.storage.trimOrder`. */
+  const WITHOUT_TRIM_ORDER = LIMIT_ENTRIES.filter((entry) => !entry.includes('trimOrder'));
+
+  it('HK-60 (a): accepts the introducing ## Unreleased, its entries and its notes, before the release', () => {
+    assert.deepEqual([...limitsProblems(INTRODUCING), ...limitsNotesProblems(INTRODUCING)], []);
+  });
+
+  it('HK-60 (a): accepts the introducing release once the release script has promoted it to ## 0.4.0', () => {
+    const release = runReleaseScript(INTRODUCING);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    assert.equal(release.version, '0.4.0', 'setup: the script released 0.4.0');
+    assert.deepEqual([...promotionProblems(INTRODUCING, release), ...limitsProblems(release.changelog), ...limitsNotesProblems(release.changelog)], []);
+  });
+
+  it('HK-60 (b): takes the oldest section naming historyKeeper.storage.maxSizeMB, the ## 0.4.0 that introduced it, as the limits home', () => {
+    assert.equal(limitsHome(LATER_FIX)?.name, '0.4.0');
+  });
+
+  it('HK-60 (b): accepts a later ## Unreleased holding a one-line fix that names historyKeeper.storage.maxSizeMB above ## 0.4.0, before its release', () => {
+    assert.deepEqual([...limitsProblems(LATER_FIX), ...limitsNotesProblems(LATER_FIX)], []);
+  });
+
+  it('HK-60 (b): accepts the later fix once the release script has promoted it to ## 0.5.0, with ## 0.4.0 still the limits home', () => {
+    const release = runReleaseScript(LATER_FIX);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    assert.equal(release.version, '0.5.0', 'setup: the script released 0.5.0');
+    assert.deepEqual([...promotionProblems(LATER_FIX, release), ...limitsProblems(release.changelog), ...limitsNotesProblems(release.changelog)], []);
+    assert.equal(limitsHome(release.changelog)?.name, '0.4.0');
+  });
+
+  it('HK-60 (c): rejects an introducing ## Unreleased that lacks the Added item of historyKeeper.storage.trimOrder', () => {
+    const text = sample('## Unreleased', ...WITHOUT_TRIM_ORDER, '', '## 0.3.0', '- Three.');
+    assert.match(limitsProblems(text).join('\n'), /no Added item of ## Unreleased names `historyKeeper\.storage\.trimOrder`/);
+  });
+
+  it('HK-60 (c): still rejects the introducing release without that item once the release script has promoted it to ## 0.4.0', () => {
+    const text = sample('## Unreleased', ...WITHOUT_TRIM_ORDER, '', '## 0.3.0', '- Three.');
+    const release = runReleaseScript(text);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    assert.match(limitsProblems(release.changelog).join('\n'), /no Added item of ## 0\.4\.0 names `historyKeeper\.storage\.trimOrder`/);
+  });
+
+  it('HK-60 (c): still rejects an introducing ## 0.4.0 without that item when a later fix that names historyKeeper.storage.maxSizeMB sits above it', () => {
+    const text = sample('## Unreleased', FIX, '', '## 0.4.0', ...WITHOUT_TRIM_ORDER, '', '## 0.3.0', '- Three.');
+    assert.match(limitsProblems(text).join('\n'), /no Added item of ## 0\.4\.0 names `historyKeeper\.storage\.trimOrder`/);
+  });
+
+  it('HK-60 (c): rejects release notes of the introducing ## Unreleased that lost historyKeeper.storage.trimOrder', () => {
+    const release = runReleaseScript(INTRODUCING);
+    assert.ok(release, 'setup: the sample has ## Unreleased');
+    const notes = release.notes.split('`historyKeeper.storage.trimOrder`').join('the order setting');
+    assert.match(limitsNotesProblems(INTRODUCING, { ...release, notes }).join('\n'), /the release notes don't name `historyKeeper\.storage\.trimOrder`/);
   });
 });
 

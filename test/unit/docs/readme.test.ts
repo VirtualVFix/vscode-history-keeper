@@ -15,6 +15,7 @@ import {
   readDoc,
   readManifest,
   sectionText,
+  sentences,
   unquoteCell,
   withoutCodeBlocks,
   type DocTable,
@@ -1239,5 +1240,124 @@ describe('README: storage limits and built-in excludes', () => {
       const blocks = proseBlocks(readme()).filter((block) => /\bover the limit\b/i.test(block) && /\bnext save\b/i.test(block));
       assert.ok(blocks.length > 0, 'no paragraph says history over the limit is trimmed at the next save');
     });
+  });
+});
+
+/** The four settings whose workspace values Restricted Mode ignores (HK-79), by the part after `historyKeeper.`. */
+const RESTRICTED_LIMIT_KEYS: readonly string[] = ['daysLimit', 'maxVersionsPerFile', 'storage.maxSizeMB', 'storage.trimOrder'];
+
+/** Whether `block` names a setting by its key, with or without `historyKeeper.` and `storage.` in front. */
+function namesSetting(block: string, key: string): boolean {
+  return block.includes(key.split('.').pop() ?? key);
+}
+
+/** A sentence that limits "no history" to what exclusion stops: automatic capture, from saves or changes on disk, new versions. */
+const AUTOMATIC_ONLY = /\bautomatic|\bfrom (saves?|changes)\b|\bnew versions?\b/i;
+
+/** A `!` entry of `historyKeeper.exclude`, shown in a code span or named as taking files back. */
+const TAKE_BACK = /`!|\btake-backs?\b|\btakes? (\w+ )?back\b/i;
+
+/** A negation in a sentence: no, not, none, without, or a word ending in n't. Never alone is not one. */
+const NEGATION = /\b(no|not|none|without)\b|n't\b/i;
+
+/** What a sentence on Purge and the last save must be about: the protection, or the version it keeps. */
+const PROTECTION = /\b(protect\w*|exceptions?|such|keeps?|kept|spares?|just (written|saved)|(last|latest) save)\b/i;
+
+/** The version a save just wrote, however the docs name it. */
+const JUST_WRITTEN = /\bjust (written|saved)\b|\b(last|latest) save\b/i;
+
+/** The 60-second grace of a recent save (RECENT_SAVE_GRACE_MS). */
+const RECENT_GRACE = /\b(60 seconds|a minute|one minute|60 s)\b/i;
+
+// HK-79, HK-90, HK-91 and the size lock (audit round 2): what the README says about Restricted Mode, about excluded
+// files that still hold history, about which trims keep the last save, and about the lock file in a storage root.
+describe('README: audit round 2 (HK-79, HK-90, HK-91, size lock)', () => {
+  /** The text of the H3 headed `name`. */
+  function part(name: string): string {
+    return sectionText(readme(), name);
+  }
+
+  it('HK-79: says in one paragraph that Restricted Mode uses only the user values of daysLimit, maxVersionsPerFile, storage.maxSizeMB and storage.trimOrder', () => {
+    const blocks = proseBlocks(readme()).filter(
+      (block) =>
+        /\bRestricted Mode\b/.test(block) &&
+        /\buser('s)?\b/i.test(block) &&
+        /\bonly\b/i.test(block) &&
+        RESTRICTED_LIMIT_KEYS.every((key) => namesSetting(block, key)),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says Restricted Mode uses only the user values of the four limit settings');
+  });
+
+  it('HK-90: says excluding a file stops its automatic history, while older versions, checkpoints and ! entries can still hold history of it', () => {
+    const blocks = proseBlocks(readme()).filter(
+      (block) =>
+        /\bexclu/i.test(block) &&
+        /\bautomatic(ally)?\b/i.test(block) &&
+        /\b(older|earlier) versions?\b/i.test(block) &&
+        /\bcheckpoints?\b/i.test(block) &&
+        TAKE_BACK.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says exclusion stops automatic history while older versions, checkpoints and ! entries can hold it');
+  });
+
+  it('HK-90: no sentence says a file on the built-in exclude list has no history, without saying it is automatic history that stops', () => {
+    const wrong = sentences(readme()).filter(
+      (sentence) =>
+        /\bexclude list\b|\bbuilt-in (excludes?|list)\b|\bexcluded\b/i.test(sentence) &&
+        /\b(has|have|get|gets) no history\b/i.test(sentence) &&
+        !AUTOMATIC_ONLY.test(sentence),
+    );
+    assert.deepEqual(wrong, []);
+  });
+
+  it('HK-91: says the version just written is kept only by a trim after a save, and Purge Old Versions has no such protection', () => {
+    const blocks = proseBlocks(readme()).filter(
+      (block) =>
+        JUST_WRITTEN.test(block) &&
+        sentences(block).some((sentence) => /\bPurge Old Versions\b/.test(sentence) && NEGATION.test(sentence) && PROTECTION.test(sentence)),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says Purge Old Versions has no protection for the version just written');
+  });
+
+  it('HK-91: says no size trim, Purge Old Versions included, removes a version saved within the last 60 seconds', () => {
+    const blocks = proseBlocks(readme()).filter(
+      (block) => RECENT_GRACE.test(block) && /\bPurge Old Versions\b/.test(block) && /\b(trim|size limit)\b/i.test(block) && /\bsaved?\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph says a size trim, Purge Old Versions included, keeps a version saved in the last 60 seconds');
+  });
+
+  it('HK-91: names the exceptions to the whole-file order, oldestFiles: the version just written and a version saved in the last 60 seconds', () => {
+    const blocks = proseBlocks(part('Storage limit')).filter(
+      (block) => block.includes('`oldestFiles`') && /\b(except|unless|but not|stays?|kept|keeps)\b/i.test(block) && (JUST_WRITTEN.test(block) || RECENT_GRACE.test(block)),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph or example row on `oldestFiles` names the versions it keeps');
+  });
+
+  it('HK-91: says a changed limit or order ends the 5-minute wait of a stuck project at once', () => {
+    const blocks = proseBlocks(part('Storage limit')).filter(
+      (block) =>
+        /\b(5|five) minutes?\b/i.test(block) &&
+        sentences(block).some(
+          (sentence) => /\bchang/i.test(sentence) && /\blimit\b|maxSizeMB/i.test(sentence) && /\border\b|trimOrder/i.test(sentence) && /\b(wait|at once|right away|again)\b/i.test(sentence),
+        ),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph of the Storage limit part says a changed limit or order ends the 5-minute wait');
+  });
+
+  it('HK-91: says Purge Old Versions applies daysLimit, maxVersionsPerFile and storage.maxSizeMB together', () => {
+    const blocks = proseBlocks(readme()).filter(
+      (block) =>
+        /\bPurge Old Versions\b|`historyKeeper\.purge`/.test(block) &&
+        ['daysLimit', 'maxVersionsPerFile', 'maxSizeMB'].every((key) => block.includes(key)) &&
+        /\btogether\b|\ball three\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph or row says Purge Old Versions applies the age, count and size limits together');
+  });
+
+  it('size lock: the Storage section names history-0000-01.zip.hk-lock as History Keeper\'s size lock and says to leave it alone', () => {
+    const blocks = proseBlocks(sectionText(readme(), 'Storage')).filter(
+      (block) => codeSpans(block).includes('history-0000-01.zip.hk-lock') && /\bsize\b/i.test(block) && /\bleave (it|them) alone\b|\bdon't (delete|remove|touch|move)\b/i.test(block),
+    );
+    assert.ok(blocks.length > 0, 'no paragraph of ## Storage names `history-0000-01.zip.hk-lock` as the size lock to leave alone');
   });
 });
