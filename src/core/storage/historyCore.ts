@@ -244,6 +244,21 @@ interface RemovalProgress {
   readonly fullArchives: string[];
 }
 
+/** The options of `removeVersions`; see there. */
+interface RemoveOptions {
+  readonly keepPath?: KeepPaths;
+  readonly skippedBefore?: number;
+  readonly identities?: ListedIdentities;
+  readonly foldedRows?: ReadonlySet<string>;
+  readonly reportPartial?: boolean;
+}
+
+/** What a drop that may fail part way did: the report, and the error that stopped it, when one did. */
+interface DropOutcome {
+  readonly report: RemovalReport;
+  readonly failure?: { readonly error: unknown };
+}
+
 /** A removal that failed part way: `report` says what went before the failure, `failure` is the error. */
 class PartialRemoval extends Error {
   constructor(
@@ -289,14 +304,62 @@ interface TakeResult {
   readonly sourcePaths: readonly string[];
   /** The error that stopped the pass part way, when a removal failed: what went before it is counted. */
   readonly failure?: { readonly error: unknown };
-  /** The size lock was lost (taken or broken by another window) and the pass stopped. */
-  readonly lockLost: boolean;
   /** The live bytes the removals of the pass counted as freed. */
   readonly freedBytes: number;
   /** The measure at the end of the last round failed after a failed removal: `lastSizes` is an older one. */
   readonly lastMeasureFailed: boolean;
   /** The storage moved in a gap and the pass stopped there: its sizes are of the old roots. */
   readonly ended: boolean;
+}
+
+/** What `takeVersions` carries from slice to slice of a pass, the fields of `TakeResult` among it. */
+interface PassProgress {
+  /** The archives left out of this pass: full ones, known or found now, and busy ones. */
+  readonly leftOut: Set<string>;
+  /** The full archives this pass found, for the info line after it. */
+  readonly foundFull: string[];
+  /** The archive of every archived version listed in this pass, by version path. */
+  readonly archivesOf: Map<string, string>;
+  /** Every version a batch asked to remove: their archives are the ones the pass may compact. */
+  readonly asked: Version[];
+  readonly sourcePaths: Set<string>;
+  /** The versions found changed at delete time: left out for the rest of the pass. */
+  readonly changedVersions: Set<string>;
+  removed: number;
+  freedBytes: number;
+  heldBack: boolean;
+  /** The size lock was lost (taken or broken by another window) and the round stopped. */
+  lockLost: boolean;
+  /** The pass took the size lock again once, after losing it: a second loss ends it. */
+  retaken: boolean;
+  lastMeasureFailed: boolean;
+  failure: { readonly error: unknown } | undefined;
+  pick: SizeTrimPick;
+  firstSizes: readonly RootSize[];
+  /** The last measure of the pass. */
+  sizes: readonly RootSize[];
+}
+
+/** A project's versions as a size trim lists them: sized by file, the archive of each archived one, and what to compare at removal. */
+interface SizedListing {
+  readonly files: SizedFile[];
+  readonly archives: Map<string, string>;
+  readonly identities: ListedIdentities;
+}
+
+/** The setup of one round of a pass: the bytes it sets out to free, the listing it picked from, and the pick in batches. */
+interface RoundPlan {
+  readonly want: number;
+  readonly listed: SizedListing;
+  readonly batches: Version[][];
+}
+
+/** What the batches of one round did so far. */
+interface RoundProgress {
+  /** The live bytes the round's batches really freed. */
+  freed: number;
+  /** Something changed that the next pick sees: a version went or was gone, an archive or a version was left out. */
+  progressed: boolean;
 }
 
 /** The size lock a trim holds. A pass that loses it takes it again, once, and what is held then is in `current`. */
@@ -923,16 +986,12 @@ export class HistoryCore {
         }
         if (dropped.length > 0) {
           // Counts what was removed: an archive that is locked, or may not be written, keeps its versions.
-          try {
-            aged += (await this.removeVersions(dropped, true, 'drop', { reportPartial: true, foldedRows })).removed;
-          } catch (error) {
-            if (!(error instanceof PartialRemoval)) {
-              throw error;
-            }
+          const { report, failure } = await this.dropReportingFailure(dropped, { foldedRows });
+          aged += report.removed;
+          if (failure !== undefined) {
             // What went before the failure is counted, the failure is logged, and Purge goes on with the other roots and the
             // size limit: one folder that can't be written is not a reason to leave the rest of the limits alone.
-            aged += error.report.removed;
-            this.deps.log.warn(`Couldn't remove old versions from ${root.root}: ${errorText(error.failure)}`);
+            this.deps.log.warn(`Couldn't remove old versions from ${root.root}: ${errorText(failure.error)}`);
           }
         }
       }
@@ -1004,7 +1063,7 @@ export class HistoryCore {
     }
     const roots = this.rootsOf(loc.project);
     // A zip that owes a compaction asks for a pass once the retry time has passed, though the live bytes fit the limit.
-    const compactionDue = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && !this.rootSizes.isHeldBack(roots);
+    const compactionDue = this.owesCompaction(key) && !this.rootSizes.isHeldBack(roots);
     if (!joined && (this.rootSizes.needsPass(roots, storageMaxSizeMB * BYTES_PER_MB, storageTrimOrder) || compactionDue)) {
       const check = this.sizeChecks.start(key, writtenPath, saved);
       // Counted by `whenIdle` from here on. `runSizeCheck` catches everything, so nothing is left to handle.
@@ -1066,7 +1125,7 @@ export class HistoryCore {
       // A zip the scan couldn't read counts nothing here: the sizes are a floor, and the queued trim, which reads in the write
       // queue and may repair, decides. A zip that owes a compaction asks for the trim too.
       const incomplete = sizer?.incomplete === true;
-      const compactionOwed = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && sumOf(sizes, 'disk') > taken.limitBytes;
+      const compactionOwed = this.owesCompaction(key) && sumOf(sizes, 'disk') > taken.limitBytes;
       if (!incomplete && !compactionOwed && bytesToFree(sumOf(sizes, 'live') + unseen, taken.limitBytes) === 0) {
         this.recordSizes(sizes, false, taken);
         this.busyNoted.delete(key);
@@ -1270,7 +1329,7 @@ export class HistoryCore {
     const needed = bytesToFree(sumOf(before, 'live'), limitBytes);
     const taken: SizeSettings = { limitBytes, order: settings.storageTrimOrder };
     // Live bytes fit, but a zip that owes a compaction keeps the disk over the limit: the pass goes on to compact it.
-    const compactionOwed = (this.compactionsOwed.get(key)?.size ?? 0) > 0 && sumOf(before, 'disk') > limitBytes;
+    const compactionOwed = this.owesCompaction(key) && sumOf(before, 'disk') > limitBytes;
     if (needed === 0 && !compactionOwed) {
       this.recordSizes(before, false, taken);
       this.busyNoted.delete(key);
@@ -1375,7 +1434,7 @@ export class HistoryCore {
       this.holdBackPass(project, roots, 'the archives holding its versions are busy (locked by another window)');
     } else if (graceHeld && removed === 0) {
       this.holdBackPass(project, roots, 'the versions it could take were saved in the last minute');
-    } else if (graceHeld || (this.compactionsOwed.get(key)?.size ?? 0) > 0) {
+    } else if (graceHeld || this.owesCompaction(key)) {
       // A compaction that failed clears by itself, like a busy archive: the next pass after the retry time tries it again.
       // One that failed twice in a row waits as long as a failed pass does, so it is not tried with every save.
       this.rootSizes.holdBack(roots, !graceHeld && this.compactionFailedTwice(key) ? SIZE_REFRESH_MS : undefined);
@@ -1448,6 +1507,11 @@ export class HistoryCore {
     }
   }
 
+  /** Whether a zip of the project `key` owes a compaction: its forced compaction after a size trim failed. */
+  private owesCompaction(key: string): boolean {
+    return (this.compactionsOwed.get(key)?.size ?? 0) > 0;
+  }
+
   /** Whether a zip of the project `key` failed its forced compaction twice in a row, the second time on the same file. */
   private compactionFailedTwice(key: string): boolean {
     return [...(this.compactionFailures.get(key)?.values() ?? [])].some((episode) => episode.failures >= 2);
@@ -1465,34 +1529,31 @@ export class HistoryCore {
    * once a pass, and so is a version found changed at delete time. A lost size lock ends the round at once: the pass takes
    * the lock again, once, and goes on from a fresh measure, or ends held back when another window holds it (a second loss
    * ends it held back at once). A removal that fails part way ends the pass, with what went before counted.
-   * Each step is a slice, a queued task of its own (`slice`): the setup of a round, every batch, the end of a round and each
-   * forced compaction. The size lock is held across them. A pass that finds the storage moved at a slice ends there.
+   * Each step is a slice, a queued task of its own (`slice`): the setup of a round (`planRound`), every batch (`removeBatch`),
+   * the end of a round (`endRound`) and each forced compaction. The size lock is held across them. A pass that finds the storage moved at a slice ends there.
    * A full archive is remembered per project by its path, size and mtime, so later passes leave it out up front, without a
    * lock, until it changes. One info line, after the pass, names each full archive found in it.
    */
   private async takeVersions(guard: PassGuard, start: PassStart, options: TrimOptions): Promise<TakeResult> {
     const { project } = guard;
-    const { roots, settings, limitBytes, lock } = start;
-    const key = projectKey(project);
-    /** The archives left out of this pass: full ones, known or found now, and busy ones. */
-    const leftOut = new Set<string>();
-    const foundFull: string[] = [];
-    /** The archive of every archived version listed in this pass, by version path. */
-    const archivesOf = new Map<string, string>();
-    const asked: Version[] = [];
-    const sourcePaths = new Set<string>();
-    /** The versions found changed at delete time: left out for the rest of the pass. */
-    const changedVersions = new Set<string>();
-    let removed = 0;
-    let freedTotal = 0;
-    let heldBack = false;
-    let lockLost = false;
-    /** The pass took the size lock again once, after losing it: a second loss ends it. */
-    let retaken = false;
-    let ended = false;
-    let lastMeasureFailed = false;
-    let failure: { readonly error: unknown } | undefined;
-    let pick: SizeTrimPick = { drop: [], freed: 0, stuck: false };
+    const pass: PassProgress = {
+      leftOut: new Set(),
+      foundFull: [],
+      archivesOf: new Map(),
+      asked: [],
+      sourcePaths: new Set(),
+      changedVersions: new Set(),
+      removed: 0,
+      freedBytes: 0,
+      heldBack: false,
+      lockLost: false,
+      retaken: false,
+      lastMeasureFailed: false,
+      failure: undefined,
+      pick: { drop: [], freed: 0, stuck: false },
+      firstSizes: [],
+      sizes: [],
+    };
     // The gaps of a pass. The pass is a series of queued tasks (slices: the start with the lock, the setup of a round with its
     // measure and pick, each batch, the end of a round, each forced compaction), and what is queued meanwhile runs between
     // two of them. What that lets happen, and why each case is safe:
@@ -1511,104 +1572,41 @@ export class HistoryCore {
     //      against its own window: a window runs one pass per project, and a trim asked for while one runs waits for it
     //      (`trimProject`), then measures, and takes the lock only if the project is still over. It never holds back, and it
     //      never says "busy".
-    //  (e) The drift left over is the same as between rounds (HK-80), now also between batches. Count and age retention (a
-    //      save's, and Purge's own age and count step) take no size lock and may remove versions during the pass: a measure
-    //      can be a little ahead of them, so the pass may take a little more than it needed, at most what they removed. The
-    //      accounted stop counts what the pass's own batches freed, never what happens in a gap, and the measure at the end
-    //      of each round corrects the rest.
+    //  (e) The drift left over is the same between batches as between rounds (HK-80): retention takes no size lock. Count
+    //      and age retention of a save in this window, another window's count retention, and Purge's own age and count step
+    //      may remove versions during the pass: a measure can be a little ahead of them, so the pass may take a little more
+    //      than it needed, at most what they removed. The accounted stop counts what the pass's own batches freed, never what
+    //      happens in a gap, and the measure at the end of each round corrects the rest.
     // Why one pass can run next to other windows (HK-80). The size lock keeps every other size trim off the root, and each
     // round starts from a measure taken under it, so a second window's trim never deletes the version this one needs to keep:
     // what it sees is what is left after this pass's own removals. Grouping the pick by container changes the order the
     // versions go in, not which ones go, with one qualification: a pick can stop early (the accounted stop), and then the
     // versions that stay are the ones of the containers placed last, so an older version can stay in a later container while
-    // a newer one in an earlier container went. The one drift left is another window's count retention (it takes no size
-    // lock) running during the pass, and in this window age retention and Purge's age and count step in a gap (see (e)): the
-    // measure of a round can be a little ahead of them, so the pass may take a little more than it needed, at most what they
-    // removed.
-    let firstSizes: readonly RootSize[] = [];
-    let sizes: readonly RootSize[] = [];
-    for (let round = 0; !ended; round++) {
-      const setup = await this.slice(guard, async () => {
-        if (round === 0) {
-          firstSizes = await this.measureRoots(roots);
-          sizes = firstSizes;
-        }
-        const want = bytesToFree(sumOf(sizes, 'live'), limitBytes);
-        if (want === 0) {
-          return undefined;
-        }
-        const listed = await this.sizedFilesOf(project, roots);
-        listed.archives.forEach((archivePath, versionPath) => archivesOf.set(versionPath, archivePath));
-        if (round === 0) {
-          (await this.knownFullArchives(key, new Set(listed.archives.values()))).forEach((archivePath) => leftOut.add(archivePath));
-        }
-        const keep = await this.keepTestOf(roots, options.keep, listed.archives, leftOut, changedVersions);
-        pick = selectSizeTrim(listed.files, settings.storageTrimOrder, want, keep, this.now());
-        return { want, listed, batches: batchesByContainer(pick.drop, (version) => listed.archives.get(version.versionPath)) };
-      });
-      if (setup === PASS_ENDED) {
+    // a newer one in an earlier container went. The one drift left is retention, which takes no size lock: see (e).
+    let ended = false;
+    for (let round = 0; ; round++) {
+      const plan = await this.slice(guard, () => this.planRound(project, start, options, pass, round));
+      if (plan === PASS_ENDED) {
         ended = true;
         break;
       }
-      if (setup === undefined || setup.batches.length === 0) {
+      if (plan === undefined || plan.batches.length === 0) {
         break;
       }
-      const { want, listed, batches } = setup;
-      let freedInRound = 0;
-      let progressed = false;
-      for (const batch of batches) {
+      const progress: RoundProgress = { freed: 0, progressed: false };
+      for (const batch of plan.batches) {
         // The accounted recheck: what the round measured, less what its batches really freed, is at the target when they
         // freed what the round set out to (`want` is the measure less the target).
-        if (freedInRound >= want) {
+        if (progress.freed >= plan.want) {
           break;
         }
-        const step = await this.slice(guard, async () => {
-          // No batch runs without the lock: a lost one ends the round, and the pass takes the lock again below.
-          if (!lock.current.held) {
-            return 'lost' as const;
-          }
-          let result: RemovalReport;
-          try {
-            result = await this.removeVersions(batch, true, 'drop', {
-              ...(options.keep === undefined ? {} : { keepPath: options.keep }),
-              identities: listed.identities,
-              reportPartial: true,
-            });
-          } catch (error) {
-            if (!(error instanceof PartialRemoval)) {
-              throw error;
-            }
-            result = error.report;
-            failure = { error: error.failure };
-          }
-          removed += result.removed;
-          freedInRound += result.freedBytes;
-          freedTotal += result.freedBytes;
-          heldBack = heldBack || result.heldBack;
-          pushAll(asked, batch);
-          for (const sourcePath of result.sourcePaths) {
-            sourcePaths.add(sourcePath);
-          }
-          // A busy archive is left out for the rest of the pass, the compaction after it included: its lock is tried once.
-          const leaving = [...result.heldBackArchives, ...result.fullArchives].filter((archivePath) => !leftOut.has(archivePath));
-          for (const archivePath of result.fullArchives.filter((found) => !leftOut.has(found))) {
-            foundFull.push(archivePath);
-            await this.rememberFull(key, archivePath);
-          }
-          leaving.forEach((archivePath) => leftOut.add(archivePath));
-          // A version found changed at delete time (a plain file another program wrote, an entry another window replaced) is left
-          // out for the rest of the pass, as a busy archive's versions are: a new round never picks it again.
-          result.changed.forEach((versionPath) => changedVersions.add(versionPath));
-          // A version that was already gone is progress too: the next pick no longer lists it.
-          progressed ||= result.removed > 0 || result.gone > 0 || leaving.length > 0 || result.changed.length > 0;
-          return failure !== undefined || result.removed < batch.length ? ('short' as const) : ('whole' as const);
-        });
+        const step = await this.slice(guard, () => this.removeBatch(project, start, options, pass, plan.listed, batch, progress));
         if (step === PASS_ENDED) {
           ended = true;
           break;
         }
         if (step === 'lost') {
-          lockLost = true;
+          pass.lockLost = true;
           break;
         }
         if (step === 'short') {
@@ -1618,71 +1616,154 @@ export class HistoryCore {
       if (ended) {
         break;
       }
-      // The end of the round: a lost size lock is tried once more, as at the start (a stale lock is still broken). Taken: the
-      // pass goes on from a fresh measure and pick. Held by another window, or lost a second time: the pass ends here, held back.
-      const tail = await this.slice(guard, async () => {
-        let relocked = false;
-        if (lockLost && failure === undefined) {
-          if (retaken) {
-            heldBack = true;
-          } else {
-            retaken = true;
-            relocked = await this.retakeSizeLock(lock, roots);
-            lockLost = !relocked;
-            heldBack ||= lockLost;
-          }
-        }
-        try {
-          sizes = await this.measureRoots(roots);
-          lastMeasureFailed = false;
-        } catch (error) {
-          if (failure === undefined) {
-            throw error;
-          }
-          // The pass already failed: one more measure, and when that fails too the last good one stands, with what the removals
-          // counted for the bytes. The failure is what is told.
-          try {
-            sizes = await this.measureRoots(roots);
-            lastMeasureFailed = false;
-          } catch {
-            lastMeasureFailed = true;
-          }
-        }
-        return relocked;
-      });
-      if (tail === PASS_ENDED) {
+      const relocked = await this.slice(guard, () => this.endRound(start, pass));
+      if (relocked === PASS_ENDED) {
         ended = true;
         break;
       }
-      if (failure !== undefined || lockLost || !(progressed || tail)) {
+      if (pass.failure !== undefined || pass.lockLost || !(progress.progressed || relocked)) {
         break;
       }
     }
-    if (lockLost) {
-      this.deps.log.info(`The size trim of the history of ${historyName(project)} stopped: another window took over its size lock.`);
+    this.logPassEnd(project, pass);
+    return {
+      removed: pass.removed,
+      heldBack: pass.heldBack,
+      pick: pass.pick,
+      graceHeld: pass.pick.graceHeld === true,
+      firstSizes: pass.firstSizes,
+      lastSizes: pass.sizes,
+      freedBytes: pass.freedBytes,
+      lastMeasureFailed: pass.lastMeasureFailed,
+      ended,
+      touchedArchives: this.archivesOfVersions(pass.asked, pass.archivesOf, pass.leftOut),
+      sourcePaths: [...pass.sourcePaths],
+      ...(pass.failure === undefined ? {} : { failure: pass.failure }),
+    };
+  }
+
+  /**
+   * The setup of a round of `takeVersions`, one slice: the measure (the first round's, under the lock; later rounds use the
+   * one the round before ended with), a fresh listing and a fresh pick, grouped into batches. Undefined when the project is
+   * at or under the target.
+   */
+  private async planRound(project: ProjectInfo | undefined, start: PassStart, options: TrimOptions, pass: PassProgress, round: number): Promise<RoundPlan | undefined> {
+    const { roots, settings, limitBytes } = start;
+    if (round === 0) {
+      pass.firstSizes = await this.measureRoots(roots);
+      pass.sizes = pass.firstSizes;
     }
-    for (const archivePath of foundFull) {
-      if (removed > 0) {
-        this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone and took versions from the rest.`);
+    const want = bytesToFree(sumOf(pass.sizes, 'live'), limitBytes);
+    if (want === 0) {
+      return undefined;
+    }
+    const listed = await this.sizedFilesOf(project, roots);
+    listed.archives.forEach((archivePath, versionPath) => pass.archivesOf.set(versionPath, archivePath));
+    if (round === 0) {
+      (await this.knownFullArchives(projectKey(project), new Set(listed.archives.values()))).forEach((archivePath) => pass.leftOut.add(archivePath));
+    }
+    const keep = await this.keepTestOf(roots, options.keep, listed.archives, pass.leftOut, pass.changedVersions);
+    pass.pick = selectSizeTrim(listed.files, settings.storageTrimOrder, want, keep, this.now());
+    return { want, listed, batches: batchesByContainer(pass.pick.drop, (version) => listed.archives.get(version.versionPath)) };
+  }
+
+  /**
+   * One batch of `takeVersions`, one slice: removes `batch` while the pass holds the size lock and counts what went. Says
+   * whether the lock was lost (nothing ran), the batch came back short (a failure, or a version that didn't go), or whole.
+   */
+  private async removeBatch(
+    project: ProjectInfo | undefined,
+    start: PassStart,
+    options: TrimOptions,
+    pass: PassProgress,
+    listed: SizedListing,
+    batch: readonly Version[],
+    progress: RoundProgress,
+  ): Promise<'lost' | 'short' | 'whole'> {
+    // No batch runs without the lock: a lost one ends the round, and the pass takes the lock again at its end.
+    if (!start.lock.current.held) {
+      return 'lost';
+    }
+    const { report: result, failure } = await this.dropReportingFailure(batch, {
+      ...(options.keep === undefined ? {} : { keepPath: options.keep }),
+      identities: listed.identities,
+    });
+    if (failure !== undefined) {
+      pass.failure = failure;
+    }
+    pass.removed += result.removed;
+    progress.freed += result.freedBytes;
+    pass.freedBytes += result.freedBytes;
+    pass.heldBack = pass.heldBack || result.heldBack;
+    pushAll(pass.asked, batch);
+    for (const sourcePath of result.sourcePaths) {
+      pass.sourcePaths.add(sourcePath);
+    }
+    // A busy archive is left out for the rest of the pass, the compaction after it included: its lock is tried once.
+    const leaving = [...result.heldBackArchives, ...result.fullArchives].filter((archivePath) => !pass.leftOut.has(archivePath));
+    for (const archivePath of result.fullArchives.filter((found) => !pass.leftOut.has(found))) {
+      pass.foundFull.push(archivePath);
+      await this.rememberFull(projectKey(project), archivePath);
+    }
+    leaving.forEach((archivePath) => pass.leftOut.add(archivePath));
+    // A version found changed at delete time (a plain file another program wrote, an entry another window replaced) is left
+    // out for the rest of the pass, as a busy archive's versions are: a new round never picks it again.
+    result.changed.forEach((versionPath) => pass.changedVersions.add(versionPath));
+    // A version that was already gone is progress too: the next pick no longer lists it.
+    progress.progressed ||= result.removed > 0 || result.gone > 0 || leaving.length > 0 || result.changed.length > 0;
+    return pass.failure !== undefined || result.removed < batch.length ? 'short' : 'whole';
+  }
+
+  /**
+   * The end of a round of `takeVersions`, one slice. A lost size lock is tried once more, as at the start (a stale lock is
+   * still broken): taken, the pass goes on from a fresh measure and pick; held by another window, or lost a second time, the
+   * pass ends held back. Then the round's closing measure. True when the lock was taken again.
+   */
+  private async endRound(start: PassStart, pass: PassProgress): Promise<boolean> {
+    const { roots, lock } = start;
+    let relocked = false;
+    if (pass.lockLost && pass.failure === undefined) {
+      if (pass.retaken) {
+        pass.heldBack = true;
       } else {
-        this.deps.log.info(`The size trim of the history of ${historyName(project)} left the full archive ${archivePath} alone, and nothing else could be taken.`);
+        pass.retaken = true;
+        relocked = await this.retakeSizeLock(lock, roots);
+        pass.lockLost = !relocked;
+        pass.heldBack ||= pass.lockLost;
       }
     }
-    return {
-      removed,
-      heldBack,
-      pick,
-      graceHeld: pick.graceHeld === true,
-      firstSizes,
-      lastSizes: sizes,
-      freedBytes: freedTotal,
-      lastMeasureFailed,
-      ended,
-      touchedArchives: this.archivesOfVersions(asked, archivesOf, leftOut),
-      sourcePaths: [...sourcePaths],
-      lockLost,
-      ...(failure === undefined ? {} : { failure }),
-    };
+    try {
+      pass.sizes = await this.measureRoots(roots);
+      pass.lastMeasureFailed = false;
+    } catch (error) {
+      if (pass.failure === undefined) {
+        throw error;
+      }
+      // The pass already failed: one more measure, and when that fails too the last good one stands, with what the removals
+      // counted for the bytes. The failure is what is told.
+      try {
+        pass.sizes = await this.measureRoots(roots);
+        pass.lastMeasureFailed = false;
+      } catch {
+        pass.lastMeasureFailed = true;
+      }
+    }
+    return relocked;
+  }
+
+  /** The info lines after a pass of `takeVersions`: a size lock lost for good, and each full archive it found. */
+  private logPassEnd(project: ProjectInfo | undefined, pass: PassProgress): void {
+    const name = historyName(project);
+    if (pass.lockLost) {
+      this.deps.log.info(`The size trim of the history of ${name} stopped: another window took over its size lock.`);
+    }
+    for (const archivePath of pass.foundFull) {
+      if (pass.removed > 0) {
+        this.deps.log.info(`The size trim of the history of ${name} left the full archive ${archivePath} alone and took versions from the rest.`);
+      } else {
+        this.deps.log.info(`The size trim of the history of ${name} left the full archive ${archivePath} alone, and nothing else could be taken.`);
+      }
+    }
   }
 
   /**
@@ -1868,10 +1949,7 @@ export class HistoryCore {
    * archived version's entry and its sidecar entry as they sit in the zip, a plain version's file and sidecar. `archives`
    * maps the path of each archived version to its archive.
    */
-  private async sizedFilesOf(
-    project: ProjectInfo | undefined,
-    roots: readonly string[],
-  ): Promise<{ files: SizedFile[]; archives: Map<string, string>; identities: ListedIdentities }> {
+  private async sizedFilesOf(project: ProjectInfo | undefined, roots: readonly string[]): Promise<SizedListing> {
     const sourceDirOf = (relativeDir: string): string => (project === undefined ? externalSourceDir(relativeDir, this.path) : joinRelative(project.root, relativeDir, this.path));
     // Names alone decide, as in purge: no sidecar of an archived version is read.
     const groups = await this.versionGroups(
@@ -3781,7 +3859,7 @@ export class HistoryCore {
     versions: readonly Version[],
     pruneFolders = true,
     mode: RemoveMode = 'erase',
-    options: { keepPath?: KeepPaths; skippedBefore?: number; identities?: ListedIdentities; foldedRows?: ReadonlySet<string>; reportPartial?: boolean } = {},
+    options: RemoveOptions = {},
   ): Promise<RemovalReport> {
     const progress: RemovalProgress = { removed: 0, gone: 0, freedBytes: 0, sourcePaths: new Set(), changed: [], dirs: new Set(), heldBackArchives: [], fullArchives: [] };
     const reportOf = (): RemovalReport => ({
@@ -3812,6 +3890,21 @@ export class HistoryCore {
     return reportOf();
   }
 
+  /**
+   * `removeVersions` in `drop` mode for a Purge or a size trim: a failure part way doesn't throw, it comes back with what
+   * went before it, so the caller counts that and goes on or stops as it sees fit.
+   */
+  private async dropReportingFailure(versions: readonly Version[], options: Omit<RemoveOptions, 'reportPartial'>): Promise<DropOutcome> {
+    try {
+      return { report: await this.removeVersions(versions, true, 'drop', { ...options, reportPartial: true }) };
+    } catch (error) {
+      if (!(error instanceof PartialRemoval)) {
+        throw error;
+      }
+      return { report: error.report, failure: { error: error.failure } };
+    }
+  }
+
   /** Removes the folders of `dirs` that became empty, up to their storage root. */
   private async pruneEmptyFolders(dirs: ReadonlySet<string>): Promise<void> {
     for (const dir of dirs) {
@@ -3827,7 +3920,7 @@ export class HistoryCore {
     progress: RemovalProgress,
     versions: readonly Version[],
     mode: RemoveMode,
-    { keepPath, skippedBefore = 0, identities, foldedRows: givenRows }: { keepPath?: KeepPaths; skippedBefore?: number; identities?: ListedIdentities; foldedRows?: ReadonlySet<string> },
+    { keepPath, skippedBefore = 0, identities, foldedRows: givenRows }: RemoveOptions,
   ): Promise<void> {
     const { dirs, heldBackArchives, fullArchives } = progress;
     // With a listing's fold, the twin of a row is looked for only where the listing found a copy: a look is a stat behind the
@@ -3984,28 +4077,18 @@ export class HistoryCore {
   private async deleteIfUnchanged(versionPath: string, seen: PlainStats): Promise<'removed' | 'gone' | 'changed'> {
     const claimed: ClaimedFile[] = [];
     try {
-      const version = await this.claimFile(versionPath);
-      if (version === undefined) {
+      const pair = await this.claimWithSidecar(versionPath, claimed);
+      if (pair === undefined) {
         return (await this.statIfPossible(versionPath)) === undefined ? 'gone' : 'changed';
-      }
-      claimed.push(version);
-      const sidecar = await this.claimFile(versionPath + META_SUFFIX);
-      if (sidecar !== undefined) {
-        claimed.push(sidecar);
       }
       const stampOfStaged = async (file: ClaimedFile | undefined): Promise<PlainStamp | undefined> => {
         const stat = file === undefined ? undefined : await this.statIfPossible(file.staged);
         return stat === undefined ? undefined : { size: stat.size, mtime: stat.mtime };
       };
-      if (!sameStamp(await stampOfStaged(version), seen.file) || !sameStamp(await stampOfStaged(sidecar), seen.sidecar)) {
+      if (!sameStamp(await stampOfStaged(pair.version), seen.file) || !sameStamp(await stampOfStaged(pair.sidecar), seen.sidecar)) {
         return 'changed';
       }
-      for (const file of claimed.splice(0)) {
-        // A failed delete leaves a temp file that listings ignore.
-        await this.fs.deleteFile(file.staged).catch((error: unknown) => {
-          this.deps.log.debug(`Couldn't delete ${file.staged}: ${errorText(error)}`);
-        });
-      }
+      await this.deleteClaimed(claimed);
       return 'removed';
     } finally {
       for (const file of claimed) {
@@ -4024,31 +4107,49 @@ export class HistoryCore {
   private async deleteTwin(twin: PlainTwin): Promise<boolean> {
     const claimed: ClaimedFile[] = [];
     try {
-      const version = await this.claimFile(twin.path);
-      if (version === undefined) {
+      const pair = await this.claimWithSidecar(twin.path, claimed);
+      if (pair === undefined) {
         return false;
       }
-      claimed.push(version);
-      const sidecar = await this.claimFile(twin.path + META_SUFFIX);
-      if (sidecar !== undefined) {
-        claimed.push(sidecar);
-      }
+      const { version, sidecar } = pair;
       const sidecarUnchanged =
         sidecar === undefined ? twin.sidecar === undefined : twin.sidecar !== undefined && (await this.hasIdentity(sidecar.staged, twin.sidecar));
       if (!sidecarUnchanged || !(await this.hasIdentity(version.staged, twin.data))) {
         return false;
       }
-      for (const file of claimed.splice(0)) {
-        // A failed delete leaves a temp file that listings ignore.
-        await this.fs.deleteFile(file.staged).catch((error: unknown) => {
-          this.deps.log.debug(`Couldn't delete ${file.staged}: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      }
+      await this.deleteClaimed(claimed);
       return true;
     } finally {
       for (const file of claimed) {
         await this.giveBack(file, 'the archived version it copied was deleted');
       }
+    }
+  }
+
+  /**
+   * Claims the version file at `versionPath` and then its sidecar, when there is one, adding each to `claimed` as soon as it
+   * is taken, so the caller gives back what was taken whatever happens next. Undefined when the version file can't be taken.
+   */
+  private async claimWithSidecar(versionPath: string, claimed: ClaimedFile[]): Promise<{ readonly version: ClaimedFile; readonly sidecar: ClaimedFile | undefined } | undefined> {
+    const version = await this.claimFile(versionPath);
+    if (version === undefined) {
+      return undefined;
+    }
+    claimed.push(version);
+    const sidecar = await this.claimFile(versionPath + META_SUFFIX);
+    if (sidecar !== undefined) {
+      claimed.push(sidecar);
+    }
+    return { version, sidecar };
+  }
+
+  /** Deletes the staged files of `claimed` and empties it, so nothing is given back. */
+  private async deleteClaimed(claimed: ClaimedFile[]): Promise<void> {
+    for (const file of claimed.splice(0)) {
+      // A failed delete leaves a temp file that listings ignore.
+      await this.fs.deleteFile(file.staged).catch((error: unknown) => {
+        this.deps.log.debug(`Couldn't delete ${file.staged}: ${errorText(error)}`);
+      });
     }
   }
 
